@@ -102,6 +102,19 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
                        str(DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml")])
     assert args.input_format == "dualfisheye" and args.mode == "lite"
     assert args.dualfish_work_size == 1024 and args.dualfish_bridge_pose_conditioning
+    assert args.dualfish_sequence_order == "temporal"
+    for sequence_order in ("temporal", "appearance"):
+        path = tmp_path / f"dualfish_{sequence_order}.yaml"
+        path.write_text(
+            "pipeline:\n  mode: lite\ninput:\n  format: dualfisheye\n"
+            f"dualfisheye:\n  sequence_order: {sequence_order}\n"
+            "bae:\n  optimize_intrinsics: false\n"
+        )
+        assert flatten(load_config(path))["dualfish_sequence_order"] == sequence_order
+    path = tmp_path / "bad_dualfish_order.yaml"
+    path.write_text("dualfisheye:\n  sequence_order: shuffled\n")
+    with pytest.raises(ValueError, match="dualfisheye.sequence_order"):
+        load_config(path)
     for text in ("input:\n  format: dualfisheye\n",
                  "pipeline:\n  mode: lite\n  input_order: unordered\ninput:\n  format: dualfisheye\n"):
         path = tmp_path / "unsupported.yaml"

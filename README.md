@@ -14,7 +14,7 @@
 | 有相机初值 | `--prior_transforms_json /path/to/transforms.json` | 导入 Nerfstudio pose / intrinsics，不运行 Pi3X、不生成初始深度 |
 | 纯图片 | 省略 `--prior_transforms_json` | 当前 ShortestPath 子集划分 + Pi3X + weighted iterative Sim3 对齐 |
 
-默认 `standard + ordered`。所有组合均在 Stage A 提供 DINO 相似度；有序与乱序保持相同的前馈子集划分算法。
+普通 pinhole 输入默认 `standard + ordered`，所有组合均在 Stage A 提供 DINO 相似度；有序与乱序保持相同的前馈子集划分算法。
 DINO 内部调度顺序只用于 center / owner 选择，不改变图片身份、数据库 ID，也不会给乱序输入添加 temporal pairs。
 
 有序模式使用图片路径排序，或 transforms 的 `frames` 列表顺序；该顺序需要符合实际采集时序。
@@ -44,11 +44,27 @@ python run.py --config configs/dualfisheye.yaml \
 时序召回按采集时刻计算；同镜头同帧的纯旋转视图不构成三角化基线。
 
 前后主干分别运行 Pi3X，少量桥接批次用重复锚点图片的有效静态点图统一坐标系。
+双鱼眼主干默认 `dualfisheye.sequence_order: temporal`：按采集时序连续分块，保留相邻分块的重复帧，跳过 DINO 外观排序。
+`appearance` 可恢复原 DINO 排序和 `initialization.feedforward.splitting_type` 分块。
+此选择只影响两路前馈初始化；DINO 匹配召回仍保留。独立初始化脚本使用 `--sequence_order temporal|appearance`。
 辅助桥接预测不进入最终模型；桥接中出现的正式侧向图片仍属于每时刻的十视图。
 一条主干出现明显局部跳变而另一路连续时，可用同步另一路 pose 恢复初值；不会整段平均漂移轨迹。
 最终 PyCOLMAP 模型包含一个 Rig、十个虚拟 camera/sensor、每个采集时刻一个 Frame。
 BAE 优化每时刻 rig pose、三维点和一份共享后镜头 SE(3)，同镜头五视图始终共光心且固定相对旋转。
 工作 K 由投影固定，因此需 `bae.optimize_intrinsics: false`。
+
+最终输出会自动生成 `downstream/` 下游数据包：`images/` 包含与最终 COLMAP `image.name` 一一对应的十视图
+pinhole 原图，`masks/` 包含对应有效区域，`sparse/0/` 保存最终 COLMAP 相机、pose、rig/frame 和三维点。
+默认实体复制图片与 mask，整个目录可独立搬运。`manifest.json` 逐图记录采集时刻、镜头、视图、camera/frame ID、
+K 和 COLMAP `cam_from_world`（x 向右、y 向下、z 向前）；`validation.json` 记录所有图片、mask、尺寸及模型校验结果。
+已有分阶段结果也可补导出，不需要重新运行前馈或 BAE：
+
+```bash
+python scripts/export_dualfisheye.py \
+  --model_dir /kiri/tmp/ffba_dualfish/loma_full200_recovered_rig/sparse \
+  --prepared_dir /kiri/tmp/ffba_dualfish/prepared_1024 \
+  --output_dir /kiri/tmp/ffba_dualfish/loma_full200_recovered_rig/downstream
+```
 
 未知源内参先使用共享的等距投影初值：名义 FOV 200°、圆心在图像中心、半径为短边的一半乘 25/24。
 这些是初值，不是测量标定；可通过 `dualfisheye.calibration_json` 提供两镜头的共享标定。
@@ -56,9 +72,11 @@ BAE 优化每时刻 rig pose、三维点和一份共享后镜头 SE(3)，同镜�
 `--refine_distortion` 开放四个畸变系数；外圈非单调的候选会被拒绝。标定拟合误差下降不代表质量 A/B 已通过，候选不会自动替换投影。
 前后基线使用场景单位，未做度量标定。
 
-完整测试集已通过分阶段脚本运行：200 个 Frame / 2000 张工作图像，最终约 26.2 万点、72.2 万观测，
-重投影中位数 1.33 px / P90 3.06 px，mask 区域观测为零。8 个前路跳变初值由同步后路恢复，最终轨迹不再有这些跳变。
-本次 A/B 沿用首次完整运行的匹配图；统一入口尚未从空缓存完整复跑。源鱼眼自标定的 pinhole 重建 A/B 和 VGGSfM rig 适配仍为后续实验。
+完整测试集已通过分阶段脚本运行：200 个 Frame / 2000 张工作图像。时序初始化无需同步后路替换初值，
+最终约 26.4 万点、72.3 万观测，重投影中位数 1.35 px / P90 3.09 px，mask 区域观测为零，时间步长无六倍中位数以上的跳变。
+原外观排序加八帧局部恢复的对照为 1.33 px / P90 3.06 px；时序改善初始化连续性，最终像素误差相近。
+两次完整重建沿用同一份匹配图；统一入口尚未从空缓存完整复跑。BAE 的同观测误差和独立留出 tracks 均有改善，
+共享外参自由优化的留出极端尾部仍比固定外参差。源鱼眼自标定的 pinhole 重建 A/B 和 VGGSfM rig 适配仍为后续实验。
 详细设计、试验目录和验收记录见 [双鱼眼 rig 设计](.ai/plan/dualfisheye_rig_design.md)。
 
 ### 轻量模式 CLI（云端 789_room）

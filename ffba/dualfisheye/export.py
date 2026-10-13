@@ -1,0 +1,226 @@
+"""Portable pinhole images, masks and COLMAP poses for downstream consumers."""
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .scene import audit_rig
+
+
+def _relative_path(value):
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        raise ValueError(f"Expected a safe relative dataset path: {value}")
+    return path
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _has_symlink_parent(output, relative):
+    return any(
+        (output / parent).is_symlink()
+        for parent in (relative, *relative.parents)
+    )
+
+
+def _camera_intrinsics(camera):
+    if camera.model_name == "SIMPLE_PINHOLE":
+        focal, cx, cy = camera.params
+        fx = fy = focal
+    elif camera.model_name == "PINHOLE":
+        fx, fy, cx, cy = camera.params
+    else:
+        raise ValueError(f"Downstream work camera must be pinhole: {camera.model_name}")
+    return [[float(fx), 0.0, float(cx)], [0.0, float(fy), float(cy)], [0.0, 0.0, 1.0]]
+
+
+def _dataset_identity(records, cameras, model_hashes):
+    return hashlib.sha256(json.dumps({
+        "images": records, "cameras": cameras, "model_sha256": model_hashes,
+    }, sort_keys=True).encode()).hexdigest()
+
+
+def validate_downstream_dataset(output_dir):
+    """Read every image and mask and verify their association with the saved poses."""
+    import pycolmap
+
+    output = Path(output_dir)
+    manifest = json.loads((output / "manifest.json").read_text())
+    if _dataset_identity(manifest["images"], manifest["cameras"], manifest["model_sha256"]) != manifest["identity_sha256"]:
+        raise ValueError("Downstream manifest identity checksum disagrees with its metadata")
+    for name, digest in manifest["model_sha256"].items():
+        relative = _relative_path(manifest["model_path"]) / _relative_path(name)
+        model_file = output / relative
+        if _has_symlink_parent(output, relative):
+            raise ValueError(f"COLMAP model must not depend on a symlink: {model_file}")
+        if _sha256(model_file) != digest:
+            raise ValueError(f"COLMAP model checksum disagrees with manifest: {model_file}")
+    reconstruction = pycolmap.Reconstruction(str(output / manifest["model_path"]))
+    rig = audit_rig(reconstruction)
+    records = manifest["images"]
+    if len(records) != len(reconstruction.images):
+        raise ValueError("Downstream manifest does not cover all COLMAP images")
+    seen = set()
+    for record in records:
+        image_id = record["image_id"]
+        if image_id in seen:
+            raise ValueError(f"Duplicate downstream image identity: {image_id}")
+        seen.add(image_id)
+        image = reconstruction.images[image_id]
+        camera = reconstruction.cameras[image.camera_id]
+        if (
+            image.name != record["image_name"]
+            or image.camera_id != record["camera_id"]
+            or image.frame_id != record["frame_id"]
+            or record["image_path"] != str(Path("images") / image.name)
+        ):
+            raise ValueError(f"Downstream image identity disagrees with COLMAP: {image_id}")
+        np.testing.assert_allclose(
+            image.cam_from_world().matrix(), record["cam_from_world"], atol=1e-12
+        )
+        np.testing.assert_allclose(_camera_intrinsics(camera), record["intrinsics"], atol=1e-12)
+        for key, flags in (("image_path", cv2.IMREAD_COLOR), ("mask_path", cv2.IMREAD_GRAYSCALE)):
+            path = output / _relative_path(record[key])
+            # Actual files and parent directories must travel with the dataset.
+            relative = path.relative_to(output)
+            if _has_symlink_parent(output, relative):
+                raise ValueError(f"Downstream file must not depend on a symlink: {path}")
+            data = cv2.imread(str(path), flags)
+            if data is None or data.shape[:2] != (camera.height, camera.width):
+                raise ValueError(f"Unreadable or incorrectly sized downstream {key}: {path}")
+            if _sha256(path) != record[f"{key}_sha256"]:
+                raise ValueError(f"Downstream file checksum disagrees with manifest: {path}")
+    return {
+        "num_rigs": rig["num_rigs"],
+        "num_frames": rig["num_frames"],
+        "num_images": rig["num_images"],
+        "num_cameras": rig["num_cameras"],
+        "num_images_verified": len(records),
+        "num_masks_verified": len(records),
+        "all_files_portable": True,
+    }
+
+
+def export_downstream_dataset(reconstruction, prepared_dir, output_dir, file_mode="copy"):
+    """Export the exact registered work views and masks with their final pinhole poses.
+
+    Copy is the default. Optional hardlinks are regular files and also survive
+    removal of the preparation directory; symlinks are never used.
+    """
+    if file_mode not in ("copy", "hardlink"):
+        raise ValueError("Downstream file_mode must be copy or hardlink")
+    prepared, output = Path(prepared_dir), Path(output_dir)
+    prepared_manifest = json.loads((prepared / "prepared_manifest.json").read_text())
+    prepared_records = {record["image_name"]: record for record in prepared_manifest["images"]}
+    if len(prepared_records) != len(prepared_manifest["images"]):
+        raise ValueError("Prepared work image names are not unique")
+    rig = audit_rig(reconstruction)
+    records = []
+    for image_id in sorted(reconstruction.images):
+        image = reconstruction.images[image_id]
+        source = prepared_records.get(image.name)
+        if source is None:
+            raise ValueError(f"COLMAP image has no prepared work view: {image.name}")
+        if image.camera_id != source["sensor_id"] or image.frame_id != source["capture_index"] + 1:
+            raise ValueError(f"Prepared view identity disagrees with COLMAP: {image.name}")
+        camera = reconstruction.cameras[image.camera_id]
+        if (camera.width, camera.height) != (prepared_manifest["work_size"],) * 2:
+            raise ValueError(f"COLMAP dimensions disagree with prepared projection: {image.name}")
+        intrinsics = _camera_intrinsics(camera)
+        if not np.allclose(intrinsics, prepared_manifest["work_intrinsics"], rtol=0, atol=1e-10):
+            raise ValueError(f"COLMAP intrinsics disagree with prepared projection: {image.name}")
+        image_path = str(Path("images") / _relative_path(image.name))
+        if source["path"] != image_path:
+            raise ValueError(f"Prepared work path disagrees with COLMAP name: {image.name}")
+        mask_path = str(_relative_path(source["mask_path"]))
+        if not mask_path.startswith("masks/"):
+            raise ValueError(f"Prepared mask must be under masks/: {mask_path}")
+        records.append({
+            "image_id": image_id,
+            "image_name": image.name,
+            "image_path": image_path,
+            "mask_path": mask_path,
+            "image_path_sha256": _sha256(prepared / image_path),
+            "mask_path_sha256": _sha256(prepared / mask_path),
+            "camera_id": image.camera_id,
+            "frame_id": image.frame_id,
+            "capture_index": source["capture_index"],
+            "lens_index": source["lens_index"],
+            "view_name": source["view_name"],
+            "width": camera.width,
+            "height": camera.height,
+            "intrinsics": intrinsics,
+            "cam_from_world": image.cam_from_world().matrix().tolist(),
+        })
+    cameras = [{
+        "camera_id": camera.camera_id,
+        "model": camera.model_name,
+        "width": camera.width,
+        "height": camera.height,
+        "params": camera.params.tolist(),
+        "intrinsics": _camera_intrinsics(camera),
+    } for camera in sorted(reconstruction.cameras.values(), key=lambda camera: camera.camera_id)]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}_", dir=output.parent))
+    try:
+        model_dir = staging / "sparse" / "0"
+        model_dir.mkdir(parents=True)
+        reconstruction.write(str(model_dir))
+        model_hashes = {path.name: _sha256(path) for path in sorted(model_dir.iterdir())}
+        # Bind the cache to poses, K, media and all tracks/points in the model.
+        identity = _dataset_identity(records, cameras, model_hashes)
+        if output.exists():
+            manifest_path = output / "manifest.json"
+            if not manifest_path.exists() or json.loads(manifest_path.read_text())["identity_sha256"] != identity:
+                raise ValueError("Downstream dataset differs; use another output directory")
+            validation = validate_downstream_dataset(output)
+            shutil.rmtree(staging)
+            return {"output": str(output), **validation}
+        for record in records:
+            for key in ("image_path", "mask_path"):
+                source = prepared / record[key]
+                target = staging / record[key]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if file_mode == "copy":
+                    shutil.copy2(source, target)
+                else:
+                    os.link(source, target)
+        capture_ids = {record["capture_index"] for record in records}
+        manifest = {
+            "schema_version": 1,
+            "identity_sha256": identity,
+            "prepared_fingerprint": prepared_manifest["fingerprint"],
+            "file_mode": file_mode,
+            "model_path": "sparse/0",
+            "model_sha256": model_hashes,
+            "pose_convention": "cam_from_world: X_camera = R @ X_world + t; COLMAP camera axes x right, y down, z forward",
+            "mask_convention": "0 excludes features; 255 permits features; masks have the same dimensions as their work images",
+            "scale": "arbitrary scene units; no metric calibration",
+            "work_fov_degrees": prepared_manifest["work_fov_degrees"],
+            "source_calibrations": prepared_manifest["source_calibrations"],
+            "rig": rig,
+            "captures": [{"capture_index": capture["capture_index"], "source_identity": capture["source_identity"]}
+                         for capture in prepared_manifest["captures"] if capture["capture_index"] in capture_ids],
+            "cameras": cameras,
+            "images": records,
+        }
+        (staging / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        validation = validate_downstream_dataset(staging)
+        (staging / "validation.json").write_text(json.dumps(validation, indent=2))
+        staging.rename(output)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return {"output": str(output), **validation}

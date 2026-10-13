@@ -63,6 +63,7 @@ def run_pipeline(args):
         subset_size=args.subset_size,
         overlap=args.overlap,
         splitting_type=args.splitting_type,
+        sequence_order=args.dualfish_sequence_order,
         back_view=args.dualfish_back_view,
         bridge_batches=args.dualfish_bridge_batches,
         bridge_captures=args.dualfish_bridge_captures,

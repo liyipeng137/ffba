@@ -16,6 +16,7 @@ dualfisheye:
   calibration_json: ""
   detector: yolov8n.pt
   low_size: 280
+  sequence_order: temporal
   back_view: center
   bridge_batches: 3
   bridge_captures: 8

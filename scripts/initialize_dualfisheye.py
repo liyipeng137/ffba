@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--low_size", type=int, default=280)
     parser.add_argument("--subset_size", type=int, default=120)
     parser.add_argument("--overlap", type=int, default=5)
+    parser.add_argument("--sequence_order", choices=("temporal", "appearance"), default="temporal")
     parser.add_argument("--back_view", default="center")
     parser.add_argument("--capture_stride", type=int, default=1)
     parser.add_argument("--num_captures", type=int, default=-1)

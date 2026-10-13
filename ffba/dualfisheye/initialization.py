@@ -77,6 +77,24 @@ def _infer(model, images, K, device, poses=None, pose_mask=None):
     return result
 
 
+def temporal_schedule(num_images, subset_size, overlap):
+    """Contiguous capture-order blocks with the existing small-tail balancing."""
+    if num_images < 1 or not 2 <= overlap < subset_size:
+        raise ValueError("Require images>0 and subset_size>overlap>=2")
+    groups = []
+    start = 0
+    while start < num_images:
+        groups.append(np.arange(start, min(start + subset_size, num_images)))
+        start += subset_size - overlap
+        if start + overlap >= num_images:
+            break
+    if len(groups) > 1 and len(groups[-1]) < 0.5 * subset_size:
+        combined = np.arange(groups[-2][0], num_images)
+        split = (len(combined) + overlap) // 2
+        groups[-2:] = [combined[:split], combined[split - overlap:]]
+    return groups
+
+
 def _lens_sequence(
     prepared_dir,
     records,
@@ -88,9 +106,8 @@ def _lens_sequence(
     subset_size,
     overlap,
     splitting_type,
+    sequence_order,
 ):
-    from ffba.initialization.partition import create_sequence
-
     output.mkdir(parents=True, exist_ok=True)
     final_cache = output / "merged.npz"
     if final_cache.exists() and (output / "alignment.json").exists():
@@ -104,18 +121,24 @@ def _lens_sequence(
             np.asarray(ids, dtype=int) for ids in json.loads(schedule_path.read_text())
         ]
     else:
-        sequence = create_sequence(
-            images,
-            [r["image_name"] for r in records],
-            subset_size=subset_size,
-            overlap=overlap,
-            splitting_type=splitting_type,
-        )
-        ids_groups = [
-            ids.cpu().numpy().astype(int) for ids in sequence.subset_to_img_ids.values()
-        ]
+        if sequence_order == "temporal":
+            ids_groups = temporal_schedule(len(records), subset_size, overlap)
+        else:
+            from ffba.initialization.partition import create_sequence
+
+            sequence = create_sequence(
+                images,
+                [r["image_name"] for r in records],
+                subset_size=subset_size,
+                overlap=overlap,
+                splitting_type=splitting_type,
+            )
+            ids_groups = [
+                ids.cpu().numpy().astype(int)
+                for ids in sequence.subset_to_img_ids.values()
+            ]
+            del sequence
         schedule_path.write_text(json.dumps([ids.tolist() for ids in ids_groups]))
-        del sequence
     merged = {}
     previous = None
     previous_ids = None
@@ -165,6 +188,7 @@ def _lens_sequence(
         "batches": [ids.tolist() for ids in ids_groups],
         "alignments": alignments,
         "view": records[0]["view_name"],
+        "sequence_order": sequence_order,
     }
     report = _serializable(report)
     (output / "alignment.json").write_text(json.dumps(report, indent=2))
@@ -189,6 +213,7 @@ def initialize_dataset(
     bridge_batches=3,
     bridge_captures=8,
     bridge_pose_conditioning=False,
+    sequence_order="temporal",
 ):
     from ffba.initialization.feedforward import load_model
 
@@ -200,6 +225,8 @@ def initialize_dataset(
         )
     if back_view not in VIEW_NAMES or capture_stride <= 0:
         raise ValueError("Invalid main view or capture stride")
+    if sequence_order not in {"temporal", "appearance"}:
+        raise ValueError("sequence_order must be temporal or appearance")
     prepared_dir, output = Path(prepared_dir).resolve(), Path(output_dir).resolve()
     manifest = json.loads((prepared_dir / "prepared_manifest.json").read_text())
     if not manifest["person_masks_enabled"]:
@@ -217,12 +244,13 @@ def initialize_dataset(
         "subset_size": subset_size,
         "overlap": overlap,
         "splitting_type": splitting_type,
+        "sequence_order": sequence_order,
         "back_view": back_view,
         "captures": captures,
         "bridge_batches": bridge_batches,
         "bridge_captures": bridge_captures,
         "pixel_convention": "colmap_half_pi3_integer",
-        "version": 2,
+        "version": 3,
     }
     config["bridge_pose_conditioning"] = bridge_pose_conditioning
     fingerprint = hashlib.sha256(
@@ -271,6 +299,7 @@ def initialize_dataset(
         subset_size,
         overlap,
         splitting_type,
+        sequence_order,
     )
     back, back_report = _lens_sequence(
         prepared_dir,
@@ -283,6 +312,7 @@ def initialize_dataset(
         subset_size,
         overlap,
         splitting_type,
+        sequence_order,
     )
     bridge_results = []
     for group_index, positions in enumerate(

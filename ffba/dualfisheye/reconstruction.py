@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from .bae import bundle_adjust_rig
+from .export import export_downstream_dataset
 from .geometry import view_rotations
 from .scene import audit_rig, build_rig_reconstruction
 
@@ -310,7 +311,12 @@ def refine_rig_database(
     if report_path.exists() and (final_dir / "images.bin").exists():
         cached_report = json.loads(report_path.read_text())
         if "final_observations" in cached_report:
-            return pycolmap.Reconstruction(str(final_dir)), cached_report
+            reconstruction = pycolmap.Reconstruction(str(final_dir))
+            cached_report["downstream_dataset"] = export_downstream_dataset(
+                reconstruction, prepared_dir, output / "downstream"
+            )
+            report_path.write_text(json.dumps(cached_report, indent=2, default=str))
+            return reconstruction, cached_report
     database = pycolmap.Database.open(str(database_path))
     keypoints = [
         np.asarray(database.read_keypoints(r["image_id"]))[:, :2] for r in records
@@ -469,6 +475,9 @@ def refine_rig_database(
         raise ValueError(f"Final tracks include {mask_violations} masked observations")
     report["seconds"] = time.time() - started
     report["output"] = str(final_dir)
+    report["downstream_dataset"] = export_downstream_dataset(
+        reconstruction, prepared_dir, output / "downstream"
+    )
     (output / "refinement_report.json").write_text(
         json.dumps(report, indent=2, default=str)
     )
