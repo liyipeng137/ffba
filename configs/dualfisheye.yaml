@@ -1,0 +1,9 @@
+pipeline:
+  mode: lite
+  input_order: ordered
+input:
+  format: dualfisheye
+# source_fov/radius_scale are provisional. Supply per-lens calibration_json when available.
+bae:
+  optimize_intrinsics: false
+  huber_delta: 2.0

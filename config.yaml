@@ -3,11 +3,29 @@ pipeline:
   mode: standard
   input_order: ordered
 input:
+  format: pinhole
   num_images: -1
   subsample: 1
   stage1_downscale_n: 4
   stage1_multiple: 14
   stage2_scale_factor: 0
+dualfisheye:
+  work_size: 1024
+  source_fov: 200.0 # 未标定的等距投影初值，不是相机测量值。
+  radius_scale: 1.0416666666666667
+  calibration_json: ""
+  detector: yolov8n.pt
+  low_size: 280
+  back_view: center
+  bridge_batches: 3
+  bridge_captures: 8
+  bridge_pose_conditioning: true
+  pose_neighbors: 6
+  sift_center_budget: 2048
+  sift_side_budget: 1024
+  loma_center_budget: 1024
+  loma_side_budget: 512
+  optimize_extrinsics: true
 retrieval:
   long_side: 512
   batch_size: 16

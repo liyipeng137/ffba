@@ -1,0 +1,438 @@
+"""Two lens-local Pi3X sequences connected by shared-image bridge batches."""
+
+import gc
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from scipy.spatial.transform import Rotation
+
+from .alignment import (
+    align_shared_images,
+    recover_front_pose_fragments,
+    robust_relative_extrinsic,
+    to_homogeneous,
+    transform_prediction,
+)
+from .geometry import VIEW_NAMES, expand_rig_poses
+
+
+def _serializable(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, dict):
+        return {k: _serializable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_serializable(v) for v in value]
+    return value
+
+
+def load_work_views(prepared_dir, records, size):
+    images, masks = [], []
+    for record in records:
+        image = cv2.imread(str(Path(prepared_dir) / record["path"]))
+        mask = cv2.imread(
+            str(Path(prepared_dir) / record["mask_path"]), cv2.IMREAD_GRAYSCALE
+        )
+        if image is None or mask is None:
+            raise ValueError(f"Missing prepared view: {record['image_name']}")
+        images.append(
+            cv2.cvtColor(
+                cv2.resize(image, (size, size), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_BGR2RGB,
+            )
+        )
+        mask = cv2.resize(mask, (size, size), interpolation=cv2.INTER_NEAREST)
+        masks.append(cv2.erode(mask, np.ones((3, 3), np.uint8)) > 0)
+    tensor = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 255
+    return tensor, np.stack(masks)
+
+
+def _infer(model, images, K, device, poses=None, pose_mask=None):
+    from ffba.initialization.feedforward import run_inference_step_by_step
+
+    # Pi3X ray conditioning uses integer tensor pixels, unlike COLMAP's +0.5.
+    model_K = K.copy()
+    model_K[:2, 2] -= 0.5
+    prediction = run_inference_step_by_step(
+        model,
+        [images],
+        images.shape[-2:],
+        device,
+        intrinsics_batches=[np.repeat(model_K[None], len(images), axis=0)],
+        poses_batches=[poses] if poses is not None else None,
+        pose_masks_batches=[pose_mask] if pose_mask is not None else None,
+    )[0]
+    result = {}
+    for key in ("extrinsic", "intrinsic", "depth", "depth_conf"):
+        result[key] = prediction[key].detach().cpu().numpy()
+    result["depth"] = result["depth"][0]
+    del prediction
+    return result
+
+
+def _lens_sequence(
+    prepared_dir,
+    records,
+    output,
+    model,
+    size,
+    K,
+    device,
+    subset_size,
+    overlap,
+    splitting_type,
+):
+    from ffba.initialization.partition import create_sequence
+
+    output.mkdir(parents=True, exist_ok=True)
+    final_cache = output / "merged.npz"
+    if final_cache.exists() and (output / "alignment.json").exists():
+        return dict(np.load(final_cache)), json.loads(
+            (output / "alignment.json").read_text()
+        )
+    images, masks = load_work_views(prepared_dir, records, size)
+    schedule_path = output / "schedule.json"
+    if schedule_path.exists():
+        ids_groups = [
+            np.asarray(ids, dtype=int) for ids in json.loads(schedule_path.read_text())
+        ]
+    else:
+        sequence = create_sequence(
+            images,
+            [r["image_name"] for r in records],
+            subset_size=subset_size,
+            overlap=overlap,
+            splitting_type=splitting_type,
+        )
+        ids_groups = [
+            ids.cpu().numpy().astype(int) for ids in sequence.subset_to_img_ids.values()
+        ]
+        schedule_path.write_text(json.dumps([ids.tolist() for ids in ids_groups]))
+        del sequence
+    merged = {}
+    previous = None
+    previous_ids = None
+    alignments = []
+    for node, ids in enumerate(ids_groups):
+        cache = output / f"batch_{node:03d}.npz"
+        if cache.exists():
+            prediction = dict(np.load(cache))
+            if not np.array_equal(prediction.pop("ids"), ids):
+                raise ValueError("Cached block identities differ from current schedule")
+        else:
+            prediction = _infer(model, images[ids], K, device)
+            np.savez_compressed(cache, ids=ids, **prediction)
+        if previous is not None:
+            shared = sorted(set(previous_ids) & set(ids))
+            if len(shared) < 2:
+                raise ValueError("Lens-local blocks require at least two shared images")
+            ia = [int(np.flatnonzero(previous_ids == i)[0]) for i in shared]
+            ib = [int(np.flatnonzero(ids == i)[0]) for i in shared]
+            similarity = align_shared_images(
+                previous, prediction, ia, ib, masks[shared]
+            )
+            prediction = transform_prediction(prediction, similarity)
+            alignments.append(
+                {
+                    "parent": node - 1,
+                    "child": node,
+                    "shared_ids": shared,
+                    **_serializable(similarity),
+                }
+            )
+            print(
+                f"[DUALFISH] Lens block {node}: {_serializable(similarity['quality'])}",
+                flush=True,
+            )
+        for local, identity in enumerate(ids):
+            if int(identity) not in merged:
+                merged[int(identity)] = {
+                    key: value[local] for key, value in prediction.items()
+                }
+        previous, previous_ids = prediction, ids
+    result = {
+        key: np.stack([merged[i][key] for i in range(len(records))]) for key in previous
+    }
+    report = {
+        "num_images": len(records),
+        "batches": [ids.tolist() for ids in ids_groups],
+        "alignments": alignments,
+        "view": records[0]["view_name"],
+    }
+    report = _serializable(report)
+    (output / "alignment.json").write_text(json.dumps(report, indent=2))
+    np.savez_compressed(final_cache, **result)
+    del images, masks
+    gc.collect()
+    torch.cuda.empty_cache()
+    return result, report
+
+
+def initialize_dataset(
+    prepared_dir,
+    output_dir,
+    device="cuda",
+    low_size=280,
+    subset_size=120,
+    overlap=5,
+    splitting_type="interleave",
+    back_view="center",
+    capture_stride=1,
+    num_captures=-1,
+    bridge_batches=3,
+    bridge_captures=8,
+    bridge_pose_conditioning=False,
+):
+    from ffba.initialization.feedforward import load_model
+
+    if low_size <= 0 or low_size % 14:
+        raise ValueError("Pi3X low_size must be a positive multiple of 14")
+    if not 2 <= overlap < subset_size or bridge_batches < 1 or bridge_captures < 3:
+        raise ValueError(
+            "Require overlap>=2, subset_size>overlap and bridge_captures>=3"
+        )
+    if back_view not in VIEW_NAMES or capture_stride <= 0:
+        raise ValueError("Invalid main view or capture stride")
+    prepared_dir, output = Path(prepared_dir).resolve(), Path(output_dir).resolve()
+    manifest = json.loads((prepared_dir / "prepared_manifest.json").read_text())
+    if not manifest["person_masks_enabled"]:
+        raise ValueError(
+            "Reconstruction requires person masks; unmasked preparation is diagnostic only"
+        )
+    captures = list(range(len(manifest["captures"])))[::capture_stride]
+    if num_captures > 0:
+        captures = captures[:num_captures]
+    if len(captures) < 3:
+        raise ValueError("Need at least three synchronized captures")
+    config = {
+        "prepared_fingerprint": manifest["fingerprint"],
+        "low_size": low_size,
+        "subset_size": subset_size,
+        "overlap": overlap,
+        "splitting_type": splitting_type,
+        "back_view": back_view,
+        "captures": captures,
+        "bridge_batches": bridge_batches,
+        "bridge_captures": bridge_captures,
+        "pixel_convention": "colmap_half_pi3_integer",
+        "version": 2,
+    }
+    config["bridge_pose_conditioning"] = bridge_pose_conditioning
+    fingerprint = hashlib.sha256(
+        json.dumps(config, sort_keys=True).encode()
+    ).hexdigest()
+    output.mkdir(parents=True, exist_ok=True)
+    config_path = output / "initialization_configuration.json"
+    if (
+        config_path.exists()
+        and json.loads(config_path.read_text())["fingerprint"] != fingerprint
+    ):
+        raise ValueError(
+            "Initialization cache differs; use a separate output directory"
+        )
+    config_path.write_text(
+        json.dumps({"fingerprint": fingerprint, "configuration": config}, indent=2)
+    )
+    final_path = output / "rig_initialization.npz"
+    if final_path.exists():
+        return dict(np.load(final_path)), json.loads(
+            (output / "initialization_report.json").read_text()
+        )
+    torch.set_num_threads(8)
+    torch.manual_seed(42)
+    np.random.seed(42)
+    started = time.time()
+    lookup = {
+        (r["capture_index"], r["lens_index"], r["view_name"]): r
+        for r in manifest["images"]
+    }
+    main_records = [
+        [lookup[t, lens, view] for t in captures]
+        for lens, view in ((0, "center"), (1, back_view))
+    ]
+    K = np.asarray(manifest["work_intrinsics"]) * low_size / manifest["work_size"]
+    K[2, 2] = 1
+    model, device = load_model(device=device)
+    front, front_report = _lens_sequence(
+        prepared_dir,
+        main_records[0],
+        output / "front",
+        model,
+        low_size,
+        K,
+        device,
+        subset_size,
+        overlap,
+        splitting_type,
+    )
+    back, back_report = _lens_sequence(
+        prepared_dir,
+        main_records[1],
+        output / "back",
+        model,
+        low_size,
+        K,
+        device,
+        subset_size,
+        overlap,
+        splitting_type,
+    )
+    bridge_results = []
+    for group_index, positions in enumerate(
+        np.array_split(np.arange(len(captures)), bridge_batches)
+    ):
+        if len(positions) < 3:
+            continue
+        anchors = np.unique(
+            np.linspace(
+                positions[0], positions[-1], min(bridge_captures, len(positions))
+            )
+            .round()
+            .astype(int)
+        )
+        views = [
+            (0, "center"),
+            (0, "left"),
+            (0, "right"),
+            (1, back_view),
+            (1, "left"),
+            (1, "right"),
+        ]
+        views = list(dict.fromkeys(views))
+        records = [
+            lookup[captures[a], lens, view] for a in anchors for lens, view in views
+        ]
+        index = {
+            (r["capture_index"], r["lens_index"], r["view_name"]): i
+            for i, r in enumerate(records)
+        }
+        images, masks = load_work_views(prepared_dir, records, low_size)
+        cache = output / f"bridge_{group_index:03d}.npz"
+        if cache.exists():
+            prediction = dict(np.load(cache))
+        else:
+            poses, pose_mask = None, None
+            if bridge_pose_conditioning:
+                poses, pose_mask = [], []
+                for a in anchors:
+                    front_pose = to_homogeneous(front["extrinsic"][a])
+                    for lens, view in views:
+                        # Rear dummies carry the same temporal motion but are not injected.
+                        view_pose = (
+                            np.asarray(
+                                lookup[captures[a], lens, view]["view_from_lens"]
+                            )
+                            @ front_pose
+                        )
+                        poses.append(np.linalg.inv(view_pose))
+                        pose_mask.append(lens == 0)
+                poses, pose_mask = np.stack(poses), np.asarray(pose_mask)
+            prediction = _infer(model, images, K, device, poses, pose_mask)
+            np.savez_compressed(cache, **prediction)
+        front_ids = [index[captures[a], 0, "center"] for a in anchors]
+        back_ids = [index[captures[a], 1, back_view] for a in anchors]
+        bridge_to_front = align_shared_images(
+            front, prediction, anchors, front_ids, masks[front_ids]
+        )
+        bridge_in_front = transform_prediction(prediction, bridge_to_front)
+        back_to_front = align_shared_images(
+            bridge_in_front, back, back_ids, anchors, masks[back_ids]
+        )
+        score = (
+            bridge_to_front["quality"]["normalized_median_error"]
+            + back_to_front["quality"]["normalized_median_error"]
+        )
+        bridge_results.append(
+            {
+                "batch": group_index,
+                "anchor_positions": anchors.tolist(),
+                "num_views": len(records),
+                "image_ids": [r["image_id"] for r in records],
+                "bridge_to_front": bridge_to_front,
+                "back_to_front": back_to_front,
+                "score": float(score),
+            }
+        )
+        print(
+            f"[DUALFISH] Bridge {group_index}: score={score:.4f}, scale={back_to_front['scale']:.4f}",
+            flush=True,
+        )
+        del images, masks, prediction, bridge_in_front
+    if not bridge_results:
+        raise ValueError("No valid bridge batches")
+    (output / "bridge_report.json").write_text(
+        json.dumps(_serializable(bridge_results), indent=2)
+    )
+    best = min(bridge_results, key=lambda r: r["score"])
+    if best["score"] > 0.2:
+        raise ValueError(
+            f"Bridge alignment too inconsistent: score={best['score']:.4f}"
+        )
+    similarity = best["back_to_front"]
+    for result in bridge_results:
+        transform = result["back_to_front"]
+        relative = Rotation.from_matrix(
+            transform["rotation"] @ similarity["rotation"].T
+        )
+        result["difference_from_selected"] = {
+            "rotation_degrees": float(np.rad2deg(relative.magnitude())),
+            "scale_ratio": transform["scale"] / similarity["scale"],
+            "translation_distance": float(
+                np.linalg.norm(transform["translation"] - similarity["translation"])
+            ),
+        }
+    aligned_back = transform_prediction(back, similarity)
+    front_poses = to_homogeneous(front["extrinsic"])
+    back_poses = to_homogeneous(aligned_back["extrinsic"])
+    # Convert a side main view to its physical lens before synchronized averaging.
+    view_from_lens = np.asarray(main_records[1][0]["view_from_lens"])
+    back_poses = np.linalg.inv(view_from_lens)[None] @ back_poses
+    back_from_rig, rig_quality = robust_relative_extrinsic(front_poses, back_poses)
+    rig_poses, pose_recovery = recover_front_pose_fragments(
+        front_poses, back_poses, back_from_rig
+    )
+    formal_records = [
+        lookup[t, lens, view]
+        for t in captures
+        for lens in (0, 1)
+        for view in VIEW_NAMES
+    ]
+    result = {
+        "rig_from_world": rig_poses,
+        "back_from_rig": back_from_rig,
+        "extrinsics": expand_rig_poses(rig_poses, back_from_rig).reshape(-1, 4, 4),
+        "capture_indices": np.asarray(captures),
+        "image_ids": np.asarray([r["image_id"] for r in formal_records]),
+        "front_unconstrained": front_poses,
+        "back_unconstrained": back_poses,
+        "intrinsics": np.asarray(manifest["work_intrinsics"]),
+    }
+    report = {
+        "fingerprint": fingerprint,
+        "configuration": config,
+        "front": front_report,
+        "back": back_report,
+        "bridges": _serializable(bridge_results),
+        "selected_bridge": best["batch"],
+        "rig_quality": rig_quality,
+        "pose_recovery": pose_recovery,
+        "back_from_rig": back_from_rig.tolist(),
+        "num_formal_images": len(formal_records),
+        "num_rig_frames": len(captures),
+        "auxiliary_cameras_in_final_model": 0,
+        "seconds": time.time() - started,
+    }
+    np.savez_compressed(final_path, **result)
+    (output / "initialization_report.json").write_text(json.dumps(report, indent=2))
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+    print(f"[DUALFISH] Initialization complete: {rig_quality}", flush=True)
+    return result, report

@@ -5,7 +5,10 @@ from ffba.config import parse_args
 
 def main():
     args = parse_args()
-    from ffba.pipeline import run_pipeline
+    if args.input_format == "dualfisheye":
+        from ffba.dualfisheye.pipeline import run_pipeline
+    else:
+        from ffba.pipeline import run_pipeline
 
     run_pipeline(args)
 

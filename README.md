@@ -21,6 +21,46 @@ DINO 内部调度顺序只用于 center / owner 选择，不改变图片身份�
 输入图片需满足当前公共尺寸要求。前馈模式保留 low/high 图片金字塔；先验 pose 模式保留原图工作分辨率。
 先验 pose 是优化初值，BAE 后相机仍会更新；`bae.optimize_intrinsics` 控制内参优化。
 
+### 双鱼眼输入（实验性 lite 路径）
+
+`codex/dualfisheye-rig` 已实现双鱼眼投影、人物 mask、两路 Pi3X、桥接初始化和 rig BAE。
+输入为 `camera1/`、`camera2/` 两个目录，按相对文件名配对同步图片；缺配或重复身份会报错。
+每个时刻生成十张 1024×1024 的 pinhole：前后各 center + 四个 ±45° 视图，水平/垂直 FOV 110°。
+
+```bash
+source /opt/conda/bin/activate
+python run.py --config configs/dualfisheye.yaml \
+  --dataset /kiri/fish_data/dualfish \
+  --output_dir /kiri/tmp/ffba_dualfish/new_run
+```
+
+在已配置 Pi3X、LoMa、PyCOLMAP 4.1 和本项目 BAE 的 CUDA 环境中使用；新增 mask 依赖见
+[requirements-dualfisheye.txt](requirements-dualfisheye.txt)。保持现有 torch/BAE 环境，按需安装增量依赖。
+默认普通 pinhole 路径保持原有行为，双鱼眼目前支持 `lite + ordered`。
+
+圆外与人物区域在 SIFT/LoMa 选点时排除。人物检测覆盖全部人物，使用 YOLO 检测和固定 revision 的
+`ZhengPeng7/BiRefNet-portrait` 细化，再通过源鱼眼像素统一各投影视图的 mask。
+中心/侧向视图的 SIFT 上限分别为 2048/1024，LoMa 为 1024/512；预算在 `dualfisheye` 配置中修改。
+时序召回按采集时刻计算；同镜头同帧的纯旋转视图不构成三角化基线。
+
+前后主干分别运行 Pi3X，少量桥接批次用重复锚点图片的有效静态点图统一坐标系。
+辅助桥接预测不进入最终模型；桥接中出现的正式侧向图片仍属于每时刻的十视图。
+一条主干出现明显局部跳变而另一路连续时，可用同步另一路 pose 恢复初值；不会整段平均漂移轨迹。
+最终 PyCOLMAP 模型包含一个 Rig、十个虚拟 camera/sensor、每个采集时刻一个 Frame。
+BAE 优化每时刻 rig pose、三维点和一份共享后镜头 SE(3)，同镜头五视图始终共光心且固定相对旋转。
+工作 K 由投影固定，因此需 `bae.optimize_intrinsics: false`。
+
+未知源内参先使用共享的等距投影初值：名义 FOV 200°、圆心在图像中心、半径为短边的一半乘 25/24。
+这些是初值，不是测量标定；可通过 `dualfisheye.calibration_json` 提供两镜头的共享标定。
+可选自标定脚本 `scripts/calibrate_dualfisheye.py` 使用已有静态 tracks 提议焦距，默认固定畸变和主点。
+`--refine_distortion` 开放四个畸变系数；外圈非单调的候选会被拒绝。标定拟合误差下降不代表质量 A/B 已通过，候选不会自动替换投影。
+前后基线使用场景单位，未做度量标定。
+
+完整测试集已通过分阶段脚本运行：200 个 Frame / 2000 张工作图像，最终约 26.2 万点、72.2 万观测，
+重投影中位数 1.33 px / P90 3.06 px，mask 区域观测为零。8 个前路跳变初值由同步后路恢复，最终轨迹不再有这些跳变。
+本次 A/B 沿用首次完整运行的匹配图；统一入口尚未从空缓存完整复跑。源鱼眼自标定的 pinhole 重建 A/B 和 VGGSfM rig 适配仍为后续实验。
+详细设计、试验目录和验收记录见 [双鱼眼 rig 设计](.ai/plan/dualfisheye_rig_design.md)。
+
 ### 轻量模式 CLI（云端 789_room）
 
 在已配置的 Ubuntu / RTX 4090 环境中，从当前整理分支运行：

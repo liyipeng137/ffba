@@ -96,6 +96,20 @@ def test_nullable_final_delta_and_unknown_repository_field(tmp_path, monkeypatch
         load_config()
 
 
+def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp_path):
+    assert flatten(load_config())["input_format"] == "pinhole"
+    args = parse_args(["--dataset", "images", "--output_dir", "out", "--config",
+                       str(DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml")])
+    assert args.input_format == "dualfisheye" and args.mode == "lite"
+    assert args.dualfish_work_size == 1024 and args.dualfish_bridge_pose_conditioning
+    for text in ("input:\n  format: dualfisheye\n",
+                 "pipeline:\n  mode: lite\n  input_order: unordered\ninput:\n  format: dualfisheye\n"):
+        path = tmp_path / "unsupported.yaml"
+        path.write_text(text)
+        with pytest.raises(ValueError, match="requires"):
+            load_config(path)
+
+
 def test_dino_order_keeps_image_identity_and_valid_owners():
     similarity = np.array(
         [

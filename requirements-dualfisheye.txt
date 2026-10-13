@@ -1,0 +1,5 @@
+# Incremental dependencies from the validated /opt/conda environment.
+# Pi3X, LoMa, the custom PyCOLMAP/PyPose/BAE runtime and torch are configured separately.
+ultralytics==8.4.176
+transformers==5.0.0
+timm==1.0.28

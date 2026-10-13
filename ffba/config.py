@@ -1,10 +1,10 @@
 """One configuration source for the formal pipeline, without GPU imports."""
 
 import argparse
-from copy import deepcopy
-from pathlib import Path
 import math
+from copy import deepcopy
 from functools import lru_cache
+from pathlib import Path
 from types import SimpleNamespace
 
 import yaml
@@ -108,6 +108,8 @@ def validate(config):
         if not valid or (type(value) is float and not math.isfinite(value)):
             raise ValueError(f"Invalid value/type for {path}: expected finite {kind}")
     choices = {
+        "input.format": {"pinhole", "dualfisheye"},
+        "dualfisheye.back_view": {"center", "left", "right", "up", "down"},
         "pipeline.mode": {"standard", "lite"},
         "pipeline.input_order": {"ordered", "unordered"},
         "prior.vggsfm.group_strategy": {"projected_overlap", "sift_pose_dino"},
@@ -195,6 +197,25 @@ def validate(config):
         raise ValueError(
             "LoMa lite has no observation cap; set bae.max_observations to 0"
         )
+    if values["input_format"] == "dualfisheye":
+        if values["bae_optimize_intrinsics"]:
+            raise ValueError("Dual-fisheye requires bae.optimize_intrinsics=false: work K is fixed by rendering")
+        if values["bae_fix_gauge"] != "two_cams" or values["bae_robust_loss"] != "huber":
+            raise ValueError("Dual-fisheye currently requires bae.fix_gauge=two_cams and robust_loss=huber")
+        if not values["device"].startswith("cuda"):
+            raise ValueError("Dual-fisheye rig BAE currently requires a CUDA device")
+        if values["mode"] != "lite" or values["input_order"] != "ordered":
+            raise ValueError("Dual-fisheye currently requires pipeline.mode=lite and ordered synchronized captures")
+        for key in ("work_size", "low_size", "bridge_batches", "bridge_captures", "pose_neighbors",
+                    "sift_center_budget", "sift_side_budget", "loma_center_budget", "loma_side_budget"):
+            if values[f"dualfish_{key}"] <= 0:
+                raise ValueError(f"dualfisheye.{key} must be positive")
+        if values["dualfish_low_size"] % 14:
+            raise ValueError("dualfisheye.low_size must be a multiple of 14")
+        if not 180 < values["dualfish_source_fov"] <= 220 or values["dualfish_radius_scale"] <= 0:
+            raise ValueError("Dual-fisheye source_fov must be in (180, 220] and radius_scale positive")
+        if values["dualfish_bridge_captures"] < 3 or values["overlap"] < 2:
+            raise ValueError("Dual-fisheye requires bridge_captures>=3 and feedforward.overlap>=2")
     return config
 
 
@@ -227,6 +248,8 @@ def parse_args(argv=None):
     cli = parser.parse_args(argv)
     try:
         config = load_config(cli.config, mode=cli.mode, input_order=cli.input_order)
+        if config["input"]["format"] == "dualfisheye" and cli.prior_transforms_json:
+            raise ValueError("Dual-fisheye prior_transforms_json is not supported")
     except (ValueError, OSError, yaml.YAMLError) as exc:
         parser.error(str(exc))
     values = flatten(config)
@@ -282,6 +305,7 @@ def save_resolved_config(args, output_dir, *, group_resolution=None):
 
 
 FIELD_MAP = {
+    "input.format": "input_format",
     "input.num_images": "num_images",
     "input.subsample": "subsample",
     "input.stage1_downscale_n": "stage1_downscale_n",
@@ -359,6 +383,7 @@ FIXED = {
 }
 
 FIELD_TYPES = {
+    "input.format": "str",
     "input.num_images": "int",
     "input.subsample": "int",
     "input.stage1_downscale_n": "int",
@@ -425,3 +450,13 @@ FIELD_TYPES = {
     "pipeline.mode": "str",
     "pipeline.input_order": "str",
 }
+
+for _key, _kind in {
+    "work_size": "int", "source_fov": "float", "radius_scale": "float",
+    "calibration_json": "str", "detector": "str", "low_size": "int", "back_view": "str",
+    "bridge_batches": "int", "bridge_captures": "int", "bridge_pose_conditioning": "bool",
+    "pose_neighbors": "int", "sift_center_budget": "int", "sift_side_budget": "int",
+    "loma_center_budget": "int", "loma_side_budget": "int", "optimize_extrinsics": "bool",
+}.items():
+    FIELD_MAP[f"dualfisheye.{_key}"] = f"dualfish_{_key}"
+    FIELD_TYPES[f"dualfisheye.{_key}"] = _kind
