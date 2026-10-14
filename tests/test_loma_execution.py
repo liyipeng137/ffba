@@ -1,24 +1,25 @@
 """CPU contracts; real LoMa numerical checks live in scripts/check_loma_execution.py."""
 
 import ast
-from contextlib import nullcontext
 import json
-from pathlib import Path
 import sys
 import threading
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-from PIL import Image
 import pytest
+from PIL import Image
 
 from utils import loma_prior as loma
 from utils.loma_execution import (
     GeometryQueue,
+    _rgb_to_chw_float32,
     bucket_batches,
     image_shape,
-    prepare_image,
     prefetch_batches,
+    prepare_image,
     validate_execution,
 )
 
@@ -70,19 +71,23 @@ def native_loader(relative, class_name, method):
 
 
 @pytest.mark.parametrize(
-    "size,mode,aspect",
+    "size,mode,aspect,extension",
     [
-        ((127, 83), "RGB", True),
-        ((731, 1297), "RGB", True),
-        ((1433, 891), "L", True),
-        ((93, 107), "RGBA", False),
+        ((127, 83), "RGB", True, "png"),
+        ((731, 1297), "RGB", True, "png"),
+        ((1433, 891), "L", True, "png"),
+        ((93, 107), "RGBA", False, "png"),
+        ((1024, 1024), "RGB", True, "jpg"),
+        ((1337, 853), "RGB", True, "jpg"),
     ],
 )
-def test_preprocessing_matches_vendored_loaders_exactly(tmp_path, size, mode, aspect):
+def test_preprocessing_matches_vendored_loaders_exactly(
+    tmp_path, size, mode, aspect, extension
+):
     channels = {"RGB": 3, "RGBA": 4}.get(mode)
     shape = (size[1], size[0]) + ((channels,) if channels else ())
     pixels = np.random.default_rng(24).integers(0, 256, shape, dtype=np.uint8)
-    path = tmp_path / "image.png"
+    path = tmp_path / f"image.{extension}"
     Image.fromarray(pixels).save(path)
     cfg = SimpleNamespace(resize=1024, keep_aspect_ratio=aspect)
     native_detector = native_loader("detector/dad.py", "DaD", "load_image")(
@@ -94,8 +99,24 @@ def test_preprocessing_matches_vendored_loaders_exactly(tmp_path, size, mode, as
     prepared = prepare_image(path, keep_aspect_ratio=aspect)
     np.testing.assert_array_equal(prepared["detector"], native_detector)
     np.testing.assert_array_equal(prepared["descriptor"], native_descriptor)
+    for name, native in (
+        ("detector", native_detector),
+        ("descriptor", native_descriptor),
+    ):
+        assert prepared[name].dtype == native.dtype == np.dtype(np.float32)
+        assert prepared[name].strides == native.strides
     assert prepared["image_size_hw"] == size[::-1]
     assert image_shape(path, keep_aspect_ratio=aspect) == native_detector.shape[:0:-1]
+
+
+def test_rgb_normalization_matches_native_for_every_uint8_intensity():
+    pixels = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    pixels = np.stack((pixels, pixels[::-1], pixels[:, ::-1]), axis=-1)
+    native = (pixels / 255.0).transpose(2, 0, 1).astype(np.float32)
+    prepared = _rgb_to_chw_float32(Image.fromarray(pixels))
+    # Integer views assert equality of the floating point bit patterns.
+    np.testing.assert_array_equal(prepared.view(np.uint32), native.view(np.uint32))
+    assert prepared.strides == native.strides
 
 
 def test_preprocessing_errors_identify_input(tmp_path):

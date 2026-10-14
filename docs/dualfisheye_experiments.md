@@ -1,6 +1,6 @@
 # 双鱼眼历史实验与结论
 
-本页记录 2026-10-13～14 在 `codex/dualfisheye-rig` 上完成的研究和验证。
+本页记录 2026-10-13～15 在 `codex/dualfisheye-rig` 上完成的研究和验证。
 正式运行入口见 [README](../README.md)，当前设计见 [rig 设计](../.ai/plan/dualfisheye_rig_design.md)。
 GeoCalib 试验实现已从项目移除，本页保留结论、数值与历史产物，不提供其可执行流程。
 下列绝对路径指此次机器上的历史结果，不是正式运行依赖。
@@ -285,3 +285,48 @@ driver free 恢复到 23.13 GiB，优化通过且加权误差下降。重载改�
 故比原失败输入多 31 点/84 观测；它是缓存交接回归，不是质量对照。
 
 此次独立复跑与缓存回归产物位于 `/kiri/tmp/ffba_dualfish/oom_tmptest120/`。
+
+## 等价的重复计算优化
+
+效率目标是保持相同模型、匹配和几何约束，移除重复工作；减少 LoMa 层数、特征数或 pair
+属于改变计算/约束的质量与速度取舍，不作为此目标的默认优化。
+
+去重原先对每条观测计算投影误差，即使同一镜头/时刻分组只有一条观测、不需要排序选择。
+初次去重后的 BAE 与过滤不添加观测，之后的去重检查仍重复执行了这些投影。
+现在先分组，仅重复组计算原有误差并按原有 `(error, image_id, point2D_idx)` 排序，
+同时缓存本次调用内不变的相机 pose/K。跨时刻支持不足的点删除规则保持相同。
+
+对 120 对数据的两份真实快照分别执行原、新实现，仅计去重函数，不计模型读取与保存：
+
+| 输入快照 | 原耗时 | 新耗时 | 验证 |
+| --- | ---: | ---: | --- |
+| `triangulated_1` | 48.227 s | 20.443 s | 删除统计相同；全部五个 COLMAP binary 的 SHA256 相同 |
+| `refined_1`，已有唯一镜头/时刻观测 | 29.057 s | 1.959 s | 删除统计相同；全部五个 COLMAP binary 的 SHA256 相同 |
+
+这是两个单次函数对照，不是完整流程提速倍数。最终观测报告复用最后一轮相同几何的统计，
+BAE 最终误差复用最后一步的结果，避免两处重复统计；未改优化过程。
+7 项相关 rig/BAE/去重测试通过。快照、对照脚本、逐文件 hash 与计时保存于
+`/kiri/tmp/ffba_dualfish/efficiency_audit/`。
+
+审查还发现中间颜色提取的重复开销：本机 pycolmap 4.1.0 的三角化入口在尾部无条件执行
+颜色提取，设置 `extract_colors=False` 未阻止这一操作；三份 `triangulated_*` 实物都已有非黑颜色。
+后续几何优化与轨迹筛选不读取颜色，最终还会按最终 tracks 重新提取颜色。
+这一项暂未更改：需要在真正执行的 controller 路径禁用中间提色，并核验最终几何与颜色。
+上游依据：[TriangulateReconstruction](https://github.com/colmap/colmap/blob/4.1.0/src/colmap/controllers/incremental_pipeline.cc#L724)。
+
+保持完整 9 层模型的 batch=2/4/8 小样本对照复用相同的 96 个 pair 和固定特征，
+不 padding、不重复尾 pair，预热后交替执行五次。matcher GPU 中位数分别为
+1.007/0.491/0.326 s，4/8 的吞吐为 2 的 2.05/3.09 倍。
+但只有 1/3 个 pair 的匹配索引列表与 batch=2 完全一致，共享匹配分数最大差为 0.569；
+原因尚未定位，不能据此认定结果等价，默认 batch 保持 2。
+有变化的 95 对重做固定 seed 的几何验证，batch=2/4/8 的内点总量为
+15,024/15,034/15,026；这些数量接近也不能替代完整质量对照。
+报告为上述审查目录内的 `batching_comparison.json`。
+
+LoMa 的 CPU 图片预处理也存在可等价移除的 float64 中间数组：RGB uint8 转 HWC float32，
+原位除以 255，再转 CHW，与原始 float64 除法后转 float32 的所有 256 个像素强度逐位相同。
+原有 RGB 转换、PIL resize、最终 dtype 和 strides 均保留；native loader 与实际 12 张工作 JPEG
+的逐位对照通过，26 项 LoMa 执行测试通过。
+12 张真实图片五轮交错计时，中位数从 0.403337 降到 0.326148 s（预处理减少 19.14%）；
+这一局部数字不代表完整特征提取或整个流程提速。
+报告与脚本为同一目录下的 `preprocessing_comparison.json`、`compare_preprocessing.py`。

@@ -87,3 +87,50 @@ def test_database_keeps_nontrivial_frame_sensor_identities(tmp_path):
         assert len(database.read_all_rigs()) == 1
     finally:
         database.close()
+
+
+def test_pruning_preserves_ranking_ties_and_distinct_capture_support():
+    pycolmap = pytest.importorskip("pycolmap")
+    from ffba.dualfisheye.reconstruction import prune_duplicate_observations
+
+    records, captures, poses, E = scene()
+    reconstruction = build_rig_reconstruction(
+        records, captures, poses, E, pinhole_intrinsics(), 1024
+    )
+
+    def add_point(xyz, image_ids, offsets=None):
+        xyz = np.asarray(xyz, dtype=float)
+        offsets = offsets or {}
+        track = pycolmap.Track()
+        for image_id in image_ids:
+            image = reconstruction.images[image_id]
+            f, cx, cy = reconstruction.cameras[image.camera_id].params
+            local = image.cam_from_world().matrix() @ np.r_[xyz, 1]
+            xy = local[:2] / local[2] * f + [cx, cy]
+            index = len(image.points2D)
+            image.points2D.append(pycolmap.Point2D(xy + offsets.get(image_id, 0)))
+            track.add_element(image_id, index)
+        return reconstruction.add_point3D(xyz, track)
+
+    ranked = add_point([0, 0, 10], [1, 2, 3, 11], {1: 2})
+    one_capture = add_point([0.1, 0, 10], [4, 5])
+    unique = add_point([0.2, 0, 10], [1, 11, 21])
+    behind = add_point([0, 0, 10], [6, 7, 16])
+    xyz_before = {i: p.xyz.copy() for i, p in reconstruction.points3D.items()}
+
+    report = prune_duplicate_observations(reconstruction)
+
+    assert report["duplicate_same_lens_capture_observations_removed"] == 3
+    assert report["insufficient_capture_times_points_removed"] == 1
+    assert one_capture not in reconstruction.points3D
+    assert {e.image_id for e in reconstruction.points3D[ranked].track.elements} == {2, 11}
+    assert {e.image_id for e in reconstruction.points3D[unique].track.elements} == {1, 11, 21}
+    assert {e.image_id for e in reconstruction.points3D[behind].track.elements} == {6, 16}
+    for point_id, point in reconstruction.points3D.items():
+        np.testing.assert_array_equal(point.xyz, xyz_before[point_id])
+
+    assert prune_duplicate_observations(reconstruction) == {
+        "duplicate_same_lens_capture_observations_removed": 0,
+        "insufficient_capture_times_points_removed": 0,
+        "min_capture_times": 2,
+    }

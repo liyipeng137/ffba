@@ -264,7 +264,7 @@ def bundle_adjust_rig(
         current = metrics()
         history.append(current)
         print(f"[RIG-BAE] {iteration + 1}/{iterations}: {current}", flush=True)
-    after = metrics()
+    after = history[-1] if history else before
     poses = model.pose.detach().cpu().numpy()
     for frame_id, pose in zip(problem.image_ids, poses, strict=True):
         reconstruction.frames[frame_id].rig_from_world = _rigid3d_from_pycolmap_params(

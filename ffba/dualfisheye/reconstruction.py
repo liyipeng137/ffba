@@ -57,33 +57,52 @@ def prune_duplicate_observations(reconstruction, min_capture_times=2):
     """A track gets at most one observation per physical lens per capture."""
     duplicates = 0
     removed_points = 0
+    # Camera geometry is constant during this pass. A singleton group needs no
+    # reprojection ranking, including the already-deduplicated post-BA tracks.
+    image_groups = {
+        image_id: (image.frame_id, (image.camera_id - 1) // 5)
+        for image_id, image in reconstruction.images.items()
+    }
+    projection = {}
+
+    def observation_error(point, image_id, point2d):
+        if image_id not in projection:
+            image = reconstruction.images[image_id]
+            projection[image_id] = (
+                image,
+                image.cam_from_world().matrix(),
+                reconstruction.cameras[image.camera_id].params,
+            )
+        image, pose, params = projection[image_id]
+        local = pose @ np.r_[point.xyz, 1]
+        if not local[2] > 0:
+            return np.inf
+        f, cx, cy = params
+        projected = local[:2] / local[2] * f + [cx, cy]
+        return float(np.linalg.norm(projected - image.points2D[point2d].xy))
+
     for point_id in list(reconstruction.points3D):
         if point_id not in reconstruction.points3D:
             continue
         point = reconstruction.points3D[point_id]
         groups = {}
         for element in point.track.elements:
-            image = reconstruction.images[element.image_id]
-            camera = reconstruction.cameras[image.camera_id]
-            local = image.cam_from_world().matrix() @ np.r_[point.xyz, 1]
-            if local[2] > 0:
-                f, cx, cy = camera.params
-                projected = local[:2] / local[2] * f + [cx, cy]
-                error = float(
-                    np.linalg.norm(projected - image.points2D[element.point2D_idx].xy)
-                )
-            else:
-                error = np.inf
-            group = (image.frame_id, (image.camera_id - 1) // 5)
+            group = image_groups[element.image_id]
             groups.setdefault(group, []).append(
-                (error, element.image_id, element.point2D_idx)
+                (element.image_id, element.point2D_idx)
             )
         if len({group[0] for group in groups}) < min_capture_times:
             reconstruction.delete_point3D(point_id)
             removed_points += 1
             continue
         for elements in groups.values():
-            for _, image_id, point2d in sorted(elements)[1:]:
+            if len(elements) < 2:
+                continue
+            ranked = sorted(
+                (observation_error(point, image_id, point2d), image_id, point2d)
+                for image_id, point2d in elements
+            )
+            for _, image_id, point2d in ranked[1:]:
                 if point_id in reconstruction.points3D:
                     reconstruction.delete_observation(image_id, point2d)
                     duplicates += 1
@@ -453,7 +472,8 @@ def refine_rig_database(
     reconstruction.write(str(final_dir))
     reconstruction.export_PLY(str(output / "points.ply"))
     report["final_rig"] = audit_rig(pycolmap.Reconstruction(str(final_dir)))
-    report["final_observations"] = observation_errors(reconstruction)
+    # Color extraction and serialization do not alter geometric observations.
+    report["final_observations"] = report["iterations"][-1]["observations"]
     mask_violations = 0
     for record in records:
         mask = cv2.imread(str(prepared_dir / record["mask_path"]), cv2.IMREAD_GRAYSCALE)
