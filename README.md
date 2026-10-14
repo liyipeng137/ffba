@@ -72,6 +72,19 @@ python scripts/export_dualfisheye.py \
 `--refine_distortion` 开放四个畸变系数；外圈非单调的候选会被拒绝。标定拟合误差下降不代表质量 A/B 已通过，候选不会自动替换投影。
 前后基线使用场景单位，未做度量标定。
 
+若保留原始 INSV，可先提取文件记录的镜头标定：
+
+```bash
+python scripts/extract_insv_calibration.py /path/to/video.insv \
+  --output_dir /path/to/insv_metadata --working_size 1920
+```
+
+该工具只读取小段文件尾部 metadata，不解码完整视频，不改写 INSV，也不依赖 protobuf。
+输出保留原始 offset、镜头模型和标定像素域；`--working_size` 仅给出未经裁切、旋转与像素约定验证的条件性缩放。
+OneRS 测试文件包含两镜头 V3 标定：Mei 统一球面模型加 Brown 畸变，参数不能直接传给当前 `calibration_json`。
+已有前路测试帧与该文件视频流的 180° 半转、缩放对应已验证；另一路绑定及标定域到编码像素的变换仍需核对。
+提取报告不会自动替换当前粗投影。实际采用需要正确模型/近似、重投影与完整重建质量 A/B。
+
 完整测试集已通过分阶段脚本运行：200 个 Frame / 2000 张工作图像。时序初始化无需同步后路替换初值，
 最终约 26.4 万点、72.3 万观测，重投影中位数 1.35 px / P90 3.09 px，mask 区域观测为零，时间步长无六倍中位数以上的跳变。
 原外观排序加八帧局部恢复的对照为 1.33 px / P90 3.06 px；时序改善初始化连续性，最终像素误差相近。
