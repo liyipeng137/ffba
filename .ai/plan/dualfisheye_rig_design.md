@@ -396,3 +396,14 @@ OneRS完整同graph3×20：rough264174点/722192观测，中位1.34994/P903.078 
 fixed INSV269009点/954074观测，中位0.81258/P902.26555，观测+32.1%，平均track2.734→3.547，
 frame min756→830、median3426.5→4867。两branch均mask=0、negative=0、2000images/2000masks portable校验通过。
 fixed INSV基线0.049997场景单位、同镜头光心差<8e-14；这些单位不能直接比较成物理米。
+
+X6完整同graph3×20：rough107904点/415167观测、中位1.55766/P903.29703 workpx；
+fixed INSV88261点/519146观测、中位0.94388/P902.58222，观测+25.0%，平均track3.848→5.882，
+frame min3020→4653、median4184→5459。点数减少但tracks明显更长，不能单凭点数评价提升。
+两branch mask=0、negative=0、960images/960masks portable校验通过；固定sensor误差<6e-16、共光心差<5e-15。
+fixed INSV基线0.0319675场景单位。四个完整对照均exit0，汇总见 `insv_ab/reconstruction_comparison.json`。
+
+最终验证：205项测试通过（5个上游告警），新增/改动的dualfisheye模块及脚本Ruff、编译、help和diff check通过。
+真实auto模式读取两份INSV后，与实验typed source JSON逐字段一致。默认仍不自动做源焦距外循环。
+OneRS source association存在前述命名先验限制，控制实验使用运输的共同匹配图，没有把旧E/F/H当作新的几何验证；
+统一入口尚未以空缓存重新提取所有INSV投影的描述子并全流程复跑。
