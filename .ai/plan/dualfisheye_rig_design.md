@@ -2,7 +2,7 @@
 
 日期：2026-10-13。工作分支：`codex/dualfisheye-rig`，基于 `main` 的 `4def3fc`。
 
-状态：实验性 lite 路径已实现，并完成 200 对测试数据的分阶段重建验证。统一入口已接入；完整试验在分阶段脚本上运行，尚未从空缓存复跑统一入口。源自标定的投影 A/B 和 VGGSfM rig group 为后续实验。
+状态：实验性 lite 路径已实现，并完成 200 对测试数据的分阶段重建验证。统一入口已接入；完整试验在分阶段脚本上运行，尚未从空缓存复跑统一入口。INSV投影 A/B、源焦距外循环与 GeoCalib center 对照已完成；少量图片从零鱼眼SfM自标定与 VGGSfM rig group 仍待验证。
 
 ## 已确认的输入和目标
 
@@ -407,3 +407,39 @@ fixed INSV基线0.0319675场景单位。四个完整对照均exit0，汇总见 `
 真实auto模式读取两份INSV后，与实验typed source JSON逐字段一致。默认仍不自动做源焦距外循环。
 OneRS source association存在前述命名先验限制，控制实验使用运输的共同匹配图，没有把旧E/F/H当作新的几何验证；
 统一入口尚未以空缓存重新提取所有INSV投影的描述子并全流程复跑。
+
+## 2026-10-14 GeoCalib center 残余畸变验证
+
+少量原图鱼眼 SfM 尚未启动；本次验证替代的轻量候选来源为 GeoCalib。
+官方 checkout `1dedb29f94fc11b896c5f572005978aeebccd67f`，使用 distorted 权重，
+原始粗投影的前后各16个均匀时刻 center，共享有效f/k1、每图重力独立；不使用INSV参数。
+RGB不填人物mask，valid/person mask乘到 up/latitude confidence。
+
+当前外部实现的固定focal/shared k1更新维有错误，以独立adapter修正；free focal行为与上游一致。
+320图整数主点160按align_corners=False恢复到1024整数主点513.1，COLMAP为513.6，
+原上游简单缩放得到512的结果保留为未用于评分的参考。以center_shift_only对照区分移心与畸变。
+原始 fields 冻结缓存，绑定输入图/mask哈希、代码revision、权重SHA和预处理配置；
+Brown k1去畸变使用精确单调分支逆解，图片、mask与特征坐标一致变换。
+
+预BA粗Pi3X seed中center>=3captures的tracks先随机冻20k(seed42)、80/20整track切分，
+heldout整条排除碰到16个GeoCalib输入时刻者。各branch公共域相同、不按误差过滤、
+从同一pose重新三角化train XYZ、同gauge和20iter BAE；首/末时刻三角化heldout，其他时刻测试。
+评分回到固定原始鱼眼像素，避免输出缩放降低work-pixel残差造成误判。
+200帧train15998/60146obs，heldout3079tracks/4947tests；96帧train15999/91184obs，heldout1583/3121tests。
+所有heldout三维链接为0，四branch gauge与测试分母逐项相同。
+
+| 数据 | baseline中位/P90/invalid | fixed focal | free focal | center shift |
+| --- | --- | --- | --- | --- |
+| 200 | 4.016/19.530/61 | 3.110/18.269/63 | 4.698/21.823/57 | 4.303/20.168/65 |
+| 96 | 5.201/27.980/90 | 4.927/27.828/87 | 6.196/37.780/117 | 5.220/28.034/83 |
+
+固定focal中位改善22.6%/5.3%，两lens都改善；200帧Q3/Q4尾部和有限RMSE仍有退化。
+固定focal完整输出几何覆盖front/back为88.69%/85.71%、97.67%/95.65%；
+自由focal为64.53%/62.95%、88.72%/87.55%，且独立精度更差，不接受自由焦距候选。
+固定focal有有限几何收益和覆盖代价，仅保留可选center试验；未更新源鱼眼模型、其余8个views或默认pipeline。
+未重跑校正图片的Pi3X和fresh特征匹配，本次结论限定于同初值、同特征graph的20iter对照。
+
+每branch导出400/192张1024 center图片及mask、2sensor/1rig/200或96frames与pose manifest，
+源标定仍为粗估；几何无效输出填黑，人物mask仅用于排除特征，保留有效RGB。
+工具：scripts/try_geocalib_centers.py、scripts/evaluate_geocalib_centers.py；
+结果：/kiri/tmp/ffba_dualfish/geocalib_center/{old200,second96}/evaluation/center_source_pixel_evaluation.json。

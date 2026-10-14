@@ -144,6 +144,44 @@ OneRS 可明确选择 `initialization_projection: estimated` 保留粗投影初�
 X6为2.458/18.625与2.464/18.644 px（中位数/P90）。未证实额外正向收益，因此保留优化能力，默认不自动采用候选。
 未经物理真值验证，以上只能证明固定源观测的几何一致性改善。
 
+可选的 GeoCalib center 试验使用每路 16 张粗投影图片，前后分别共享一个 `simple_radial` 模型，
+人物和无效区域通过 Perspective Field 的 confidence 排除，RGB 保留。
+不使用 INSV 参数；GeoCalib 权重和代码作为独立外部依赖，不进入默认流程。
+
+```bash
+python scripts/try_geocalib_centers.py \
+  --prepared-dir /path/to/estimated_prepared \
+  --output-dir /path/to/geocalib_calibration \
+  --geocalib-repo /path/to/GeoCalib --num-captures 16
+
+python scripts/evaluate_geocalib_centers.py \
+  --calibration-json /path/to/geocalib_calibration/free_focal/shared_calibration.json \
+  --calibration-json /path/to/geocalib_calibration/fixed_focal/shared_calibration.json \
+  --prepared-dir /path/to/estimated_prepared \
+  --seed-model /path/to/pre_ba/triangulated_1 \
+  --output-dir /path/to/geocalib_evaluation
+```
+
+候选使用精确 Brown 逆映射生成固定 1024²/110° 图片，同步更新 mask 和特征坐标。
+GeoCalib 的整数像素主点按真实 resize 的半像素规则恢复到原图，再转换到 COLMAP 坐标；
+适配层修正上游固定焦距时共享 `k1` 的参数更新索引，未修改外部源码。
+每批从首次 BAE 前的 center tracks 冻结 20k，16k训练；整条留出 tracks 排除所有16个标定时刻。
+四个分支使用相同粗 Pi3X poses、公共观测与 gauge、各20次BAE，
+在原始鱼眼像素中预测留出 tracks 的中间时刻，失败计入分母，不按误差过滤。
+
+| 数据 | 未校正中位数 / P90 | 固定焦距、共享 k1 | 共享焦距和 k1 | 测试观测 |
+| --- | --- | --- | --- | --- |
+| 200 帧 | 4.016 / 19.530 | 3.110 / 18.269 | 4.698 / 21.823 | 4947 |
+| 96 帧 | 5.201 / 27.980 | 4.927 / 27.828 | 6.196 / 37.780 | 3121 |
+
+固定焦距版中位数分别改善22.6%/5.3%，仅移心对照没有同样收益。
+200帧无效预测61→63、有限误差RMSE19.14→19.92，部分时间段尾部变差；96帧无效预测90→87。
+二次校正也不能补回首次投影没采样的区域：固定焦距版前/后几何覆盖为88.7%/85.7%与97.7%/95.7%；
+自由焦距版覆盖更低，且两批留出误差均退化。因此保留为中心视图可选试验，不自动启用、不套用到其他八个视图。
+本试验运输已有匹配图，未重跑校正图片的 Pi3X、特征提取或完整十视图流水线。
+每分支 `downstream/` 已输出两路 center 图片、mask、对应两相机 rig/frame sparse 模型与 `pose_manifest.json`。
+结果索引为 `/kiri/tmp/ffba_dualfish/geocalib_center/quality_summary.json`。
+
 OneRS完整3轮×20iter同匹配图：粗投影264174点/722192观测、最终工作px中位1.350/P90 3.078；
 INSV269009点/954074观测、中位0.813/P90 2.266，平均track长度2.734→3.547，最弱frame观测756→830。
 两者mask内观测和负深度均0，2000张图像/2000份mask及最终pose均已导出并校验。
