@@ -1,0 +1,13 @@
+pipeline:
+  mode: lite
+  input_order: ordered
+input:
+  format: dualfisheye
+dualfisheye:
+  input_type: insv
+  max_frame_pairs: 200
+  insv_companion_path: ""
+  insv_mapping_json: ""
+bae:
+  optimize_intrinsics: false
+  huber_delta: 2.0

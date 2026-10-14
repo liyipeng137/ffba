@@ -1,6 +1,6 @@
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -103,6 +103,7 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     assert args.input_format == "dualfisheye" and args.mode == "lite"
     assert args.dualfish_work_size == 1024 and args.dualfish_bridge_pose_conditioning
     assert args.dualfish_sequence_order == "temporal"
+    assert args.dualfish_input_type == "images"
     for sequence_order in ("temporal", "appearance"):
         path = tmp_path / f"dualfish_{sequence_order}.yaml"
         path.write_text(
@@ -121,6 +122,51 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
         path.write_text(text)
         with pytest.raises(ValueError, match="requires"):
             load_config(path)
+
+
+def test_insv_config_selects_uniform_video_sampling():
+    args = parse_args([
+        "--dataset", "capture.insv", "--output_dir", "out", "--config",
+        str(DEFAULT_CONFIG.parent / "configs/dualfisheye_insv.yaml"),
+    ])
+    assert args.input_format == "dualfisheye" and args.dualfish_input_type == "insv"
+    assert args.dualfish_max_frame_pairs == 200
+    assert args.subsample == 1 and args.num_images == -1
+    assert not args.dualfish_insv_companion_path
+
+
+def test_insv_cli_preserves_the_sibling_directory_of_a_symlink(tmp_path):
+    source = tmp_path / "original.insv"
+    source.touch()
+    folder = tmp_path / "paired"
+    folder.mkdir()
+    link = folder / "VID_sample_00_001.insv"
+    link.symlink_to(source)
+    args = parse_args([
+        "--dataset", str(link), "--output_dir", str(tmp_path / "out"), "--config",
+        str(DEFAULT_CONFIG.parent / "configs/dualfisheye_insv.yaml"),
+    ])
+    assert args.dataset == str(link.absolute())
+
+
+@pytest.mark.parametrize("override,message", [
+    ("dualfisheye:\n  input_type: video\n", "input_type"),
+    ("dualfisheye:\n  input_type: insv\n  max_frame_pairs: 2\n", "at least 3"),
+    ("dualfisheye:\n  input_type: insv\n  max_frame_pairs: true\n", "max_frame_pairs"),
+    ("dualfisheye:\n  input_type: insv\ninput:\n  subsample: 2\n", "uniform sampling"),
+    ("dualfisheye:\n  input_type: insv\ninput:\n  num_images: 50\n", "uniform sampling"),
+    ("dualfisheye:\n  insv_companion_path: other.insv\n", "require"),
+    ("dualfisheye:\n  calibration_source: auto\n", "Unknown configuration field"),
+])
+def test_dualfisheye_input_policy_rejects_ambiguous_settings(tmp_path, override, message):
+    config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml").read_text())
+    supplied = yaml.safe_load(override)
+    for key, value in supplied.items():
+        config.setdefault(key, {}).update(value)
+    path = tmp_path / "dualfisheye.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match=message):
+        load_config(path)
 
 
 def test_dino_order_keeps_image_identity_and_valid_owners():
@@ -182,7 +228,7 @@ def test_help_does_not_require_torch():
     root = Path(__file__).resolve().parents[1]
     code = "import sys,runpy; sys.modules['torch']=None; sys.argv=['pipeline','--help']; runpy.run_path('run.py',run_name='__main__')"
     result = subprocess.run(
-        [sys.executable, "-c", code], cwd=root, capture_output=True, text=True
+        [sys.executable, "-c", code], check=False, cwd=root, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
     assert "--mode" in result.stdout

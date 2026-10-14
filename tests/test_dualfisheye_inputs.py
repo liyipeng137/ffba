@@ -1,0 +1,118 @@
+"""Check the public input policy and its propagation through reconstruction."""
+
+import json
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from ffba.config import DEFAULT_CONFIG, parse_args
+from ffba.dualfisheye.geometry import MeiCalibration
+from ffba.dualfisheye.inputs import resolve_input
+
+
+def source_pairs(directory, count=3):
+    yy, xx = np.mgrid[:64, :64]
+    image = np.stack([xx * 3, yy * 3, (xx + yy) * 2], axis=-1).astype(np.uint8)
+    for lens in (1, 2):
+        path = directory / f"camera{lens}"
+        path.mkdir(parents=True)
+        for frame in range(count):
+            Image.fromarray(image).save(path / f"frame_{frame:06d}.png")
+    return directory
+
+
+def arguments(dataset, output, kind):
+    config = "dualfisheye_insv.yaml" if kind == "insv" else "dualfisheye.yaml"
+    return parse_args([
+        "--dataset", str(dataset), "--output_dir", str(output), "--config",
+        str(DEFAULT_CONFIG.parent / "configs" / config),
+    ])
+
+
+def test_images_use_coarse_calibration_without_reading_insv(tmp_path, monkeypatch):
+    dataset = source_pairs(tmp_path / "images", 5)
+    args = arguments(dataset, tmp_path / "out", "images")
+    args.subsample, args.num_images = 2, 2
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Image input must not read video or factory parameters")
+    monkeypatch.setitem(sys.modules, "ffba.dualfisheye.video",
+                        SimpleNamespace(prepare_insv_input=forbidden))
+    resolved, calibrations, selection, report = resolve_input(args, tmp_path / "out")
+    assert resolved == dataset.resolve() and calibrations is None
+    assert selection["selected"] == "estimated"
+    assert report["available_frame_pairs"] == 5 and report["selected_frame_pairs"] == 2
+
+
+@pytest.mark.parametrize("kind", ["images", "insv"])
+def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeypatch, kind):
+    from ffba.dualfisheye import pipeline
+
+    dataset = source_pairs(tmp_path / "frames")
+    original = dataset if kind == "images" else tmp_path / "recording.insv"
+    output = tmp_path / "output"
+    args = arguments(original, output, kind)
+    args.dualfish_work_size = 32
+    factory = [MeiCalibration(64, 64, 31.5, 31.5, 33.3333, 2.0, 80.0)] * 2
+    calls = []
+
+    def video_input(source, destination, **options):
+        calls.append((source, destination, options))
+        return dataset, factory, {"selected": "insv"}, {
+            "input_type": "insv", "selected_frame_pairs": 3,
+            "available_frame_pairs": 100, "selected_source_frame_indices": [0, 50, 99],
+        }
+
+    monkeypatch.setitem(sys.modules, "ffba.dualfisheye.video",
+                        SimpleNamespace(prepare_insv_input=video_input))
+
+    class Masker:
+        def __init__(self, **kwargs):
+            pass
+        def mask_views(self, views):
+            return [np.zeros(view.shape[:2], dtype=np.uint8) for view in views]
+
+    # The real preparation consumes the selected source/calibration. Expensive
+    # neural prediction and matching are replaced so this is a routing test.
+    monkeypatch.setattr(pipeline, "PortraitMasker", Masker)
+    monkeypatch.setattr(pipeline, "initialize_dataset", lambda *a, **k: (None, {}))
+    monkeypatch.setattr(pipeline, "match_sift_dataset", lambda *a, **k: (None, {}))
+    monkeypatch.setattr(pipeline, "run_loma_and_merge", lambda *a, **k: ("db", {}))
+    monkeypatch.setattr(pipeline, "refine_rig_database",
+                        lambda *a, **k: (None, {"output": str(output / "model")}))
+    summary = pipeline.run_pipeline(args)
+    manifest = json.loads((output / "prepared/prepared_manifest.json").read_text())
+    assert len(manifest["images"]) == 30
+    assert summary["source_dataset"] == str(dataset.resolve())
+    assert summary["input_type"] == kind
+    expected_model = "mei_brown_v3" if kind == "insv" else "equidistant_theta_polynomial"
+    assert {c["model"] for c in manifest["source_calibrations"]} == {expected_model}
+    assert summary["source_calibration"]["selected"] == ("insv" if kind == "insv" else "estimated")
+    assert bool(calls) == (kind == "insv")
+    if calls:
+        assert calls[0][0] == original.resolve()
+        assert calls[0][2]["max_frame_pairs"] == 200
+        assert summary["input"]["selected_source_frame_indices"] == [0, 50, 99]
+
+
+def test_insv_reconstruction_rejects_insufficient_pairs(tmp_path, monkeypatch):
+    args = arguments(tmp_path / "tiny.insv", tmp_path / "out", "insv")
+    monkeypatch.setitem(sys.modules, "ffba.dualfisheye.video", SimpleNamespace(
+        prepare_insv_input=lambda *a, **k: (tmp_path, [], {}, {"selected_frame_pairs": 2})
+    ))
+    with pytest.raises(ValueError, match="at least three"):
+        resolve_input(args, tmp_path / "out")
+
+
+@pytest.mark.parametrize("lens", ["camera1", "camera2"])
+def test_output_cannot_add_generated_views_to_the_source_inventory(tmp_path, lens):
+    from ffba.dualfisheye import pipeline
+
+    dataset = source_pairs(tmp_path / "frames")
+    output = dataset / lens / "reconstruction"
+    args = arguments(dataset, output, "images")
+    with pytest.raises(ValueError, match="source lens directories"):
+        pipeline.run_pipeline(args)
+    assert not output.exists()

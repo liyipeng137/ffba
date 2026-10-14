@@ -6,8 +6,8 @@ from pathlib import Path
 
 from ffba.config import save_resolved_config
 
-from .calibration_source import select_source_calibration
 from .initialization import initialize_dataset
+from .inputs import resolve_input, validate_output_location
 from .masks import PORTRAIT_REVISION, PortraitMasker
 from .matching import match_sift_dataset, run_loma_and_merge
 from .preparation import prepare_dataset
@@ -16,22 +16,15 @@ from .reconstruction import refine_rig_database
 
 def run_pipeline(args):
     output = Path(args.output_dir)
+    validate_output_location(args, output)
     output.mkdir(parents=True, exist_ok=True)
     save_resolved_config(args, output)
     started = time.time()
     prepared, initialization, matching = (
         output / name for name in ("prepared", "initialization", "matching")
     )
-    calibrations, calibration_selection = select_source_calibration(
-        args.dataset,
-        mode=args.dualfish_calibration_source,
-        calibration_json=args.dualfish_calibration_json,
-        insv_path=args.dualfish_insv_path,
-        mapping_json=args.dualfish_insv_mapping_json,
-        report_dir=output / "insv_metadata",
-        fov=args.dualfish_source_fov,
-        radius_scale=args.dualfish_radius_scale,
-    )
+    dataset, calibrations, calibration_selection, input_report = resolve_input(args, output)
+    (output / "input.json").write_text(json.dumps(input_report, indent=2))
     (output / "calibration_source.json").write_text(
         json.dumps(calibration_selection, indent=2)
     )
@@ -45,7 +38,7 @@ def run_pipeline(args):
     }
     masker = PortraitMasker(device=args.device, detector=args.dualfish_detector)
     manifest = prepare_dataset(
-        args.dataset,
+        dataset,
         prepared,
         args.dualfish_work_size,
         source_fov=args.dualfish_source_fov,
@@ -68,7 +61,7 @@ def run_pipeline(args):
     ):
         initialization_prepared = output / "prepared_initialization"
         prepare_dataset(
-            args.dataset,
+            dataset,
             initialization_prepared,
             args.dualfish_work_size,
             source_fov=args.dualfish_source_fov,
@@ -141,6 +134,9 @@ def run_pipeline(args):
     )
     summary = {
         "input_format": "dualfisheye",
+        "input_type": args.dualfish_input_type,
+        "input": input_report,
+        "source_dataset": str(dataset),
         "num_captures": len(manifest["captures"]),
         "num_formal_images": len(manifest["images"]),
         "auxiliary_cameras_in_final_model": 0,

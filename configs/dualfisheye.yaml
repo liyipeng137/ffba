@@ -3,7 +3,9 @@ pipeline:
   input_order: ordered
 input:
   format: dualfisheye
-# source_fov/radius_scale are provisional. Supply per-lens calibration_json when available.
+dualfisheye:
+  input_type: images
+# Image pairs use the provisional equidistant source_fov/radius_scale calibration.
 bae:
   optimize_intrinsics: false
   huber_delta: 2.0

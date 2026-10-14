@@ -109,9 +109,9 @@ def validate(config):
             raise ValueError(f"Invalid value/type for {path}: expected finite {kind}")
     choices = {
         "input.format": {"pinhole", "dualfisheye"},
+        "dualfisheye.input_type": {"images", "insv"},
         "dualfisheye.back_view": {"center", "left", "right", "up", "down"},
         "dualfisheye.sequence_order": {"temporal", "appearance"},
-        "dualfisheye.calibration_source": {"estimated", "insv", "auto"},
         "dualfisheye.initialization_projection": {"source", "estimated"},
         "pipeline.mode": {"standard", "lite"},
         "pipeline.input_order": {"ordered", "unordered"},
@@ -201,6 +201,19 @@ def validate(config):
             "LoMa lite has no observation cap; set bae.max_observations to 0"
         )
     if values["input_format"] == "dualfisheye":
+        if values["dualfish_input_type"] == "insv" and values["dualfish_max_frame_pairs"] < 3:
+            raise ValueError("dualfisheye.max_frame_pairs must be at least 3")
+        if values["dualfish_input_type"] == "insv" and (
+            values["subsample"] != 1 or values["num_images"] != -1
+        ):
+            raise ValueError(
+                "INSV uses dualfisheye.max_frame_pairs for uniform sampling; "
+                "leave input.subsample=1 and input.num_images=-1"
+            )
+        if values["dualfish_input_type"] == "images" and (
+            values["dualfish_insv_companion_path"] or values["dualfish_insv_mapping_json"]
+        ):
+            raise ValueError("INSV companion/mapping options require dualfisheye.input_type=insv")
         if values["bae_optimize_intrinsics"]:
             raise ValueError("Dual-fisheye requires bae.optimize_intrinsics=false: work K is fixed by rendering")
         if values["bae_fix_gauge"] != "two_cams" or values["bae_robust_loss"] != "huber":
@@ -257,7 +270,11 @@ def parse_args(argv=None):
         parser.error(str(exc))
     values = flatten(config)
     values.update(
-        dataset=str(Path(cli.dataset).expanduser().resolve()),
+        dataset=str(
+            Path(cli.dataset).expanduser().absolute()
+            if values["input_format"] == "dualfisheye" and values["dualfish_input_type"] == "insv"
+            else Path(cli.dataset).expanduser().resolve()
+        ),
         output_dir=str(Path(cli.output_dir).expanduser().resolve()),
         prior_transforms_json=(
             str(Path(cli.prior_transforms_json).expanduser().resolve())
@@ -455,10 +472,11 @@ FIELD_TYPES = {
 }
 
 for _key, _kind in {
+    "input_type": "str", "max_frame_pairs": "int",
+    "insv_companion_path": "str", "insv_mapping_json": "str",
     "work_size": "int", "source_fov": "float", "radius_scale": "float",
-    "calibration_json": "str", "detector": "str", "low_size": "int", "back_view": "str",
+    "detector": "str", "low_size": "int", "back_view": "str",
     "sequence_order": "str",
-    "calibration_source": "str", "insv_path": "str", "insv_mapping_json": "str",
     "initialization_projection": "str",
     "bridge_batches": "int", "bridge_captures": "int", "bridge_pose_conditioning": "bool",
     "pose_neighbors": "int", "sift_center_budget": "int", "sift_side_budget": "int",

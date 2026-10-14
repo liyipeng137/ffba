@@ -10,13 +10,13 @@ input:
   stage1_multiple: 14
   stage2_scale_factor: 0
 dualfisheye:
+  input_type: images # images: camera1/camera2 folders; insv: original video(s) + metadata.
+  max_frame_pairs: 200 # INSV only: uniformly sample at most this many synchronized pairs.
+  insv_companion_path: "" # Optional second single-stream INSV; canonical _00_/_10_ siblings are discovered.
+  insv_mapping_json: "" # Optional explicit lens/pixel mapping when metadata/file layout is insufficient.
   work_size: 1024
   source_fov: 200.0 # 未标定的等距投影初值，不是相机测量值。
   radius_scale: 1.0416666666666667
-  calibration_json: ""
-  calibration_source: auto # Use supplied INSV with verified mapping; otherwise fall back to estimated.
-  insv_path: ""
-  insv_mapping_json: ""
   initialization_projection: source # estimated permits coarse Pi3X warmstarts with calibrated matching/BA.
   detector: yolov8n.pt
   low_size: 280
