@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ffba.config import save_resolved_config
 
-from .geometry import FisheyeCalibration
+from .calibration_source import select_source_calibration
 from .initialization import initialize_dataset
 from .masks import PORTRAIT_REVISION, PortraitMasker
 from .matching import match_sift_dataset, run_loma_and_merge
@@ -22,13 +22,19 @@ def run_pipeline(args):
     prepared, initialization, matching = (
         output / name for name in ("prepared", "initialization", "matching")
     )
-    calibrations = None
-    if args.dualfish_calibration_json:
-        data = json.loads(Path(args.dualfish_calibration_json).expanduser().read_text())
-        calibrations = [
-            FisheyeCalibration(**{k: v for k, v in data[lens].items() if k != "model"})
-            for lens in ("camera1", "camera2")
-        ]
+    calibrations, calibration_selection = select_source_calibration(
+        args.dataset,
+        mode=args.dualfish_calibration_source,
+        calibration_json=args.dualfish_calibration_json,
+        insv_path=args.dualfish_insv_path,
+        mapping_json=args.dualfish_insv_mapping_json,
+        report_dir=output / "insv_metadata",
+        fov=args.dualfish_source_fov,
+        radius_scale=args.dualfish_radius_scale,
+    )
+    (output / "calibration_source.json").write_text(
+        json.dumps(calibration_selection, indent=2)
+    )
     mask_config = {
         "detector": args.dualfish_detector,
         "detector_confidence": 0.25,
@@ -55,8 +61,25 @@ def run_pipeline(args):
 
     if args.device.startswith("cuda"):
         torch.cuda.empty_cache()
+    initialization_prepared = prepared
+    if (
+        args.dualfish_initialization_projection == "estimated"
+        and calibrations is not None
+    ):
+        initialization_prepared = output / "prepared_initialization"
+        prepare_dataset(
+            args.dataset,
+            initialization_prepared,
+            args.dualfish_work_size,
+            source_fov=args.dualfish_source_fov,
+            radius_scale=args.dualfish_radius_scale,
+            subsample=args.subsample,
+            num_captures=args.num_images,
+            mask_config=mask_config,
+            source_mask_prepared_dir=prepared,
+        )
     _, initialization_report = initialize_dataset(
-        prepared,
+        initialization_prepared,
         initialization,
         device=args.device,
         low_size=args.dualfish_low_size,
@@ -122,6 +145,9 @@ def run_pipeline(args):
         "num_formal_images": len(manifest["images"]),
         "auxiliary_cameras_in_final_model": 0,
         "prepared_fingerprint": manifest["fingerprint"],
+        "source_calibration": calibration_selection,
+        "initialization_projection": args.dualfish_initialization_projection,
+        "initialization_prepared_dir": str(initialization_prepared.resolve()),
         "initialization": initialization_report,
         "sift": sift_report,
         "loma": loma_report,

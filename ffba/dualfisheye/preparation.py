@@ -3,7 +3,6 @@
 import hashlib
 import json
 import time
-from dataclasses import asdict
 from pathlib import Path
 
 import cv2
@@ -67,6 +66,7 @@ def prepare_dataset(
     num_captures=-1,
     masker=None,
     mask_config=None,
+    source_mask_prepared_dir=None,
 ):
     """A matching manifest is a cache; configuration changes cannot reuse stale masks."""
     cv2.setNumThreads(4)
@@ -76,6 +76,55 @@ def prepare_dataset(
     pairs = collect_pairs(root)[::subsample]
     if num_captures > 0:
         pairs = pairs[:num_captures]
+    cached_masks = {}
+    mask_source_identity = None
+    if source_mask_prepared_dir is not None:
+        if masker is not None:
+            raise ValueError("Choose cached source masks or a mask model, not both")
+        mask_source = Path(source_mask_prepared_dir).resolve()
+        cached_manifest = json.loads(
+            (mask_source / "prepared_manifest.json").read_text()
+        )
+        if not cached_manifest["person_masks_enabled"]:
+            raise ValueError("Cached preparation has no source person masks")
+        captures = {c["source_identity"]: c for c in cached_manifest["captures"]}
+        source_stats = {
+            p: (size, modified)
+            for p, size, modified in cached_manifest["configuration"]["source_files"]
+        }
+        mask_files = []
+        for identity, *source_paths in pairs:
+            capture = captures.get(identity)
+            if (
+                capture is None
+                or [str(p.resolve()) for p in source_paths] != capture["source_paths"]
+            ):
+                raise ValueError(f"Cached source mask identity differs: {identity}")
+            for lens, source_path in enumerate(source_paths):
+                if source_stats.get(str(source_path)) != (
+                    source_path.stat().st_size,
+                    source_path.stat().st_mtime_ns,
+                ):
+                    raise ValueError(
+                        f"Source image changed since mask extraction: {source_path}"
+                    )
+                path = (
+                    mask_source
+                    / "source_person_masks"
+                    / f"camera{lens + 1}"
+                    / f"capture_{capture['capture_index']:06d}.png"
+                )
+                if not path.is_file():
+                    raise ValueError(f"Missing cached source mask: {path}")
+                cached_masks[identity, lens] = path
+                mask_files.append(
+                    [str(path), hashlib.sha256(path.read_bytes()).hexdigest()]
+                )
+        mask_source_identity = {
+            "prepared_fingerprint": cached_manifest["fingerprint"],
+            "files": mask_files,
+        }
+    person_masks_enabled = masker is not None or source_mask_prepared_dir is not None
     config = {
         "root": str(Path(root).resolve()),
         "size": size,
@@ -84,9 +133,9 @@ def prepare_dataset(
         "radius_scale": radius_scale,
         "subsample": subsample,
         "num_captures": num_captures,
-        "calibrations": [asdict(c) for c in calibrations] if calibrations else None,
+        "calibrations": [c.to_dict() for c in calibrations] if calibrations else None,
         "mask": mask_config,
-        "person_mask_enabled": masker is not None,
+        "person_mask_enabled": person_masks_enabled,
         "source_files": [
             [str(p), p.stat().st_size, p.stat().st_mtime_ns]
             for pair in pairs
@@ -94,6 +143,8 @@ def prepare_dataset(
         ],
         "version": 1,
     }
+    if mask_source_identity is not None:
+        config["cached_source_masks"] = mask_source_identity
     fingerprint = hashlib.sha256(
         json.dumps(config, sort_keys=True).encode()
     ).hexdigest()
@@ -189,6 +240,12 @@ def prepare_dataset(
                 for name in VIEW_NAMES
             ]
             source_person = np.zeros(image.shape[:2], np.uint8)
+            if cached_masks:
+                source_person = cv2.imread(
+                    str(cached_masks[capture_name, lens_index]), cv2.IMREAD_GRAYSCALE
+                )
+                if source_person is None or source_person.shape != image.shape[:2]:
+                    raise ValueError(f"Cached source mask dimensions differ: {path}")
             if masker is not None:
                 view_masks = masker.mask_views(views)
                 for name, person in zip(VIEW_NAMES, view_masks, strict=True):
@@ -196,6 +253,7 @@ def prepare_dataset(
                     remapped = cv2.remap(person, u, v, cv2.INTER_NEAREST)
                     source_person |= np.where(valid, remapped, 0).astype(np.uint8)
                 source_person = cv2.dilate(source_person, np.ones((5, 5), np.uint8))
+            if person_masks_enabled:
                 _write_image(
                     output
                     / "source_person_masks"
@@ -284,7 +342,7 @@ def prepare_dataset(
         "working_pixel_center_offset": 0.5,
         "captures": capture_records,
         "images": records,
-        "person_masks_enabled": masker is not None,
+        "person_masks_enabled": person_masks_enabled,
         "preparation_seconds": time.time() - started,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2))

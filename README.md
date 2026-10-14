@@ -81,15 +81,80 @@ python scripts/extract_insv_calibration.py /path/to/video.insv \
 
 该工具只读取小段文件尾部 metadata，不解码完整视频，不改写 INSV，也不依赖 protobuf。
 输出保留原始 offset、镜头模型和标定像素域；`--working_size` 仅给出未经裁切、旋转与像素约定验证的条件性缩放。
-OneRS 测试文件包含两镜头 V3 标定：Mei 统一球面模型加 Brown 畸变，参数不能直接传给当前 `calibration_json`。
-已有前路测试帧与该文件视频流的 180° 半转、缩放对应已验证；另一路绑定及标定域到编码像素的变换仍需核对。
-提取报告不会自动替换当前粗投影。实际采用需要正确模型/近似、重投影与完整重建质量 A/B。
+支持 V3 的 Mei/Brown 五参数畸变和 V6 的 Mei/RadtanPro 十三参数畸变；两者均保留精确源模型，
+不把厂商参数填进 `OPENCV_FISHEYE`。工作图像、特征、rig 和 BAE 仍使用 pinhole。
+源标定 JSON 通过 `model: mei_brown_v3` 或 `model: mei_radtan_pro_v6` 声明模型。
+
+采用 INSV 时必须同时声明两路图片与 metadata 镜头的绑定、源像素约定以及图片半转。
+转换会先应用标定域的中心裁切，再按实际图像尺寸缩放；厂商连续像素坐标转成数组整数中心坐标。
+这些转换由数据导出方式决定，不能根据标定拟合误差自动猜测。
+
+```yaml
+dualfisheye:
+  calibration_source: insv   # estimated / insv / auto
+  insv_path: /path/to/video.insv
+  insv_mapping_json: /path/to/mapping.json
+```
+
+`mapping.json` 示例（镜头编号和半转必须按实际导出验证）：
+
+```json
+{
+  "pixel_convention": "continuous_corners",
+  "cameras": {
+    "camera1": {"lens_index": 0, "rotation_degrees": 180},
+    "camera2": {"lens_index": 1, "rotation_degrees": 0}
+  }
+}
+```
+
+`insv` 模式缺失绑定、遇到不支持的模型或水平镜像标志会报错；默认 `auto` 在有明确 INSV 路径和已验证绑定时优先使用 INSV，
+缺失或不兼容时回退到估算，并在 `calibration_source.json` 记录原因。显式 `calibration_json` 优先。
+INSV 的物理基线和旋转没有直接应用到任意尺度的重建。
+
+`dualfisheye.initialization_projection: source` 默认将选择的源投影同时用于 Pi3X。
+设为 `estimated` 可用粗投影供 Pi3X 初始化，特征匹配、rig BAE 和最终图片仍采用所选 INSV/JSON 标定。
+这两套投影具有相同工作 K、视图朝向和图片身份，共用原始人物 mask；初始 pose 只是后续优化的起点。
+该选项显式配置，流程不会按留出结果自动挑初值。
+
+INSV 源内参可以作为优化初值。源内参改变后必须重新生成十视图和 mask、把特征按原始源像素重映射，
+再执行 pinhole rig BAE；只优化工作图像的 K 不能代替这一步。
+对比实验复用同一份原始人物 mask，固定特征身份和公共匹配图，并在未进入 BAE 的整条 tracks 上评估源像素误差。
+`scripts/refine_dualfisheye_intrinsics.py` 实现一次 CPU 外循环，优化每镜头全序列共享的 `fx/fy`，
+保留主点、xi 和完整畸变，输出候选及偏离初值的比例。可指定明确的训练/留出 tracks，留出不参与焦距拟合。
+`scripts/prepare_dualfisheye.py --calibration_json ... --source_mask_prepared_dir ...` 用候选重投影并复用原始人物 mask；
+`scripts/remap_dualfisheye_matches.py` 生成公共有效域中的源/候选两份数据库，保持特征身份和匹配拓扑，清除旧坐标系的 E/F/H。
+这份运输的匹配图用于已注册 pose 的三角化对照，没有重新验证候选图片的描述子匹配。
+最后重新执行 rig BAE 和下游导出，使用 `scripts/evaluate_dualfisheye.py` 比较固定源像素的留出误差。
+内参外循环的独立对照需使用 train-only 模型和 `--reuse-seed-points`，保留已优化的世界点与 pose，只重映射观测坐标。
+整条 heldout tracks 不进入此前或此次 BAE；其首末 capture 提供三角化支持，其他 capture 才用于预测测试。
+
+两份真实 INSV 对照（各冻结20k tracks，16k训练/4k留出、同初始pose和20iter）：
+
+| 数据 | 估算投影中位数 / P90 | INSV 投影中位数 / P90 | 测试观测 / 无效观测（估算→INSV） |
+| --- | --- | --- | --- |
+| OneRS，200capture | 6.962 / 30.674 px | 4.686 / 27.453 px | 3060 / 45→32 |
+| X6，96capture | 7.299 / 29.977 px | 2.469 / 18.605 px | 10770 / 254→92 |
+
+这里是同一原始1920²鱼眼图像中的像素误差，全部失败观测保留在分母中，不是最终筛选后的 pinhole 拟合误差。
+直接在 INSV 投影图上跑 Pi3X：OneRS 为5.639 /31.222 px，X6为2.488 /18.680 px，说明前馈初值可能改变最终结果；
+OneRS 可明确选择 `initialization_projection: estimated` 保留粗投影初值。
+两份源焦距拟合的偏离均小于0.06%，单独拟合的收益很小；source fx/fy 外循环是显式实验工具，主入口不会自动交替优化源内参。
+复用同一train-only三维点/pose继续20iter，OneRS固定/微调为5.701/31.484与5.714/31.447 px，
+X6为2.458/18.625与2.464/18.644 px（中位数/P90）。未证实额外正向收益，因此保留优化能力，默认不自动采用候选。
+未经物理真值验证，以上只能证明固定源观测的几何一致性改善。
+
+OneRS完整3轮×20iter同匹配图：粗投影264174点/722192观测、最终工作px中位1.350/P90 3.078；
+INSV269009点/954074观测、中位0.813/P90 2.266，平均track长度2.734→3.547，最弱frame观测756→830。
+两者mask内观测和负深度均0，2000张图像/2000份mask及最终pose均已导出并校验。
+这些过滤后指标只补充覆盖/稳定性证据，正向判断仍以同源观测的独立留出为依据。
 
 完整测试集已通过分阶段脚本运行：200 个 Frame / 2000 张工作图像。时序初始化无需同步后路替换初值，
 最终约 26.4 万点、72.3 万观测，重投影中位数 1.35 px / P90 3.09 px，mask 区域观测为零，时间步长无六倍中位数以上的跳变。
 原外观排序加八帧局部恢复的对照为 1.33 px / P90 3.06 px；时序改善初始化连续性，最终像素误差相近。
-两次完整重建沿用同一份匹配图；统一入口尚未从空缓存完整复跑。BAE 的同观测误差和独立留出 tracks 均有改善，
-共享外参自由优化的留出极端尾部仍比固定外参差。源鱼眼自标定的 pinhole 重建 A/B 和 VGGSfM rig 适配仍为后续实验。
+两次完整重建沿用同一份匹配图；统一入口尚未从空缓存完整复跑。此前 BAE 的同观测误差和独立留出 tracks 均有改善，
+共享外参自由优化的旧留出极端尾部仍比固定外参差；该旧测试使用外观排序，不能当作当前时序/INSV对照。
+精确 INSV 的投影对照见上表，VGGSfM rig 适配仍为后续工作。
 详细设计、试验目录和验收记录见 [双鱼眼 rig 设计](.ai/plan/dualfisheye_rig_design.md)。
 
 ### 轻量模式 CLI（云端 789_room）

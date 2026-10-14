@@ -33,6 +33,16 @@ V2 = (
     "0.001904_0.000512_-0.040024_1_-0.07726109_0.15148522_-0.07460231_"
     "6272_3072_62_134144"
 )
+V6 = (
+    "2_2.455430_7202.430_7202.430_3846.080_3859.860_-0.791_-0.834_89.046_"
+    "0_0_0_1.27879834_-0.57531703_-1.96965921_23.29715919_0_"
+    "-0.00266324_-0.00013396_-0.00428481_0.00916666_0.00291560_"
+    "-0.00001165_-0.02025799_-0.01130846_15488_7744_193_"
+    "2.455430_7203.730_7203.730_11611.400_3880.680_0.742_-0.756_90.589_"
+    "-0.000155_-0.000119_-0.032320_1.29516268_-1.05877101_1.93417203_"
+    "13.55101490_0_0.00043749_0.00092812_-0.00886081_0.00254070_"
+    "0.00065849_-0.00104459_0.00054944_-0.00351561_15488_7744_193_394240"
+)
 
 
 def varint(value):
@@ -210,7 +220,7 @@ def test_offset_rejects_nonfinite_and_inconsistent_calibration(mutation):
     elif mutation == "short":
         parts.pop(10)
     elif mutation == "wrong_version":
-        parts[-1] = str(6 << 16)
+        parts[-1] = str(7 << 16)
     elif mutation == "negative_focal":
         parts[2] = "-1"
     else:
@@ -273,3 +283,61 @@ def test_external_mapping_does_not_infer_factory_identity_or_apply_rotation(tmp_
     assert report["conditional_scaled_intrinsics"]["lenses"][0]["camera_matrix"][0][
         2
     ] == pytest.approx(1567.11 * 1920 / 3136)
+
+
+def test_v6_preserves_all_thirteen_coefficients_and_prefers_latest_generation():
+    report = calibration_report({"offset_v3": V3, "offset_v6": V6}, {})
+    assert report["selected_offset_field"] == "offset_v6"
+    assert report["required_projection_model"] == "MEI_RADTAN_PRO"
+    lens = report["offsets"]["offset_v6"]["lenses"][1]
+    assert lens["local_domain"]["width"] == 7744
+    assert lens["local_domain"]["cx"] == pytest.approx(3867.4)
+    assert lens["distortion"]["d3"] == 13.55101490
+    assert lens["distortion"]["d12"] == -0.00351561
+    assert len(lens["distortion"]) == 13
+    assert "p1" not in lens["distortion"]
+
+
+def test_v6_crop_then_scale_is_explicit_and_keeps_reverse_stream_binding_unverified():
+    meta = {
+        "offset_v6": V6,
+        "original_offset_v6": V6,
+        "stream_type": 4,
+        "window_crop_info": {
+            "src_width": 7744,
+            "src_height": 7744,
+            "dst_width": 7680,
+            "dst_height": 7680,
+        },
+    }
+    report = calibration_report(meta, {}, working_size=1920)
+    cropped = report["conditional_crop_then_scale_intrinsics"]
+    assert cropped["crop_offset_pixels"] == [32.0, 32.0]
+    assert not cropped["verified"]
+    assert cropped["lenses"][0]["camera_matrix"][0][2] == pytest.approx(
+        (3846.08 - 32) / 4
+    )
+    assert cropped["lenses"][0]["camera_matrix"][0][0] == 7202.43 / 4
+    assert cropped["lenses"][1]["distortion"]["d12"] == -0.00351561
+    assert report["stream_layout_candidate"]["lens_to_video_stream"] == [1, 0]
+    assert not report["stream_layout_candidate"]["verified"]
+    assert report["media_original_equal"] == {"offset_v6": True}
+
+
+def test_crop_candidate_rejects_negative_center_crop():
+    meta = {
+        "offset_v6": V6,
+        "window_crop_info": {
+            "src_width": 7744,
+            "src_height": 7744,
+            "dst_width": 8000,
+            "dst_height": 8000,
+        },
+    }
+    with pytest.raises(InsvFormatError, match="crop enlarges"):
+        calibration_report(meta, {}, working_size=1920)
+
+
+def test_single_stream_is_not_guessed_to_have_two_video_tracks():
+    report = calibration_report({"offset_v3": V3, "stream_type": 1}, {})
+    assert "stream_layout_candidate" not in report

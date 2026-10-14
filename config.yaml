@@ -14,6 +14,10 @@ dualfisheye:
   source_fov: 200.0 # 未标定的等距投影初值，不是相机测量值。
   radius_scale: 1.0416666666666667
   calibration_json: ""
+  calibration_source: auto # Use supplied INSV with verified mapping; otherwise fall back to estimated.
+  insv_path: ""
+  insv_mapping_json: ""
+  initialization_projection: source # estimated permits coarse Pi3X warmstarts with calibrated matching/BA.
   detector: yolov8n.pt
   low_size: 280
   sequence_order: temporal

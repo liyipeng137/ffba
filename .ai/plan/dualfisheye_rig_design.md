@@ -330,3 +330,69 @@ k = [0.0244660604, -0.00832662478, -0.00329493487, 0.000454639514]。
 再决定采用精确 Mei 或角度多项式近似，并执行完整重投影/重建 A/B。
 
 INSV 解析的 25 项针对性测试和 Ruff 通过；完整测试为 168 passed，编译及 `git diff --check` 通过。
+
+## 2026-10-14：精确 INSV 投影与可优化源内参
+
+源投影新增 `mei_brown_v3`（xi + Brown 五项）和 `mei_radtan_pro_v6`（xi + RadtanPro 十三项），
+分别保持 V3/V6 的原始模型。统一使用可逆单分支检查、畸变逆解和完整有效域 mask。
+不把这些参数解释成 `OPENCV_FISHEYE`；COLMAP/BAE 依旧处理十个固定 K 的 `SIMPLE_PINHOLE` 虚拟 sensor。
+
+厂商几何源码使用连续角点坐标，数组使用整数像素中心。裁切、缩放后，
+`cx_work = (cx_vendor - crop_left) * scale_x - 0.5`，cy 类同。
+180° 图像半转另外变换主点和非径向项。先前近似原型的整数中心假设已更正；不会沿用其旧主点数值。
+OneRS 的 camera1 图片与视频 stream0 缩放后半转对应已由像素差与匹配证明；factory lens0 的关联仍含文件命名先验，
+camera2 来自另一镜头的关联没有独立伴随视频证明，结果需保留这一限制。
+
+第二份 `VID_20260913_175229_00_006.insv` 设备字段为 Insta360 X6，含两路 1920² HEVC、1227 同步帧。
+V6 标定域每镜头 7744²，metadata 指明裁到 7680²，因此先中心裁掉每边32像素再缩至1920²。
+stream_type=4 和原始跨镜头静态特征支持 stream0→lens1 / stream1→lens0，两路图片均不半转。
+同一批1048个未几何筛选的 SIFT ratio 匹配，反向绑定+中心裁切的旋转射线差中位数0.572°，
+反向绑定直接缩放为2.324°；这用于核对像素域，不能替代完整重建质量评价。
+
+对照数据为原200个capture与新文件均匀抽取的96个capture，分别生成2000/960张十视图工作图。
+粗投影/INSV 使用同一份源像素人物 mask、工作 K、预算与匹配拓扑；固定特征源像素后再分别计算工作像素。
+公共有效域与 mask 限制同时施加于两分支，清除旧坐标 E/F/H 与 pair pose；数据库仅用于已注册 pose 三角化。
+初始化分别运行两路时序 Pi3X（120/5/280）与3个桥接批次（8锚点/front pose conditioning）。
+完整重建均3轮×20iter；最终过滤后像素误差只作覆盖诊断。
+
+独立评估从首轮 pre-BA tracks 随机冻结20k点，按整条track分16k训练/4k留出。
+删掉 seed 全部点，只由训练tracks建点和做20iter BAE；留出track从首末capture重三角化，预测其他capture，
+在同一原始源图像像素中比较各模型，所有不可投影观测记失败，不按 residual 筛选。
+最终全量模型可以包含这些tracks，因此独立评估单独保存训练模型，不能混称最终模型独立留出。
+
+源内参外循环从 INSV 的训练模型开始，仅优化每个镜头共享的 fx/fy（log参数、Huber、初值比例[0.7,1.3]），
+暂固定 xi/主点/畸变/点和pose。候选随后重新投影图片、mask 与特征，再做 pinhole rig BAE。
+固定 INSV 与可优化版本从同一训练模型出发、额外20iter，两分支迭代数一致；留出tracks始终不参与焦距拟合或BAE。
+焦距固定点拟合本身只能说明条件误差，最终是否正向需看重新投影、BAE后的独立留出与覆盖。
+内参外循环复用已优化的世界三维点与pose，仅更新观测坐标并继续BAE。
+另存的重新三角化诊断可能将近退化点置于负深度、显著恶化起始目标，不能据此把求解分支的大幅差异全归因于焦距微调。
+
+本轮产物根目录为 `/kiri/tmp/ffba_dualfish/insv_ab/`，新文件抽帧和像素域诊断为
+`/kiri/tmp/ffba_dualfish/insv_second/`。初值、固定源像素轨迹、公共数据库、各次训练模型和最终下游输出均分目录保存。
+
+### 独立结果与默认策略
+
+同粗Pi3X起点、相同训练graph、各20iter，OneRS粗投影与精确INSV的留出中位/P90为
+6.962/30.674→4.686/27.453源px（3060test obs，invalid45→32）。直接INSV投影跑Pi3X为5.639/31.222；
+拖尾集中Q4（520tests，P90粗30.92→INSV直接初值54.94，同粗pose+INSV为31.72），
+因此不得把源投影变化与前馈初值变化混称统一收益。
+X6同样对照为7.299/29.977→2.469/18.605源px（10770tests，invalid254→92），
+直接INSV前馈为2.488/18.680，各lens、四timequartile和radius bins都改善。
+两组共同支持精确INSV源投影的几何收益，尚无物理真值。
+
+fx/fy候选偏离原INSV：OneRS −0.018%～−0.055%，X6 −0.002%～+0.018%。
+复用已优化世界XYZ/poses后继续20iter的固定/微调对照：OneRS 5.701/31.484 vs5.714/31.447（invalid43相同），
+X6 2.458/18.625 vs2.464/18.644（invalid92相同），未见额外正向收益。
+公共域OneRS train同步移除2tracks/4obs，heldout零移除；另一组具体域计数见continuation报告。
+重tri诊断曾显示约30%差异，但其初始mean work loss约397/370 px，远大于前次BAE结束35 px；
+reuseXYZ主对照初始mean35.063/35.067、weighted MSE138.32295/138.32277，排除了这项起点不稳定性。
+
+默认 `calibration_source: auto`，有显式INSV路径和已核对绑定才优先使用；缺失/错误/不支持模型或镜头0水平镜像byte5时回退估算。
+`insv`强制模式对上述问题报错。`initialization_projection: source|estimated`允许独立选前馈warmstart；默认source继承源投影，
+OneRS可显式用estimated。源fx/fy优化保留为独立CLI外循环，不自动进入run_pipeline或自动接受候选。
+实验及逐项结果索引为 `insv_ab/experiment_manifest.json`，分层审计为 `insv_ab/heldout_stratification.json`。
+
+OneRS完整同graph3×20：rough264174点/722192观测，中位1.34994/P903.078 workpx；
+fixed INSV269009点/954074观测，中位0.81258/P902.26555，观测+32.1%，平均track2.734→3.547，
+frame min756→830、median3426.5→4867。两branch均mask=0、negative=0、2000images/2000masks portable校验通过。
+fixed INSV基线0.049997场景单位、同镜头光心差<8e-14；这些单位不能直接比较成物理米。

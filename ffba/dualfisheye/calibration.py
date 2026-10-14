@@ -23,6 +23,14 @@ def propose_source_calibration(
 
     source = pycolmap.Reconstruction(str(model_dir))
     prepared = json.loads((Path(prepared_dir) / "prepared_manifest.json").read_text())
+    if any(
+        c.get("model", "equidistant_theta_polynomial") != "equidistant_theta_polynomial"
+        for c in prepared["source_calibrations"]
+    ):
+        raise ValueError(
+            "OPENCV_FISHEYE self-calibration requires theta-polynomial source cameras; "
+            "use refine_dualfisheye_intrinsics.py for shared Mei source focal lengths"
+        )
     calibrations = [
         FisheyeCalibration(**{k: v for k, v in c.items() if k != "model"})
         for c in prepared["source_calibrations"]

@@ -1,7 +1,7 @@
 """Read Insta360 lens metadata without decoding video or converting its model.
 
-INSV offsets are vendor calibration strings. In particular, V3 is Mei/unified
-sphere plus Brown distortion, not COLMAP's OPENCV_FISHEYE model. This module
+INSV offsets are vendor calibration strings. In particular, V3/V6 are Mei/unified
+sphere with distinct distortion blocks, not COLMAP's OPENCV_FISHEYE model. This module
 preserves that distinction and leaves video-track binding and pixel transforms
 to a separate validation step.
 """
@@ -223,7 +223,7 @@ def decode_lens_metadata(payload):
 
 
 def parse_offset_string(text):
-    """Parse V1/V2/V3 while keeping the source model and pixel domain explicit."""
+    """Parse V1/V2/V3/V6, retaining source models and their pixel domains."""
     parts = text.split("_")
     try:
         count, flags = int(parts[0]), int(parts[-1])
@@ -232,9 +232,9 @@ def parse_offset_string(text):
             "Offset must start/end with integer count/flags"
         ) from error
     version = flags >> 16
-    if flags < 0 or version not in (0, 2, 3):
+    if flags < 0 or version not in (0, 2, 3, 6):
         raise InsvFormatError(f"Offset generation {version} is not supported")
-    per_lens = {0: 6, 2: 16, 3: 19}[version]
+    per_lens = {0: 6, 2: 16, 3: 19, 6: 27}[version]
     if not 1 <= count <= 16 or len(parts) != per_lens * count + (
         4 if version == 0 else 2
     ):
@@ -262,8 +262,11 @@ def parse_offset_string(text):
         else:
             xi, fx, fy, cx, cy, yaw, pitch, roll = values[:8]
             origin = values[8:11]
-            width, height, lens_type = values[16:19]
-            model = "MEI_BROWN"
+            coefficient_count = 5 if version == 3 else 13
+            width, height, lens_type = values[
+                11 + coefficient_count : 14 + coefficient_count
+            ]
+            model = "MEI_BROWN" if version == 3 else "MEI_RADTAN_PRO"
             if xi < 0 or fx <= 0 or fy <= 0:
                 raise InsvFormatError("Mei mirror parameter/focal length is invalid")
         if width <= 0 or height <= 0 or width != int(width) or height != int(height):
@@ -275,7 +278,7 @@ def parse_offset_string(text):
             raise InsvFormatError(
                 "Side-by-side calibration width is not divisible by lenses"
             )
-        if version != 3 and radius <= 0:
+        if version in (0, 2) and radius <= 0:
             raise InsvFormatError("Legacy calibration radius must be positive")
         local_cx = cx - index * lens_width
         lens = {
@@ -301,7 +304,7 @@ def parse_offset_string(text):
         }
         if origin is not None:
             lens["origin_metres_candidate"] = origin
-        if version == 3:
+        if version in (3, 6):
             lens.update(
                 xi=xi,
                 fx=fx,
@@ -311,7 +314,14 @@ def parse_offset_string(text):
                     [0.0, fy, cy],
                     [0.0, 0.0, 1.0],
                 ],
-                distortion=dict(zip(("k1", "k2", "k3", "p1", "p2"), values[11:16])),
+                distortion=dict(
+                    zip(
+                        ("k1", "k2", "k3", "p1", "p2")
+                        if version == 3
+                        else tuple(f"d{i}" for i in range(13)),
+                        values[11 : 11 + (5 if version == 3 else 13)],
+                    )
+                ),
             )
         else:
             lens["radius_pixels"] = radius
@@ -365,6 +375,8 @@ def calibration_report(metadata, location, working_size=None):
         (
             name
             for name in (
+                "offset_v6",
+                "original_offset_v6",
                 "offset_v3",
                 "original_offset_v3",
                 "offset_v2",
@@ -376,7 +388,7 @@ def calibration_report(metadata, location, working_size=None):
         None,
     )
     if selected is None:
-        raise InsvFormatError("No supported V1/V2/V3 lens calibration found")
+        raise InsvFormatError("No supported V1/V2/V3/V6 lens calibration found")
     selected_offset = offsets[selected]
     report = {
         "schema": "ffba.insv_lens_metadata.v1",
@@ -410,9 +422,19 @@ def calibration_report(metadata, location, working_size=None):
             "protobuf_fields": _SOURCE_BASE + "extra_info.rs#L8-L121",
             "offset_models_and_fields": _SOURCE_BASE + "rig.rs#L140-L212",
             "lens_model_definitions": _SOURCE_BASE + "rig.rs#L476-L521",
+            "extended_distortion_definition": "https://docs.rs/crate/video-types/0.1.1/source/src/geometry.rs#1616-1624",
             "official_offset_description": "https://insta360develop.github.io/Insta360-Developer_Docs/en/x/android/camera-api/",
         },
     }
+    stream_type = metadata.get("stream_type")
+    if stream_type in (3, 4) and selected_offset["lens_count"] == 2:
+        report["stream_layout_candidate"] = {
+            "stream_type": stream_type,
+            "lens_to_video_stream": [1, 0] if stream_type == 4 else [0, 1],
+            "verified": False,
+            "source": _SOURCE_BASE + "rig.rs#L571-L597",
+            "note": "Metadata interpretation only; does not independently confirm physical front/back identity",
+        }
     if (
         selected_offset["lens_count"] == 2
         and "origin_metres_candidate" in selected_offset["lenses"][0]
@@ -424,7 +446,7 @@ def calibration_report(metadata, location, working_size=None):
     if working_size is not None:
         conditional = []
         for lens in selected_offset["lenses"]:
-            if lens["model"] != "MEI_BROWN":
+            if lens["model"] not in ("MEI_BROWN", "MEI_RADTAN_PRO"):
                 continue
             local = lens["local_domain"]
             sx, sy = working_size / local["width"], working_size / local["height"]
@@ -433,7 +455,7 @@ def calibration_report(metadata, location, working_size=None):
                     "lens_index": lens["lens_index"],
                     "width": working_size,
                     "height": working_size,
-                    "model": "MEI_BROWN",
+                    "model": lens["model"],
                     "camera_matrix": [
                         [lens["fx"] * sx, 0.0, local["cx"] * sx],
                         [0.0, lens["fy"] * sy, local["cy"] * sy],
@@ -448,6 +470,48 @@ def calibration_report(metadata, location, working_size=None):
             "assumption": "Direct origin-preserving resize of each calibration domain to a square; no crop, rotation, mirror or stabilization; pixel-origin convention and track binding unverified",
             "lenses": conditional,
         }
+        crop = metadata.get("window_crop_info", {})
+        needed = ("src_width", "src_height", "dst_width", "dst_height")
+        if all(crop.get(name, 0) > 0 for name in needed):
+            crop_x = (crop["src_width"] - crop["dst_width"]) / 2
+            crop_y = (crop["src_height"] - crop["dst_height"]) / 2
+            if crop_x < 0 or crop_y < 0:
+                raise InsvFormatError("Window crop enlarges its stated source")
+            cropped = []
+            for lens in selected_offset["lenses"]:
+                if lens["model"] not in ("MEI_BROWN", "MEI_RADTAN_PRO"):
+                    continue
+                local = lens["local_domain"]
+                if (local["width"], local["height"]) != (
+                    crop["src_width"],
+                    crop["src_height"],
+                ):
+                    continue
+                sx, sy = (
+                    working_size / crop["dst_width"],
+                    working_size / crop["dst_height"],
+                )
+                cropped.append(
+                    {
+                        "lens_index": lens["lens_index"],
+                        "width": working_size,
+                        "height": working_size,
+                        "model": lens["model"],
+                        "camera_matrix": [
+                            [lens["fx"] * sx, 0.0, (local["cx"] - crop_x) * sx],
+                            [0.0, lens["fy"] * sy, (local["cy"] - crop_y) * sy],
+                            [0.0, 0.0, 1.0],
+                        ],
+                        "xi": lens["xi"],
+                        "distortion": lens["distortion"],
+                    }
+                )
+            report["conditional_crop_then_scale_intrinsics"] = {
+                "verified": False,
+                "assumption": "Centered window_crop in the local calibration domain, followed by origin-preserving resize; no rotation or mirror applied; vendor continuous-corner coordinates retained",
+                "crop_offset_pixels": [crop_x, crop_y],
+                "lenses": cropped,
+            }
     return report
 
 
