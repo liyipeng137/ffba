@@ -255,3 +255,33 @@ X6 120,708 / 381,079，1.543 / 3.278。全部最终观测正深度有限、mask 
 优化连续性对照需保留已优化的世界 XYZ 与 poses，避免重新三角化带来的额外起点差异。
 相关通用工具为 `refine_dualfisheye_intrinsics.py`、`prepare_dualfisheye.py`、`remap_dualfisheye_matches.py` 和
 `evaluate_dualfisheye.py`；它们不自动交替优化或接受候选，也不改变正式 images/INSV 入口的内参来源。
+
+## INSV 120 对输入的 CUDA 缓存交接修复
+
+统一入口在 X6 视频抽取 120 对、生成 1200 张工作图后，首次 BAE 曾发生
+`cudaMallocAsync` 显存不足，随后 cuSPARSE 报内部错误与非法内存访问。
+当时实际进入 BAE 的是 150,940 点、926,108 观测，并非超过 200 万观测。
+
+`/kiri/tmptest/matching/loma_report.json` 记录 LoMa 结束前 PyTorch
+allocated 1,555,799,552 bytes、reserved 13,490,978,816 bytes（12.565 GiB）。
+allocated 恰为模型与 CUDA 特征缓存之和；模型和特征正常释放后，未使用的 reserved 缓存
+仍留在 PyTorch 分配器中。BAE 的 cuSPARSE 工作区还使用独立的 native 分配接口，
+无法自动触发 PyTorch 缓存回收。
+
+此前 200 对研究分阶段启动进程，BAE 使用新进程；统一 `run.py` 则连续执行各阶段，
+且新入口此前完整验收的是 32 对。这两种运行方式的可用显存不同。
+同一份 120 对匹配数据库在新进程中已通过三轮、每轮 20 次 BAE，首轮点/观测数与失败时完全一致。
+完整复跑最终为 117,228 点、707,937 观测，过滤后工作 median/P90 为 0.934/2.586 px；
+正深度与 mask 校验通过，1200 张图片及 mask、K/pose/hash 全量导出校验通过。
+
+修复在每轮 rig BAE 入口同步、回收 Python 循环引用并释放未使用的 CUDA 缓存，记录
+清理前后的 allocated/reserved/driver free；不裁剪观测、不改变优化变量及求解器。
+出口同时删除统计函数对模型与数据的默认参数引用，再清理本轮缓存。
+发生非法内存访问的原进程需要退出后重新启动，不能在损坏的 CUDA 上下文内继续重试。
+
+同匹配图重载后的缓存回归还人为保留 13 GiB 空闲 PyTorch 缓存，再传入
+150,971 点、926,192 观测执行两次 BAE：入口 reserved 从 13.00 降至 0.00 GiB，
+driver free 恢复到 23.13 GiB，优化通过且加权误差下降。重载改变 SelectTrack 遍历顺序，
+故比原失败输入多 31 点/84 观测；它是缓存交接回归，不是质量对照。
+
+此次独立复跑与缓存回归产物位于 `/kiri/tmp/ffba_dualfish/oom_tmptest120/`。

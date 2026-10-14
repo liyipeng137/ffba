@@ -1,5 +1,6 @@
 """BAE with one pose per capture and one optional shared rear-lens SE3."""
 
+import gc
 import time
 from dataclasses import dataclass
 
@@ -9,6 +10,39 @@ from torch import nn
 
 from .geometry import view_rotations
 from .scene import audit_rig, sensor_id, update_shared_back_extrinsic
+
+
+def _release_cuda_cache(device, stage):
+    if torch.device(device).type != "cuda":
+        return None
+
+    def snapshot():
+        free, total = torch.cuda.mem_get_info(device)
+        return {
+            "allocated_bytes": int(torch.cuda.memory_allocated(device)),
+            "reserved_bytes": int(torch.cuda.memory_reserved(device)),
+            "driver_free_bytes": int(free),
+            "total_bytes": int(total),
+        }
+
+    torch.cuda.synchronize(device)
+    before = snapshot()
+    collected = gc.collect()
+    # cuSPARSE also allocates outside PyTorch. Return unused matching/Jacobian
+    # buffers to the driver before those native allocations, on the chosen GPU.
+    with torch.cuda.device(device):
+        torch.cuda.empty_cache()
+    after = snapshot()
+    gib = 1024**3
+    print(
+        f"[RIG-BAE] CUDA {stage}: "
+        f"reserved={before['reserved_bytes'] / gib:.2f} -> "
+        f"{after['reserved_bytes'] / gib:.2f} GiB, "
+        f"allocated={after['allocated_bytes'] / gib:.2f} GiB, "
+        f"driver_free={after['driver_free_bytes'] / gib:.2f} GiB",
+        flush=True,
+    )
+    return {"before": before, "after": after, "gc_collected": collected}
 
 
 @dataclass
@@ -158,6 +192,7 @@ def bundle_adjust_rig(
     device="cuda",
     huber_delta=1.0,
 ):
+    memory_before_setup = _release_cuda_cache(device, "before setup")
     from ffba.runtime import _ensure_gluemap_imports
 
     _ensure_gluemap_imports()
@@ -263,7 +298,11 @@ def bundle_adjust_rig(
         "rig": audit,
         "seconds": time.time() - started,
     }
-    del optimizer, model, data
-    if str(device).startswith("cuda"):
-        torch.cuda.empty_cache()
+    # metrics retains model/data through its default arguments. Delete it as
+    # well so the next triangulation/BAE round starts without live solver tensors.
+    del optimizer, model, data, metrics
+    summary["cuda_memory"] = {
+        "before_setup": memory_before_setup,
+        "after_release": _release_cuda_cache(device, "after release"),
+    }
     return reconstruction, summary

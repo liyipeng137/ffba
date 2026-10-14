@@ -130,6 +130,25 @@ def test_rig_bae_can_keep_shared_extrinsic_fixed():
     assert report["num_shared_lens_variables"] == 0
 
 
+def test_bae_returns_idle_cache_to_driver_without_releasing_live_tensors():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA allocator regression requires the test GPU")
+    from ffba.dualfisheye.bae import _release_cuda_cache
+
+    torch.cuda.empty_cache()
+    live = torch.ones(1024, device="cuda")
+    cache_bytes = 256 * 1024**2
+    scratch = torch.empty(cache_bytes, dtype=torch.uint8, device="cuda")
+    del scratch
+    memory = _release_cuda_cache("cuda", "test matching transition")
+
+    assert memory["before"]["reserved_bytes"] - memory["after"]["reserved_bytes"] >= cache_bytes
+    assert memory["after"]["driver_free_bytes"] - memory["before"]["driver_free_bytes"] >= cache_bytes // 2
+    assert memory["after"]["allocated_bytes"] == memory["before"]["allocated_bytes"]
+    torch.testing.assert_close(live, torch.ones_like(live))
+
+
 def test_sparse_rig_jacobian_matches_finite_lie_updates_for_both_lenses():
     torch = pytest.importorskip("torch")
     from ffba.runtime import _ensure_gluemap_imports
