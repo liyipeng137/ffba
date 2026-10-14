@@ -182,6 +182,70 @@ GeoCalib 的整数像素主点按真实 resize 的半像素规则恢复到原图
 每分支 `downstream/` 已输出两路 center 图片、mask、对应两相机 rig/frame sparse 模型与 `pose_manifest.json`。
 结果索引为 `/kiri/tmp/ffba_dualfish/geocalib_center/quality_summary.json`。
 
+五视图源标定试验直接优化原始鱼眼模型，前后各共享焦距尺度和角度多项式 `k1`，
+每个选定时刻共享一个 rig 重力方向。主点、fx/fy 比例、高阶畸变和物理镜头旋转保持固定；
+旋转取粗 Pi3X 初始化，不使用厂商旋转或 INSV 内参。
+每路16个时刻的五视图缓存原始 up/latitude/confidence，固定粗投影的源像素映射及其 Jacobian。
+候选射线在该固定映射中解释预测场，重叠源区域降权；优化不反复生成图片或调用网络。
+此复合模型可处理源鱼眼超过90°的射线，不能直接用 GeoCalib 的 perspective 相机替代。
+
+```bash
+python scripts/calibrate_dualfisheye_fields.py \
+  --prepared-dir /path/to/estimated_prepared \
+  --rough-initialization /path/to/initialization/rig_initialization.npz \
+  --output-dir /path/to/source_field_calibration \
+  --geocalib-repo /path/to/GeoCalib --num-captures 16
+
+python scripts/prepare_dualfisheye.py \
+  --dataset /path/to/dualfish --output_dir /path/to/candidate_prepared \
+  --calibration_json /path/to/source_field_calibration/candidate_calibration.json \
+  --source_mask_prepared_dir /path/to/estimated_prepared --size 1024
+
+python scripts/evaluate_source_calibrations.py \
+  --reference-model /path/to/pre_ba/triangulated_1 \
+  --reference-prepared /path/to/estimated_prepared \
+  --candidate coarse:/path/to/pre_ba/triangulated_1:/path/to/estimated_prepared \
+  --candidate insv:/path/to/pre_ba/triangulated_1:/path/to/insv_prepared \
+  --candidate geocalib:/path/to/pre_ba/triangulated_1:/path/to/candidate_prepared \
+  --calibration-captures-json /path/to/source_field_calibration/protocol.json \
+  --output /path/to/three_way_evaluation --bae-iterations 20
+```
+
+`--mode predict|fit` 可拆分 GPU 字段预测和 CPU 拟合；已有 center 字段可用
+`--center-field-cache-dir` 校验后复用。缓存绑定图片、mask、模型权重与代码版本，
+保留原始预测、固定源像素及逆映射 Jacobian。拟合采用紧 LSMR 和最多300次 evaluations，
+完整数值终止条件写入报告，达到预算上限不代表收敛。
+拟合后从原始鱼眼重新生成全部十张 1024²/110° pinhole 与 mask，不做第二次 pinhole 去畸变。
+图片保留人物；mask 排除人物、圆外和不可逆投影区域。工作 K 固定，BAE 优化 rig poses、XYZ 和共享后镜头外参。
+
+三组独立评估先选至少三个 capture 的 pre-BA tracks，再冻结20k并按整条track划分训练/留出；
+留出轨迹整条排除16个预测时刻。三组从相同粗 poses 重建训练点，使用共同源像素观测域与20iter BAE，
+首末 capture 三角化、其他 capture 测试；失效预测计入分母。每组 `downstream/` 包含全部十视图、
+mask、COLMAP sparse rig/frame 模型及 `manifest.json`，导出逐张验证尺寸、checksum、K 和 pose。
+此样本集不同于前面的 INSV 与 center 对照，只能在本组三个分支内比较。
+
+两批试验均未证实五视图 field 源标定的正向收益。下表为独立测试的原始鱼眼像素中位数 / P90，
+每组分母分别固定为7325/4059个测试观测，失效也计入分母：
+
+| 数据 | 粗标定 | INSV | GeoCalib 源候选 | 失效数（粗 / INSV / Geo） |
+| --- | --- | --- | --- | --- |
+| OneRS，200capture | 6.839 / 27.372 | 3.156 / 21.089 | 11.190 / 63.476 | 84 / 56 / 316 |
+| X6，96capture | 7.876 / 43.859 | 3.054 / 29.272 | 13.067 / 95.461 | 125 / 60 / 204 |
+
+预测场训练成本两批约下降31%，但重建留出误差都上升，不能以预测场拟合代替重建质量判断。
+本轮仅释放源焦距和低阶畸变，主点/纵横比例固定，模型不同于厂商完整 Mei。
+110°及部分up/down姿态超出公开训练范围、侧视图黑边和共享场之间不一致可能使拟合吸收网络偏差；
+这些是待验证原因，不是已证实根因。
+保留此方案为显式试验，默认仍采用已核对的 INSV 或粗估，不自动采用 Geo 候选。
+三种源模型的主点、中心角度导数（theta模型f、Mei的fx/(1+xi)）、射线曲线和覆盖率保存在
+`/kiri/tmp/ffba_dualfish/geocalib_source/intrinsics_comparison.json`；不要直接横比不同模型的原始fx/k1。
+独立质量总索引为 `/kiri/tmp/ffba_dualfish/geocalib_source/quality_summary.json`。
+两个 Geo 候选也跑通现有完整3轮×20iter重建并导出全10view：
+OneRS291367点/833689观测，X6 120708点/381079观测，最终mask违规和非正深度均为0。
+筛选后工作px中位/P90为1.196/2.923与1.543/3.278；这些是已筛选的训练拟合误差，
+不能覆盖上表固定测试集合的退化。完整输出在 `geocalib_source/{old200,second96}/rig_geocalib/downstream/`。
+本次复用并运输已有特征匹配图，未重新跑候选图像的 Pi3X、特征提取或匹配。
+
 OneRS完整3轮×20iter同匹配图：粗投影264174点/722192观测、最终工作px中位1.350/P90 3.078；
 INSV269009点/954074观测、中位0.813/P90 2.266，平均track长度2.734→3.547，最弱frame观测756→830。
 两者mask内观测和负深度均0，2000张图像/2000份mask及最终pose均已导出并校验。

@@ -443,3 +443,101 @@ heldout整条排除碰到16个GeoCalib输入时刻者。各branch公共域相同
 源标定仍为粗估；几何无效输出填黑，人物mask仅用于排除特征，保留有效RGB。
 工具：scripts/try_geocalib_centers.py、scripts/evaluate_geocalib_centers.py；
 结果：/kiri/tmp/ffba_dualfish/geocalib_center/{old200,second96}/evaluation/center_source_pixel_evaluation.json。
+
+## 2026-10-14 五视图预测场拟合源鱼眼
+
+实现 `source_field_calibration.py`、`calibrate_dualfisheye_fields.py` 与
+`evaluate_source_calibrations.py`。外部 GeoCalib revision/权重与 center 试验一致。
+每批16个均匀时刻、前后各5视图，共160张粗投影输入；center复用校验后的原始缓存，
+其他视图每图 torch seed=42+原 prepared image_id，原RGB保持人物。
+缓存保留原始 up/latitude/confidence；输入图、人物/有效域mask、source calibration、
+权重SHA、revision和resize配置均绑定，改输入必须新目录。
+
+固定映射 `M0(x)=project_initial(R_lens_from_view * K_net^-1 * x)`，优化变量下
+`r_theta(x)=unproject_candidate(M0(x))`。时刻重力在rig中定义，镜头重力为
+`g_l,t=R_lens_from_rig*g_t`，纬度预测为 `sin(latitude)=dot(r_theta,g_l,t)`。
+up预测是重力切向量 `g-r*dot(r,g)` 经候选源投影Jacobian、再经 `inverse(DM0)`
+投影到固定网络图像坐标后的单位方向。这里必须包含固定映射Jacobian，
+不能把源像素 up 当作虚拟 pinhole up，也不能在优化中改变输入图片。
+源模型允许超过90°的鱼眼射线，使用精确三次角度多项式逆解与解析投影Jacobian；
+超可逆分支观测保留并产生domain残差，不通过删难点降低目标。
+
+网络320²整数中心 K 从 COLMAP 工作K按resize缩放后减0.5主点，
+对应 `input_integer=(network_integer+0.5)/scale-0.5`。
+每view均匀32²采样，排除erodedmask、非有限预测与零confidence；
+同镜头同capture的24源像素bin按总采样次数倒数降权，避免重叠view重复计数。
+前后共享每capture重力，物理rear R取粗Pi3X初始化，固定且不来自INSV。
+释放每镜头logf/k1与16时刻重力roll/pitch，共36变量；固定主点、fx/fy比例、高阶畸变和光学相对旋转。
+本轮只验证这个最小源模型，不等同于恢复厂商完整Mei模型。
+
+独立采样审计：两批20个group的SHA/输入hash均匹配，所有观测在eroded有效mask内；
+实际1024粗投影双线性map与解析映射最大差0.0007001源px，逆Jac有限差分最大1.07e-9。
+置信度×overlap与实际输入差<9.94e-9。
+up/down未加权up误差比center大，但加权后相近；这些是粗模型/初始g的训练一致性，非网络真值精度。
+
+最初120评估次数默认LSMR未收敛，仅归档到 `diagnostic_120/`，不用于主结果。
+有限差分彩色Jac与独立centralJac相对误差1e-8～1.3e-7；紧LSMR
+`atol=btol=1e-12,maxiter=180`、最大300、原始粗初值重拟合，均按ftol成本变化收敛。
+old200154次、HuberSum0.716552→0.494911；second9642次、1.473561→1.002725。
+参数未触边界，全部固定观测可逆；不能称gtol收敛或全局最优。
+old独立continuation与正式粗初值终点f相差<0.1px，终点更紧容差再拟合f变化<0.005%。
+second有5575/140252条拟合射线超过声明的100°，实际输出继续按100°与原始aperture约束mask，必须单列覆盖代价。
+所有终止选择只看固定field训练目标，不读INSV或下游测试分数。
+
+| 数据 | 粗 f（前/后） | Geo源 f（前/后） | Geo角度k1（前/后） | INSV中心角度导数fx/fy（前；后） |
+| --- | --- | --- | --- | --- |
+| OneRS200 | 572.958/572.958 | 665.379/679.726 | −0.041390/−0.047419 | 606.821/619.395；607.798/620.379 |
+| X6 96 | 572.958/572.958 | 640.743/623.758 | −0.047289/−0.036869 | 521.189/521.189；521.095/521.095 |
+
+不同模型原始fx/k1不能横比；中心角度导数为theta模型f、Mei的 `fx/(1+xi)`。
+工厂参数在本试验仅是一个候选/条件参照，无物理真值声明。
+从原始鱼眼及同一原始人物mask重新生成2000/960张10view固定1024²/110°图片；
+不会在已投影pinhole上再做一次Brown去畸变。RGB保留人物，无效几何黑边由mask排除，不裁切或改变K。
+
+独立重建验证从同一preBA粗Pi3X模型，先筛>=3captures，再seed42冻结20k轨迹、80/20整track拆分；
+heldout整条排除16个Geo预测capture，三组共同域一次确定，feature source UV、pose/gauge/预算一致。
+三个分支均重新三角化train、自由共享rear外参+rigposes+XYZ，K固定，各20iter/Huber4px。
+heldout首末capture只作支持、中间capture测试，全部原始源px失败保留分母，不以INSV射线作真值。
+导出前所有feature XY从reference source UV映射到各candidate，保留索引；
+无效未链接feature置(-1,-1)，训练公共域观测随后重写正确XY；heldout前后3Dlinks为0。
+每组全10view photos/masks与rig/frame sparse模型逐张检查尺寸、K、pose与checksum。
+这个三capture支持样本集不同于之前INSV/center对照，不能跨表比较数字。
+
+总索引：`/kiri/tmp/ffba_dualfish/geocalib_source/`；
+拟合与数值审计：`{old200,second96}/calibration/source_field_report.json`、`solver_convergence_summary.json`；
+模型比较：`intrinsics_comparison.json`、`source_projection_curves.png`、`pinhole_comparison.jpg`；
+独立重建：`{old200,second96}/evaluation/source_calibration_evaluation.json`。
+
+| 数据 | 粗 median/P90/invalid | INSV | Geo源候选 | 固定测试分母 |
+| --- | --- | --- | --- | --- |
+| OneRS200 | 6.839/27.372/84 | 3.156/21.089/56 | 11.190/63.476/316 | 7325 |
+| X6 96 | 7.876/43.859/125 | 3.054/29.272/60 | 13.067/95.461/204 | 4059 |
+
+公共域：old train16000/84723obs，heldout2968/15012obs，mask/domain只移除7/1obs；
+new train16000/130726obs，heldout1527/7944obs，移除91/11obs，没有移除整条轨迹。
+Geo两批源像素中位/P90/失效均明显退化。new失效占5.03%，含全部失败的P95为null（无穷尾部），非报告漏值。
+old输出平均几何有效率粗98.743%/INSV96.915%/Geo96.662%；
+new为98.743%/99.954%/99.922%，因此new退化不能用大量裁边丢失解释。
+全部分支保持同测试分母、零heldout三维链接、2000/960张完整图片和mask。
+
+仅拟合预测场不足以恢复可用于重建的源参数。公开训练FOV20–105°、roll/pitch±45°，
+部分up/down初始field重力估计诱导pitch越界（old最高约68°、new约50.5°，不是姿态GT）；
+公开训练生成器排除黑像素>=1%，本次侧视图原JPEG约1.26–1.36%，网络看黑边而mask在输出后才降权。
+粗源重投影残余畸变一般也不是每张虚拟图中心对称Brown畸变。
+固定主点、fx/fy比例和简化模型、f/k1耦合、learnedconfidence未标定及rawfield无硬几何一致性，
+都可能使内参吸收偏差；没有因果消融，不能把任何一项称为确定根因。
+官方网络训练已有field/geometry损失耦合，不能说两场完全独立训练。
+最终总field cost降31%，但部分up/down latitude成本反升，表明共享模型在各场之间折中。
+本轮参数选择只看field训练目标，此后不追加看过heldout的候选；默认不自动使用Geo源参数。
+
+完整3轮×20iter用运输的原SIFT/LoMa匹配图接入现有三角化、rigBAE及过滤流程，
+各branch重新生成原始RGB/mask并映射feature source UV；清除旧E/F/H，SIFT原DB仅提供feature来源计数。
+没有fresh匹配或重新运行候选Pi3X；完整流程输出拟合误差经过过滤，不能代替上表独立质量证据。
+Geo完整结果为 `{old200,second96}/rig_geocalib/`，包括PLY、全10view下游图片/mask与sparse/manifest。
+完整图使用各候选有效域，所以点数不能与之前两个branch当作完全同分母比较。
+全部三种标定的公平比较、模型参数、独立审计与完整输出由 `quality_summary.json` 索引。
+两份完整Geo结果均3轮×20iter/exit0：old291367点/833689obs、过滤后workpx1.196/2.923；
+new120708/381079、1.543/3.278。全部最终观察正深度有限、mask违规0；
+同镜头虚拟光心最大差old7.85e-14/new4.49e-15。
+完整下游2000/960张图及mask、10sensor/1rig/200或96frames、K/pose/hash检查通过。
+独立审计 `independent_evaluation_audit.json` overall_pass=true；全部测试240 passed、5条上游warning，Ruff/compile/diffcheck通过。
