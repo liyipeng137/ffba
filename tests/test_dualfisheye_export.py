@@ -13,8 +13,14 @@ from ffba.dualfisheye.export import (
     export_downstream_dataset,
     validate_downstream_dataset,
 )
+from ffba.dualfisheye.fastgs import convert_downstream_for_fastgs
 from ffba.dualfisheye.geometry import VIEW_NAMES, pinhole_intrinsics
-from ffba.dualfisheye.scene import build_rig_reconstruction
+from ffba.dualfisheye.scene import (
+    build_rig_reconstruction,
+    rigid3d,
+    sensor_id,
+    update_shared_back_extrinsic,
+)
 
 
 def dataset(tmp_path):
@@ -164,3 +170,150 @@ def test_validation_rejects_changed_model_and_manifest_metadata(tmp_path):
     manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="manifest identity"):
         validate_downstream_dataset(output)
+
+
+@pytest.mark.parametrize("file_mode", ["copy", "hardlink"])
+def test_fastgs_conversion_preserves_geometry_tracks_and_media(tmp_path, file_mode):
+    import pycolmap
+
+    prepared, reconstruction = dataset(tmp_path)
+    # Exercise composed rig/sensor rotations and translations, rather than only
+    # independent cameras with identity poses.
+    angle = 0.3
+    c, s = np.cos(angle), np.sin(angle)
+    rear = np.array([[c, 0, s, 0.01], [0, 1, 0, -0.02], [-s, 0, c, 0.04], [0, 0, 0, 1]])
+    update_shared_back_extrinsic(reconstruction, rear)
+    capture_pose = np.array([[c, -s, 0, 1.0], [s, c, 0, 0.2], [0, 0, 1, -0.3], [0, 0, 0, 1]])
+    reconstruction.frames[2].rig_from_world = rigid3d(capture_pose)
+    prepared_manifest = json.loads((prepared / "prepared_manifest.json").read_text())
+    mask = np.full((32, 32), 255, np.uint8)
+    mask[3:12, 5:17] = 0
+    for record in prepared_manifest["images"]:
+        assert cv2.imwrite(str(prepared / record["mask_path"]), mask)
+
+    source, output = tmp_path / "downstream", tmp_path / "fastgs"
+    export_downstream_dataset(reconstruction, prepared, source)
+    source_manifest = json.loads((source / "manifest.json").read_text())
+    before = pycolmap.Reconstruction(str(source / "sparse" / "0"))
+    convert_downstream_for_fastgs(source, output, file_mode=file_mode)
+    after = pycolmap.Reconstruction(str(output / "sparse" / "0"))
+
+    conversion = json.loads((output / "conversion_manifest.json").read_text())
+    assert len(conversion["images"]) == len(before.images)
+    assert not any(path.is_symlink() for path in output.rglob("*"))
+    assert set(before.images) == set(after.images)
+    assert set(before.cameras) == set(after.cameras)
+    assert set(before.frames) == set(after.frames)
+    assert set(before.rigs) == set(after.rigs)
+    assert set(before.points3D) == set(after.points3D)
+    for record in source_manifest["images"]:
+        suffix = Path(record["image_name"]).suffix
+        stem = f"frame_{record['capture_index']:06d}_cam{record['lens_index'] + 1}_{record['view_name']}"
+        expected_name = f"{stem}{suffix}"
+        original, converted = before.images[record["image_id"]], after.images[record["image_id"]]
+        assert original.name == record["image_name"]
+        assert converted.name == expected_name
+        assert converted.camera_id == original.camera_id
+        assert converted.frame_id == original.frame_id
+        np.testing.assert_allclose(
+            converted.cam_from_world().matrix(), original.cam_from_world().matrix(), atol=1e-12
+        )
+        assert len(converted.points2D) == len(original.points2D)
+        for old_point, new_point in zip(original.points2D, converted.points2D, strict=True):
+            np.testing.assert_array_equal(new_point.xy, old_point.xy)
+            assert new_point.point3D_id == old_point.point3D_id
+        old_image, new_image = source / record["image_path"], output / "images" / expected_name
+        old_mask, new_mask = source / record["mask_path"], output / "masks" / f"{stem}.png"
+        assert new_image.read_bytes() == old_image.read_bytes()
+        assert new_mask.read_bytes() == old_mask.read_bytes()
+        np.testing.assert_array_equal(cv2.imread(str(new_mask), cv2.IMREAD_GRAYSCALE), mask)
+        assert (new_image.stat().st_ino == old_image.stat().st_ino) == (file_mode == "hardlink")
+    assert len(list((output / "images").iterdir())) == len(before.images)
+    assert len(list((output / "masks").iterdir())) == len(before.images)
+    for camera_id, old_camera in before.cameras.items():
+        new_camera = after.cameras[camera_id]
+        assert new_camera.model_name == old_camera.model_name
+        assert (new_camera.width, new_camera.height) == (old_camera.width, old_camera.height)
+        np.testing.assert_array_equal(new_camera.params, old_camera.params)
+    for frame_id, old_frame in before.frames.items():
+        np.testing.assert_allclose(
+            after.frames[frame_id].rig_from_world.matrix(), old_frame.rig_from_world.matrix(), atol=1e-12
+        )
+    for camera_id in range(2, 11):
+        np.testing.assert_allclose(
+            after.rigs[1].sensor_from_rig(sensor_id(camera_id)).matrix(),
+            before.rigs[1].sensor_from_rig(sensor_id(camera_id)).matrix(),
+            atol=1e-12,
+        )
+    for point_id, old_point in before.points3D.items():
+        new_point = after.points3D[point_id]
+        np.testing.assert_array_equal(new_point.xyz, old_point.xyz)
+        np.testing.assert_array_equal(new_point.color, old_point.color)
+        assert new_point.error == old_point.error
+        assert [(e.image_id, e.point2D_idx) for e in new_point.track.elements] == [
+            (e.image_id, e.point2D_idx) for e in old_point.track.elements
+        ]
+    assert validate_downstream_dataset(source)["num_images_verified"] == 20
+
+
+def test_fastgs_conversion_rejects_existing_output_without_changing_it(tmp_path):
+    prepared, reconstruction = dataset(tmp_path)
+    source, output = tmp_path / "downstream", tmp_path / "fastgs"
+    export_downstream_dataset(reconstruction, prepared, source)
+    output.mkdir()
+    marker = output / "keep.txt"
+    marker.write_text("existing dataset")
+    with pytest.raises(ValueError):
+        convert_downstream_for_fastgs(source, output)
+    assert marker.read_text() == "existing dataset"
+    assert list(output.iterdir()) == [marker]
+    assert not list(tmp_path.glob(".fastgs_*"))
+
+
+def test_fastgs_conversion_rejects_off_center_K_without_partial_output(tmp_path):
+    prepared, reconstruction = dataset(tmp_path)
+    manifest_path = prepared / "prepared_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["work_intrinsics"][0][2] += 1.0
+    manifest_path.write_text(json.dumps(manifest))
+    for camera in reconstruction.cameras.values():
+        camera.params[1] += 1.0
+    source, output = tmp_path / "downstream", tmp_path / "fastgs"
+    export_downstream_dataset(reconstruction, prepared, source)
+    with pytest.raises(ValueError, match="centered"):
+        convert_downstream_for_fastgs(source, output)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".fastgs_*"))
+
+
+def test_fastgs_conversion_invalid_media_leaves_no_partial_output(tmp_path):
+    prepared, reconstruction = dataset(tmp_path)
+    source, output = tmp_path / "downstream", tmp_path / "fastgs"
+    export_downstream_dataset(reconstruction, prepared, source)
+    manifest = json.loads((source / "manifest.json").read_text())
+    (source / manifest["images"][-1]["mask_path"]).unlink()
+    with pytest.raises(ValueError):
+        convert_downstream_for_fastgs(source, output)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".fastgs_*"))
+
+
+def test_fastgs_conversion_copy_failure_cleans_staging(tmp_path, monkeypatch):
+    prepared, reconstruction = dataset(tmp_path)
+    source, output = tmp_path / "downstream", tmp_path / "fastgs"
+    export_downstream_dataset(reconstruction, prepared, source)
+    copy2 = shutil.copy2
+    copied = []
+
+    def fail_after_first_copy(src, dst):
+        if copied:
+            raise OSError("copy interrupted")
+        copied.append(dst)
+        return copy2(src, dst)
+
+    monkeypatch.setattr(shutil, "copy2", fail_after_first_copy)
+    with pytest.raises(OSError, match="copy interrupted"):
+        convert_downstream_for_fastgs(source, output)
+    assert copied
+    assert not output.exists()
+    assert not list(tmp_path.glob(".fastgs_*"))

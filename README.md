@@ -87,6 +87,58 @@ INSV 记录的物理基线和旋转未直接用于重建定尺度，输出仍为
 `sparse/0/` 保存 COLMAP 相机、pose、rig/frame 与三维点；`manifest.json` 记录逐图身份、K 和
 `cam_from_world`，`validation.json` 校验图片、mask、尺寸、pose 与 checksum。默认复制实体文件，可整目录搬运。
 
+#### 接入现有 MoGe / FastGS
+
+使用独立转换脚本，将最终 `reconstruction/downstream/` 转为
+`CloudInstaProcess/training/run_fisheye.py` 的 SfM 阶段之后所需的目录。
+不修改旧管道；转换后直接调用其现有 depth 和 FastGS 入口，跳过拆视频、mask 和 SfM 阶段。
+
+转换会将十视图平铺并命名为 `images/frame_000000_cam1_center.jpg` 等，mask 改为
+`masks/frame_000000_cam1_center.png`，并同步更新 `sparse/0` 中的 COLMAP 图片名。
+这也是 MoGe 按镜头分组及 DiFix 识别双鱼眼视角所要求的命名。
+图片和 mask 的内容、工作分辨率、110° FOV、K、最终 pose、rig/frame、三维点与 tracks 全部保留。
+`conversion_manifest.json` 记录转换前后逐图映射；无需生成 `transforms.json` 或重新投影。
+
+```bash
+source /opt/conda/bin/activate
+cd /kiri/ffba
+FFBA_FASTGS_SFM=/kiri/tmp/ffba_dualfish/insv_fastgs_sfm
+FFBA_FASTGS_OUT=/kiri/tmp/ffba_dualfish/insv_fastgs
+
+python scripts/convert_dualfisheye_for_fastgs.py \
+  --input_dir /kiri/tmp/ffba_dualfish/insv_run/reconstruction/downstream \
+  --output_dir "$FFBA_FASTGS_SFM"
+
+python /kiri/CloudInstaProcess/training/thirdparty/depth-predictor/depth_fisheye_moge_pipeline.py \
+  --base_dir "$FFBA_FASTGS_SFM" \
+  --masks_dir masks \
+  --moge_root /kiri/CloudInstaProcess/training/thirdparty/MoGe \
+  --pretrained /data/models/Ruicheng/moge-2-vitl-normal \
+  --device cuda
+
+python /kiri/CloudInstaProcess/training/thirdparty/FastGS-Pano/run_pipeline.py \
+  -s "$FFBA_FASTGS_SFM" \
+  --output_root "$FFBA_FASTGS_OUT" \
+  --masks masks \
+  --depths moge_fisheye_aligned/aligned_depth_npy \
+  --depth_l1_weight_init 1.0 \
+  --depth_l1_weight_final 0.01 \
+  --frame_gpu_budget 120 \
+  --difix_repo /kiri/CloudInstaProcess/training/thirdparty/Difix3D \
+  --difix_model /data/models/nvidia/difix_ref
+```
+
+转换默认复制文件，要求输出目录不存在；同一文件系统可用 `--file_mode hardlink` 节省存储，
+此时源文件与转换文件共享内容，应避免原地修改媒体文件。
+源 `downstream` 会先校验，FastGS 所要求的居中主点也会检查。
+MoGe 使用转换后的稀疏点和 tracks 将深度对齐到本次重建的场景尺度，不能沿用另一套 SfM 的已对齐深度。
+FastGS 会按需从 `points3D.bin` 生成自己的 `points3D.ply`。
+
+与旧流程相比，FFBA 未生成天空语义 `skymasks/`，因此 MoGe 会跳过天空特殊深度处理；
+不能用白色有效的特征 mask 代替白色天空的 sky mask。
+转换保留 FFBA 世界坐标和任意尺度，不添加 gyro 重力摆正。
+现有默认 MoGe / FastGS / DiFix 不要求重力摆正；若另行启用 DiFix 的 coverage 采样，需先核对其固定世界上方向假设。
+
 历史测试支持 INSV 标定改善投影和重建一致性；继续微调源焦距未显示稳定收益。
 GeoCalib 的 center 固定焦距试验有少量精度收益和覆盖损失，五视图源标定在两批数据上均退化；
 其试验代码已移除。数值、限制与历史产物索引见 [双鱼眼实验记录](docs/dualfisheye_experiments.md)，
