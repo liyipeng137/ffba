@@ -75,7 +75,7 @@ dualfisheye:
 
 圆外、投影无效区和人物 mask 在特征选点及匹配时排除。人物检测使用 YOLO 与
 `ZhengPeng7/BiRefNet-portrait`，覆盖检测到的全部人物，并通过源鱼眼像素保持各视图 mask 一致。
-中心/侧向的 SIFT 上限为 2048/1024，LoMa 为 1024/512，可在配置中调整。
+中心/侧向的 SIFT 上限为 4096/2048，LoMa 为 1024/512，可在配置中调整。
 新增依赖见 [requirements-dualfisheye.txt](requirements-dualfisheye.txt)；需先配置好 Pi3X、LoMa 和 BAE 的 CUDA 环境。
 
 最终模型使用一个 Rig、十个虚拟 camera/sensor，每个时刻一个 Frame。

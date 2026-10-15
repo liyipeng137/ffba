@@ -26,8 +26,8 @@ dualfisheye:
   bridge_captures: 8
   bridge_pose_conditioning: true
   pose_neighbors: 6
-  sift_center_budget: 2048
-  sift_side_budget: 1024
+  sift_center_budget: 4096
+  sift_side_budget: 2048
   loma_center_budget: 1024
   loma_side_budget: 512
   optimize_extrinsics: true

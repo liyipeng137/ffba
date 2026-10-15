@@ -18,8 +18,8 @@ def match_sift_dataset(
     num_captures=-1,
     pose_neighbors=6,
     temporal_window=2,
-    centre_budget=2048,
-    side_budget=1024,
+    centre_budget=4096,
+    side_budget=2048,
     device="cuda",
 ):
     if capture_stride <= 0:
@@ -118,8 +118,8 @@ def extract_and_match_sift(
     records,
     reconstruction,
     pairs,
-    centre_budget=2048,
-    side_budget=1024,
+    centre_budget=4096,
+    side_budget=2048,
     device="cuda",
 ):
     import pycolmap
