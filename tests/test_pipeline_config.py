@@ -104,6 +104,8 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     assert args.dualfish_work_size == 1024 and args.dualfish_bridge_pose_conditioning
     assert args.dualfish_sequence_order == "temporal"
     assert args.dualfish_input_type == "images"
+    assert args.dualfish_initialization_strategy == "dual_sequence"
+    assert not args.dualfish_initial_rig_path
     assert not args.dualfish_insv_calibration_path
     assert not args.dualfish_insv_mapping_json
     for sequence_order in ("temporal", "appearance"):
@@ -165,6 +167,16 @@ def test_existing_fisheye_frames_accept_explicit_insv_calibration_and_mapping(tm
     assert not args.dualfish_insv_companion_path
 
 
+def test_front_only_initialization_configuration_requires_explicit_shared_rig(tmp_path):
+    config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml").read_text())
+    config.setdefault("dualfisheye", {}).update({"initialization_strategy": "front_only", "initial_rig_path": "rig.json"})
+    path = tmp_path / "front_only.yaml"
+    path.write_text(yaml.safe_dump(config))
+    args = parse_args(["--dataset", "images", "--output_dir", "out", "--config", str(path)])
+    assert args.dualfish_initialization_strategy == "front_only"
+    assert args.dualfish_initial_rig_path == "rig.json"
+
+
 def test_insv_cli_preserves_the_sibling_directory_of_a_symlink(tmp_path):
     source = tmp_path / "original.insv"
     source.touch()
@@ -188,6 +200,9 @@ def test_insv_cli_preserves_the_sibling_directory_of_a_symlink(tmp_path):
     ("dualfisheye:\n  input_type: insv\n  sampling_fps: true\n", "sampling_fps"),
     ("dualfisheye:\n  input_type: insv\n  sampling_fps: .nan\n", "finite float"),
     ("dualfisheye:\n  sampling_fps: 1\n", "sampling_fps requires"),
+    ("dualfisheye:\n  initialization_strategy: front_only\n", "front_only requires initial_rig_path"),
+    ("dualfisheye:\n  initial_rig_path: rig.json\n", "dual_sequence must leave"),
+    ("dualfisheye:\n  initialization_strategy: guess\n", "initialization_strategy must be one of"),
     ("dualfisheye:\n  input_type: insv\ninput:\n  subsample: 2\n", "uniform sampling"),
     ("dualfisheye:\n  input_type: insv\ninput:\n  num_images: 50\n", "uniform sampling"),
     ("dualfisheye:\n  insv_companion_path: other.insv\n", "require"),

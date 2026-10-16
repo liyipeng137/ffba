@@ -113,6 +113,7 @@ def validate(config):
         "dualfisheye.back_view": {"center", "left", "right", "up", "down"},
         "dualfisheye.sequence_order": {"temporal", "appearance"},
         "dualfisheye.initialization_projection": {"source", "estimated"},
+        "dualfisheye.initialization_strategy": {"dual_sequence", "front_only"},
         "pipeline.mode": {"standard", "lite"},
         "pipeline.input_order": {"ordered", "unordered"},
         "prior.vggsfm.group_strategy": {"projected_overlap", "sift_pose_dino"},
@@ -201,6 +202,8 @@ def validate(config):
             "LoMa lite has no observation cap; set bae.max_observations to 0"
         )
     if values["input_format"] == "dualfisheye":
+        if (values["dualfish_initialization_strategy"] == "front_only") != bool(values["dualfish_initial_rig_path"]):
+            raise ValueError("dualfisheye.front_only requires initial_rig_path; dual_sequence must leave initial_rig_path empty")
         if values["dualfish_sampling_fps"] < 0:
             raise ValueError("dualfisheye.sampling_fps must be nonnegative")
         maximum = values["dualfish_max_frame_pairs"]
@@ -491,6 +494,7 @@ for _key, _kind in {
     "detector": "str", "low_size": "int", "back_view": "str",
     "sequence_order": "str",
     "initialization_projection": "str",
+    "initialization_strategy": "str", "initial_rig_path": "str",
     "bridge_batches": "int", "bridge_captures": "int", "bridge_pose_conditioning": "bool",
     "pose_neighbors": "int", "sift_center_budget": "int", "sift_side_budget": "int",
     "loma_center_budget": "int", "loma_side_budget": "int", "optimize_extrinsics": "bool",

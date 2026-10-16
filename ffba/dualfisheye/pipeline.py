@@ -84,6 +84,8 @@ def run_pipeline(args):
         bridge_batches=args.dualfish_bridge_batches,
         bridge_captures=args.dualfish_bridge_captures,
         bridge_pose_conditioning=args.dualfish_bridge_pose_conditioning,
+        initialization_strategy=args.dualfish_initialization_strategy,
+        initial_rig_path=args.dualfish_initial_rig_path,
     )
     _, sift_report = match_sift_dataset(
         prepared,

@@ -98,6 +98,22 @@ dualfisheye:
 使用同步缩放的已知 K；SIFT/LoMa、BAE 和下游图片使用正式 1024 分辨率。
 前后主干按时序分别分块重建，少量桥接批次统一坐标系，辅助预测不进入最终模型。
 
+对于上下镜头且一路主要朝天的数据，可以只让地面镜头的 `camera1/center` 进入 Pi3X：
+
+```yaml
+dualfisheye:
+  initialization_strategy: front_only
+  initial_rig_path: /path/to/initial_rig.json
+```
+
+此模式需要显式共享外参初值，不会自动判断哪个镜头朝地面。JSON 必须包含有限、刚性的
+4×4 `back_from_rig` 和非空 `evidence`，其约定为 `X_camera2 = back_from_rig @ X_camera1`。
+相对旋转应来自标定或可信的跨镜头匹配；零平移只能作为明确记录的光心重合近似，
+不能把厘米单位的物理基线直接填入任意尺度的重建。
+它跳过第二路 Pi3X 和桥接，从地面轨迹与共享外参展开全部十视图，后续 SIFT/LoMa、
+rig BAE 与下游训练仍使用两路图片；`optimize_extrinsics: true` 时继续优化共享 SE(3)。
+默认 `dual_sequence` 保持原有两路前馈与桥接流程。
+
 圆外、投影无效区和人物 mask 在特征选点及匹配时排除。人物检测使用 YOLO 与
 `ZhengPeng7/BiRefNet-portrait`，覆盖检测到的全部人物，并通过源鱼眼像素保持各视图 mask 一致。
 中心/侧向的 SIFT 上限为 4096/2048，LoMa 为 1024/512，可在配置中调整。

@@ -47,7 +47,8 @@ def test_images_use_coarse_calibration_without_reading_insv(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("kind", ["images", "insv", "images_with_insv"])
-def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("initialization_strategy", ["dual_sequence", "front_only"])
+def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeypatch, kind, initialization_strategy):
     from ffba.dualfisheye import pipeline
 
     dataset = source_pairs(tmp_path / "frames")
@@ -56,6 +57,9 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     output = tmp_path / "output"
     args = arguments(original, output, input_type)
     args.dualfish_work_size = 32
+    args.dualfish_initialization_strategy = initialization_strategy
+    if initialization_strategy == "front_only":
+        args.dualfish_initial_rig_path = str(tmp_path / "initial_rig.json")
     if kind == "images_with_insv":
         args.dualfish_insv_calibration_path = str(tmp_path / "calibration.insv")
         args.dualfish_insv_mapping_json = str(tmp_path / "mapping.json")
@@ -89,7 +93,13 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     # The real preparation consumes the selected source/calibration. Expensive
     # neural prediction and matching are replaced so this is a routing test.
     monkeypatch.setattr(pipeline, "PortraitMasker", Masker)
-    monkeypatch.setattr(pipeline, "initialize_dataset", lambda *a, **k: (None, {}))
+    initialization_calls = []
+
+    def initialize(*args, **kwargs):
+        initialization_calls.append(kwargs)
+        return None, {}
+
+    monkeypatch.setattr(pipeline, "initialize_dataset", initialize)
     monkeypatch.setattr(pipeline, "match_sift_dataset", lambda *a, **k: (None, {}))
     monkeypatch.setattr(pipeline, "run_loma_and_merge", lambda *a, **k: ("db", {}))
     monkeypatch.setattr(pipeline, "refine_rig_database",
@@ -98,6 +108,8 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     manifest = json.loads((output / "prepared/prepared_manifest.json").read_text())
     assert len(manifest["images"]) == 30
     assert summary["source_dataset"] == str(dataset.resolve())
+    assert initialization_calls[0]["initialization_strategy"] == initialization_strategy
+    assert initialization_calls[0]["initial_rig_path"] == args.dualfish_initial_rig_path
     assert summary["input_type"] == input_type
     uses_insv_calibration = kind != "images"
     expected_model = "mei_brown_v3" if uses_insv_calibration else "equidistant_theta_polynomial"

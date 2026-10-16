@@ -33,6 +33,71 @@ def _serializable(value):
     return value
 
 
+def _load_initial_rig(path):
+    """Load an explicit physical back-from-front rigid transform and evidence."""
+    path = Path(path).expanduser().resolve()
+    payload = path.read_bytes()
+    report = json.loads(payload)
+    if not isinstance(report, dict) or "back_from_rig" not in report:
+        raise ValueError("Initial rig JSON must contain back_from_rig and evidence")
+    matrix = np.asarray(report["back_from_rig"])
+    if matrix.shape != (4, 4) or matrix.dtype.kind not in "iuf" or not np.isfinite(matrix).all():
+        raise ValueError("Initial back_from_rig must be a finite numeric 4x4 rigid transform")
+    matrix = matrix.astype(np.float64)
+    rotation = matrix[:3, :3]
+    if (not np.allclose(matrix[3], [0, 0, 0, 1], rtol=0, atol=1e-10)
+            or not np.allclose(rotation @ rotation.T, np.eye(3), rtol=0, atol=1e-7)
+            or not np.isclose(np.linalg.det(rotation), 1, rtol=0, atol=1e-7)):
+        raise ValueError("Initial back_from_rig must have a proper rotation and homogeneous bottom row")
+    evidence = report.get("evidence")
+    if not isinstance(evidence, (str, dict)) or not evidence or (isinstance(evidence, str) and not evidence.strip()):
+        raise ValueError("Initial rig JSON requires nonempty evidence (a string or object)")
+    return matrix, {"path": str(path), "sha256": hashlib.sha256(payload).hexdigest(), "evidence": evidence}
+
+
+def _finish_front_only(manifest, lookup, captures, front, front_report, output, config, fingerprint,
+                       back_from_rig, rig_source, started, front_cache_reused):
+    front_poses = to_homogeneous(front["extrinsic"])
+    back_poses = back_from_rig[None] @ front_poses
+    records = [lookup[t, lens, view] for t in captures for lens in (0, 1) for view in VIEW_NAMES]
+    result = {
+        "rig_from_world": front_poses,
+        "back_from_rig": back_from_rig,
+        "extrinsics": expand_rig_poses(front_poses, back_from_rig).reshape(-1, 4, 4),
+        "capture_indices": np.asarray(captures),
+        "image_ids": np.asarray([r["image_id"] for r in records]),
+        "front_unconstrained": front_poses,
+        # Retain the legacy NPZ key, with explicit provenance in this report.
+        "back_unconstrained": back_poses,
+        "back_independently_predicted": np.asarray(False),
+        "intrinsics": np.asarray(manifest["work_intrinsics"]),
+    }
+    report = {
+        "fingerprint": fingerprint, "configuration": config,
+        "initialization_strategy": "front_only", "front": front_report,
+        "front_sequence_cache_reused": front_cache_reused,
+        "back": {"status": "skipped", "reason": "front_only uses only physical camera1 center images for Pi3X"},
+        "bridges": [], "selected_bridge": None,
+        "bridge_status": "skipped; no independent rear sequence to align",
+        "rig_quality": {
+            "method": "explicit_initial_rig", "status": "not_estimated_from_synchronized_poses",
+            "baseline_scene_units": float(np.linalg.norm(back_from_rig[:3, 3])),
+            "initial_baseline_is_zero": bool(np.all(back_from_rig[:3, 3] == 0)),
+        },
+        "initial_rig_source": rig_source,
+        "pose_recovery": {"status": "skipped", "reason": "no independent rear trajectory", "recovered_capture_positions": []},
+        "pose_provenance": {"front_unconstrained": "Pi3X front center sequence",
+                            "back_unconstrained": "derived as supplied back_from_rig @ front_unconstrained; not independently predicted"},
+        "back_from_rig": back_from_rig.tolist(),
+        "num_formal_images": len(records), "num_rig_frames": len(captures),
+        "auxiliary_cameras_in_final_model": 0, "seconds": time.time() - started,
+    }
+    np.savez_compressed(output / "rig_initialization.npz", **result)
+    (output / "initialization_report.json").write_text(json.dumps(report, indent=2))
+    print("[DUALFISH] Front-only initialization complete; rear sequence and bridges skipped", flush=True)
+    return result, report
+
+
 def load_work_views(prepared_dir, records, size):
     images, masks = [], []
     for record in records:
@@ -214,16 +279,21 @@ def initialize_dataset(
     bridge_captures=8,
     bridge_pose_conditioning=False,
     sequence_order="temporal",
+    initialization_strategy="dual_sequence",
+    initial_rig_path="",
 ):
-    from ffba.initialization.feedforward import load_model
-
+    if initialization_strategy not in {"dual_sequence", "front_only"}:
+        raise ValueError("initialization_strategy must be dual_sequence or front_only")
+    if (initialization_strategy == "front_only") != bool(initial_rig_path):
+        raise ValueError("front_only requires initial_rig_path; dual_sequence must leave it empty")
+    initial_rig, rig_source = _load_initial_rig(initial_rig_path) if initial_rig_path else (None, None)
     if low_size <= 0 or low_size % 14:
         raise ValueError("Pi3X low_size must be a positive multiple of 14")
-    if not 2 <= overlap < subset_size or bridge_batches < 1 or bridge_captures < 3:
+    if not 2 <= overlap < subset_size or (initialization_strategy == "dual_sequence" and (bridge_batches < 1 or bridge_captures < 3)):
         raise ValueError(
             "Require overlap>=2, subset_size>overlap and bridge_captures>=3"
         )
-    if back_view not in VIEW_NAMES or capture_stride <= 0:
+    if (initialization_strategy == "dual_sequence" and back_view not in VIEW_NAMES) or capture_stride <= 0:
         raise ValueError("Invalid main view or capture stride")
     if sequence_order not in {"temporal", "appearance"}:
         raise ValueError("sequence_order must be temporal or appearance")
@@ -253,6 +323,12 @@ def initialize_dataset(
         "version": 3,
     }
     config["bridge_pose_conditioning"] = bridge_pose_conditioning
+    if initialization_strategy == "front_only":
+        # Preserve the exact legacy dual-sequence cache protocol by adding
+        # strategy/file identity only for the new initialization branch.
+        for key in ("back_view", "bridge_batches", "bridge_captures", "bridge_pose_conditioning"):
+            config.pop(key)
+        config.update(initialization_strategy="front_only", initial_rig_source=rig_source, version=4)
     fingerprint = hashlib.sha256(
         json.dumps(config, sort_keys=True).encode()
     ).hexdigest()
@@ -281,13 +357,18 @@ def initialize_dataset(
         (r["capture_index"], r["lens_index"], r["view_name"]): r
         for r in manifest["images"]
     }
-    main_records = [
-        [lookup[t, lens, view] for t in captures]
-        for lens, view in ((0, "center"), (1, back_view))
-    ]
+    main_views = [(0, "center")]
+    if initialization_strategy == "dual_sequence":
+        main_views.append((1, back_view))
+    main_records = [[lookup[t, lens, view] for t in captures] for lens, view in main_views]
     K = np.asarray(manifest["work_intrinsics"]) * low_size / manifest["work_size"]
     K[2, 2] = 1
-    model, device = load_model(device=device)
+    front_cache_reused = all((output / "front" / name).is_file() for name in ("merged.npz", "alignment.json"))
+    model = None
+    if initialization_strategy != "front_only" or not front_cache_reused:
+        from ffba.initialization.feedforward import load_model
+
+        model, device = load_model(device=device)
     front, front_report = _lens_sequence(
         prepared_dir,
         main_records[0],
@@ -301,6 +382,15 @@ def initialize_dataset(
         splitting_type,
         sequence_order,
     )
+    if initialization_strategy == "front_only":
+        result, report = _finish_front_only(
+            manifest, lookup, captures, front, front_report, output, config, fingerprint,
+            initial_rig, rig_source, started, front_cache_reused,
+        )
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
+        return result, report
     back, back_report = _lens_sequence(
         prepared_dir,
         main_records[1],

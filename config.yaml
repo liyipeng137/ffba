@@ -20,6 +20,8 @@ dualfisheye:
   source_fov: 200.0 # 未标定的等距投影初值，不是相机测量值。
   radius_scale: 1.0416666666666667
   initialization_projection: source # estimated permits coarse Pi3X warmstarts with calibrated matching/BA.
+  initialization_strategy: dual_sequence # front_only uses only camera1 center Pi3X and an explicit shared initial rig.
+  initial_rig_path: "" # front_only only: JSON with back_from_rig (proper 4x4 transform) and nonempty evidence.
   detector: yolov8n.pt
   low_size: 280
   sequence_order: temporal
