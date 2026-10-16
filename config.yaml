@@ -13,6 +13,7 @@ dualfisheye:
   input_type: images # images: camera1/camera2 folders; insv: original video(s) + metadata.
   max_frame_pairs: 200 # INSV only: uniformly sample at most this many synchronized pairs.
   insv_companion_path: "" # Optional second single-stream INSV; canonical _00_/_10_ siblings are discovered.
+  insv_calibration_path: "" # Images only: read source lens calibration from this INSV without extracting frames.
   insv_mapping_json: "" # Optional explicit lens/pixel mapping when metadata/file layout is insufficient.
   work_size: 1024
   source_fov: 200.0 # 未标定的等距投影初值，不是相机测量值。

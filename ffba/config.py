@@ -210,10 +210,13 @@ def validate(config):
                 "INSV uses dualfisheye.max_frame_pairs for uniform sampling; "
                 "leave input.subsample=1 and input.num_images=-1"
             )
-        if values["dualfish_input_type"] == "images" and (
-            values["dualfish_insv_companion_path"] or values["dualfish_insv_mapping_json"]
-        ):
-            raise ValueError("INSV companion/mapping options require dualfisheye.input_type=insv")
+        if values["dualfish_input_type"] == "images":
+            if values["dualfish_insv_companion_path"]:
+                raise ValueError("INSV companion requires dualfisheye.input_type=insv")
+            if bool(values["dualfish_insv_calibration_path"]) != bool(values["dualfish_insv_mapping_json"]):
+                raise ValueError("Image calibration requires both insv_calibration_path and insv_mapping_json")
+        elif values["dualfish_insv_calibration_path"]:
+            raise ValueError("INSV input reads calibration from dataset; insv_calibration_path is for images")
         if values["bae_optimize_intrinsics"]:
             raise ValueError("Dual-fisheye requires bae.optimize_intrinsics=false: work K is fixed by rendering")
         if values["bae_fix_gauge"] != "two_cams" or values["bae_robust_loss"] != "huber":
@@ -473,7 +476,7 @@ FIELD_TYPES = {
 
 for _key, _kind in {
     "input_type": "str", "max_frame_pairs": "int",
-    "insv_companion_path": "str", "insv_mapping_json": "str",
+    "insv_companion_path": "str", "insv_calibration_path": "str", "insv_mapping_json": "str",
     "work_size": "int", "source_fov": "float", "radius_scale": "float",
     "detector": "str", "low_size": "int", "back_view": "str",
     "sequence_order": "str",

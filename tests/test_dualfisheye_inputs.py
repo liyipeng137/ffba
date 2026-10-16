@@ -46,17 +46,29 @@ def test_images_use_coarse_calibration_without_reading_insv(tmp_path, monkeypatc
     assert report["available_frame_pairs"] == 5 and report["selected_frame_pairs"] == 2
 
 
-@pytest.mark.parametrize("kind", ["images", "insv"])
+@pytest.mark.parametrize("kind", ["images", "insv", "images_with_insv"])
 def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeypatch, kind):
     from ffba.dualfisheye import pipeline
 
     dataset = source_pairs(tmp_path / "frames")
-    original = dataset if kind == "images" else tmp_path / "recording.insv"
+    input_type = "insv" if kind == "insv" else "images"
+    original = tmp_path / "recording.insv" if kind == "insv" else dataset
     output = tmp_path / "output"
-    args = arguments(original, output, kind)
+    args = arguments(original, output, input_type)
     args.dualfish_work_size = 32
+    if kind == "images_with_insv":
+        args.dualfish_insv_calibration_path = str(tmp_path / "calibration.insv")
+        args.dualfish_insv_mapping_json = str(tmp_path / "mapping.json")
     factory = [MeiCalibration(64, 64, 31.5, 31.5, 33.3333, 2.0, 80.0)] * 2
     calls = []
+    calibration_calls = []
+
+    def image_calibration(source, **options):
+        calibration_calls.append((source, options))
+        return factory, {"requested": "insv", "selected": "insv"}
+
+    monkeypatch.setattr("ffba.dualfisheye.calibration_source.select_source_calibration",
+                        image_calibration)
 
     def video_input(source, destination, **options):
         calls.append((source, destination, options))
@@ -86,11 +98,24 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     manifest = json.loads((output / "prepared/prepared_manifest.json").read_text())
     assert len(manifest["images"]) == 30
     assert summary["source_dataset"] == str(dataset.resolve())
-    assert summary["input_type"] == kind
-    expected_model = "mei_brown_v3" if kind == "insv" else "equidistant_theta_polynomial"
+    assert summary["input_type"] == input_type
+    uses_insv_calibration = kind != "images"
+    expected_model = "mei_brown_v3" if uses_insv_calibration else "equidistant_theta_polynomial"
     assert {c["model"] for c in manifest["source_calibrations"]} == {expected_model}
-    assert summary["source_calibration"]["selected"] == ("insv" if kind == "insv" else "estimated")
+    assert summary["source_calibration"]["selected"] == ("insv" if uses_insv_calibration else "estimated")
     assert bool(calls) == (kind == "insv")
+    assert bool(calibration_calls) == (kind == "images_with_insv")
+    if calibration_calls:
+        assert calibration_calls == [(dataset.resolve(), {
+            "mode": "insv",
+            "insv_path": args.dualfish_insv_calibration_path,
+            "mapping_json": args.dualfish_insv_mapping_json,
+            "report_dir": output / "insv_metadata",
+            "fov": args.dualfish_source_fov,
+            "radius_scale": args.dualfish_radius_scale,
+        })]
+        assert summary["input"]["selected_frame_pairs"] == 3
+        assert summary["input"]["calibration_insv"] == args.dualfish_insv_calibration_path
     if calls:
         assert calls[0][0] == original.resolve()
         assert calls[0][2]["max_frame_pairs"] == 200

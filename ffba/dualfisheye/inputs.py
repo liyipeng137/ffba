@@ -17,7 +17,7 @@ def validate_output_location(args, output_dir):
 
 
 def resolve_input(args, output_dir):
-    """Images use coarse calibration; video requires metadata and paired frames."""
+    """Resolve paired frames and coarse or explicitly mapped INSV calibration."""
     source = Path(args.dataset).expanduser()
     validate_output_location(args, output_dir)
     if args.dualfish_input_type == "images":
@@ -42,7 +42,22 @@ def resolve_input(args, output_dir):
             "source_fov_degrees": args.dualfish_source_fov,
             "radius_scale": args.dualfish_radius_scale,
         }
-        return source.resolve(), None, selection, report
+        calibrations = None
+        if args.dualfish_insv_calibration_path:
+            from .calibration_source import select_source_calibration
+
+            calibrations, selection = select_source_calibration(
+                source,
+                mode="insv",
+                insv_path=args.dualfish_insv_calibration_path,
+                mapping_json=args.dualfish_insv_mapping_json,
+                report_dir=Path(output_dir) / "insv_metadata",
+                fov=args.dualfish_source_fov,
+                radius_scale=args.dualfish_radius_scale,
+            )
+            report["calibration_policy"] = "INSV metadata with explicit existing-frame lens/pixel mapping"
+            report["calibration_insv"] = str(Path(args.dualfish_insv_calibration_path).expanduser().resolve())
+        return source.resolve(), calibrations, selection, report
     if args.dualfish_input_type == "insv":
         if args.subsample != 1 or args.num_images != -1:
             raise ValueError("INSV frame selection is controlled by max_frame_pairs only")

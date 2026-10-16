@@ -104,6 +104,8 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     assert args.dualfish_work_size == 1024 and args.dualfish_bridge_pose_conditioning
     assert args.dualfish_sequence_order == "temporal"
     assert args.dualfish_input_type == "images"
+    assert not args.dualfish_insv_calibration_path
+    assert not args.dualfish_insv_mapping_json
     for sequence_order in ("temporal", "appearance"):
         path = tmp_path / f"dualfish_{sequence_order}.yaml"
         path.write_text(
@@ -133,6 +135,22 @@ def test_insv_config_selects_uniform_video_sampling():
     assert args.dualfish_max_frame_pairs == 200
     assert args.subsample == 1 and args.num_images == -1
     assert not args.dualfish_insv_companion_path
+    assert not args.dualfish_insv_calibration_path
+
+
+def test_existing_fisheye_frames_accept_explicit_insv_calibration_and_mapping(tmp_path):
+    config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml").read_text())
+    config.setdefault("dualfisheye", {}).update({
+        "insv_calibration_path": "calibration.insv",
+        "insv_mapping_json": "existing_frames_mapping.json",
+    })
+    path = tmp_path / "images_with_insv.yaml"
+    path.write_text(yaml.safe_dump(config))
+    args = parse_args(["--dataset", "images", "--output_dir", "out", "--config", str(path)])
+    assert args.dualfish_input_type == "images"
+    assert args.dualfish_insv_calibration_path == "calibration.insv"
+    assert args.dualfish_insv_mapping_json == "existing_frames_mapping.json"
+    assert not args.dualfish_insv_companion_path
 
 
 def test_insv_cli_preserves_the_sibling_directory_of_a_symlink(tmp_path):
@@ -156,6 +174,10 @@ def test_insv_cli_preserves_the_sibling_directory_of_a_symlink(tmp_path):
     ("dualfisheye:\n  input_type: insv\ninput:\n  subsample: 2\n", "uniform sampling"),
     ("dualfisheye:\n  input_type: insv\ninput:\n  num_images: 50\n", "uniform sampling"),
     ("dualfisheye:\n  insv_companion_path: other.insv\n", "require"),
+    ("dualfisheye:\n  insv_calibration_path: calibration.insv\n", "requires both"),
+    ("dualfisheye:\n  insv_mapping_json: mapping.json\n", "requires both"),
+    (("dualfisheye:\n  input_type: insv\n  insv_calibration_path: calibration.insv\n"
+      "  insv_mapping_json: mapping.json\n"), "reads calibration from dataset"),
     ("dualfisheye:\n  calibration_source: auto\n", "Unknown configuration field"),
 ])
 def test_dualfisheye_input_policy_rejects_ambiguous_settings(tmp_path, override, message):

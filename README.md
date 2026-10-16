@@ -43,8 +43,22 @@ python run.py --config configs/dualfisheye_insv.yaml \
 ```
 
 图片模式按两目录中的相对文件名配对，要求每对代表同一采集时刻；缺配和重复身份会报错。
-该入口只使用粗估标定：圆心为图像中心、半径为短边的一半乘 25/24、名义 FOV 200°。
+该入口默认使用粗估标定：圆心为图像中心、半径为短边的一半乘 25/24、名义 FOV 200°。
 这些是投影初值，200° 是工程假设，不是测量结果或通用标准。
+
+已有帧同时有原始 INSV 时，可在图片模式配置以下字段，保留现有帧而只读取视频的镜头标定：
+
+```yaml
+dualfisheye:
+  input_type: images
+  insv_calibration_path: /path/to/original.insv
+  insv_mapping_json: /path/to/existing_frames_mapping.json
+```
+
+这两个字段需要同时提供。映射 JSON 使用 `pixel_convention: continuous_corners`，
+`cameras.camera1/camera2` 分别指定 `lens_index`、`rotation_degrees` 和可选 `crop`。
+必须核对已有帧的镜头绑定、裁切、缩放和旋转；不能直接套用原始视频的像素坐标。
+显式标定或映射无效会报错，不会静默回退粗标定。
 
 INSV 模式需要 `ffmpeg`、`ffprobe` 在 PATH 中。双路视频可以放在一个文件中，也可以是老机型的
 `_00_` / `_10_` 配对文件：默认寻找同目录中的另一份，或配置 `dualfisheye.insv_companion_path`。
