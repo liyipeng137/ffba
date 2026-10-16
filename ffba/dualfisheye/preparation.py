@@ -174,6 +174,7 @@ def prepare_dataset(
     configuration_path.write_text(
         json.dumps({"fingerprint": fingerprint, "configuration": config}, indent=2)
     )
+    started = time.time()
     if calibrations is None:
         calibrations = []
         for path in pairs[0][1:]:
@@ -192,12 +193,11 @@ def prepare_dataset(
                 )
             )
     projection_maps = [build_projection_maps(c, size, fov) for c in calibrations]
-    inverse_maps = (
-        [source_to_view_maps(c, size, fov) for c in calibrations] if masker else None
-    )
+    # Native-resolution inverse maps are expensive. Empty person masks do not
+    # need them; build once per physical lens only when a nonzero mask appears.
+    inverse_maps = [None] * len(calibrations)
     K = pinhole_intrinsics(size, fov)
     records, capture_records = [], []
-    started = time.time()
     for capture_index, (capture_name, *paths) in enumerate(pairs):
         capture_records.append(
             {
@@ -249,10 +249,15 @@ def prepare_dataset(
             if masker is not None:
                 view_masks = masker.mask_views(views)
                 for name, person in zip(VIEW_NAMES, view_masks, strict=True):
+                    if not np.any(person):
+                        continue
+                    if inverse_maps[lens_index] is None:
+                        inverse_maps[lens_index] = source_to_view_maps(calibration, size, fov)
                     u, v, valid = inverse_maps[lens_index][name]
                     remapped = cv2.remap(person, u, v, cv2.INTER_NEAREST)
                     source_person |= np.where(valid, remapped, 0).astype(np.uint8)
-                source_person = cv2.dilate(source_person, np.ones((5, 5), np.uint8))
+                if np.any(source_person):
+                    source_person = cv2.dilate(source_person, np.ones((5, 5), np.uint8))
             if person_masks_enabled:
                 _write_image(
                     output
