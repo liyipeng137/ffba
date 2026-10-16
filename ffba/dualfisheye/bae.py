@@ -12,6 +12,71 @@ from .geometry import view_rotations
 from .scene import audit_rig, sensor_id, update_shared_back_extrinsic
 
 
+class _ClampedNormalOperator:
+    """Match explicit LM's diagonal replacement without materializing J.T @ J.
+
+    The runtime operator already adds cumulative damping times its clamped
+    diagonal. Its undamped J.T @ J still needs clamped_diag - raw_diag.
+    Fixed gauge columns have zero RHS and no free-column coupling; their
+    positive diagonal value cannot affect the free-coordinate solution.
+    """
+
+    def __init__(self, operator, correction):
+        self.operator = operator
+        self.correction = correction
+        for name in ("device", "dtype", "layout", "shape", "ndim"):
+            setattr(self, name, getattr(operator, name))
+
+    def diagonal(self):
+        return self.operator.diagonal()
+
+    def matvec(self, vector):
+        vector = vector.to(device=self.device, dtype=self.dtype)
+        correction = self.correction if vector.ndim == 1 else self.correction[:, None]
+        return self.operator.matvec(vector) + correction * vector
+
+    def __matmul__(self, vector):
+        return self.matvec(vector)
+
+    @classmethod
+    def __torch_function__(cls, function, types, args=(), kwargs=None):
+        kwargs = {} if kwargs is None else kwargs
+        if function is torch.matmul and len(args) >= 2 and isinstance(args[0], cls):
+            result = args[0].matvec(args[1])
+            if kwargs.get("out") is not None:
+                kwargs["out"].copy_(result)
+                return kwargs["out"]
+            return result
+        return NotImplemented
+
+
+class _MatrixFreePCG(nn.Module):
+    """Apply exact free-coordinate LM diagonal clamping before runtime PCG."""
+
+    def __init__(self, solver, clamp_min=1e-6, clamp_max=1e32):
+        super().__init__()
+        self.solver = solver
+        self.clamp_min, self.clamp_max = clamp_min, clamp_max
+        self.correction_history = []
+
+    def forward(self, operator, rhs, x=None, M=None):
+        correction = getattr(operator, "_ffba_diagonal_correction", None)
+        if correction is None:
+            raw_diagonal = operator._compute_diag(operator.J)
+            correction = operator._diag - raw_diagonal
+            # Cache only the tensor, never a wrapper retaining its parent:
+            # retaining J/J.T across LM iterations would waste GPU memory.
+            operator._ffba_diagonal_correction = correction
+            nonzero = raw_diagonal != 0
+            self.correction_history.append({
+                "num_parameters": len(raw_diagonal),
+                "zero_jacobian_columns": int((~nonzero).sum()),
+                "nonzero_columns_clamped_up": int((nonzero & (raw_diagonal < self.clamp_min)).sum()),
+                "nonzero_columns_clamped_down": int((nonzero & (raw_diagonal > self.clamp_max)).sum()),
+            })
+        return self.solver(_ClampedNormalOperator(operator, correction), rhs, x=x, M=M)
+
+
 def _release_cuda_cache(device, stage):
     if torch.device(device).type != "cuda":
         return None
@@ -191,8 +256,11 @@ def bundle_adjust_rig(
     optimize_extrinsics=True,
     device="cuda",
     huber_delta=1.0,
+    matrix_free_normal=False,
 ):
     memory_before_setup = _release_cuda_cache(device, "before setup")
+    if torch.device(device).type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     from ffba.runtime import _ensure_gluemap_imports
 
     _ensure_gluemap_imports()
@@ -238,9 +306,16 @@ def bundle_adjust_rig(
     _attach_fixed_dof_mask(model.pose, pose_mask, device)
     _attach_fixed_dof_mask(model.points_3d, point_mask, device)
     strategy = runtime.pp.optim.strategy.TrustRegion(up=2.0, down=0.5**4)
+    solver = runtime.PCG(tol=1e-4, maxiter=250)
+    if matrix_free_normal:
+        solver = _MatrixFreePCG(solver)
     optimizer = runtime.LM(
-        model, strategy=strategy, solver=runtime.PCG(tol=1e-4, maxiter=250), reject=30
+        model, strategy=strategy, solver=solver, reject=30,
+        **({"matrix_free_normal": True} if matrix_free_normal else {}),
     )
+    if matrix_free_normal:
+        solver.clamp_min = optimizer.param_groups[0]["min"]
+        solver.clamp_max = optimizer.param_groups[0]["max"]
 
     def metrics(model=model, data=data):
         with torch.no_grad():
@@ -287,6 +362,13 @@ def bundle_adjust_rig(
         "parameterization": "per_capture_pose_plus_shared_back_SE3",
         "optimize_extrinsics": optimize_extrinsics,
         "optimize_intrinsics": False,
+        "normal_equations": {
+            "mode": "matrix_free" if matrix_free_normal else "explicit",
+            "pcg_tolerance": 1e-4, "pcg_max_iterations": 250,
+            "dtype": "float64", "observation_subsampling": False,
+            "diagonal_clamp_correction": "clamped_diagonal_minus_raw_diagonal" if matrix_free_normal else None,
+            "linearizations": solver.correction_history if matrix_free_normal else [],
+        },
         "num_pose_variables": len(problem.camera_params),
         "num_shared_lens_variables": int(optimize_extrinsics),
         "num_points": len(problem.points_3d),
@@ -298,11 +380,18 @@ def bundle_adjust_rig(
         "rig": audit,
         "seconds": time.time() - started,
     }
+    peak_allocated = peak_reserved = None
+    if torch.device(device).type == "cuda":
+        peak_allocated = int(torch.cuda.max_memory_allocated(device))
+        peak_reserved = int(torch.cuda.max_memory_reserved(device))
     # metrics retains model/data through its default arguments. Delete it as
     # well so the next triangulation/BAE round starts without live solver tensors.
-    del optimizer, model, data, metrics
+    del optimizer, solver, model, data, metrics
     summary["cuda_memory"] = {
         "before_setup": memory_before_setup,
+        "setup_driver_free_bytes": memory_before_setup["after"]["driver_free_bytes"] if memory_before_setup else None,
+        "peak_allocated_bytes": peak_allocated,
+        "peak_reserved_bytes": peak_reserved,
         "after_release": _release_cuda_cache(device, "after release"),
     }
     return reconstruction, summary

@@ -35,6 +35,7 @@ dualfisheye:
   loma_center_budget: 1024
   loma_side_budget: 512
   optimize_extrinsics: true
+  bae_matrix_free_normal: false # Avoid materializing J^T J; preserves all observations and FP64.
 retrieval:
   long_side: 512
   batch_size: 16

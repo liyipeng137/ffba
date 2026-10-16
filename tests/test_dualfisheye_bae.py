@@ -130,6 +130,89 @@ def test_rig_bae_can_keep_shared_extrinsic_fixed():
     assert report["num_shared_lens_variables"] == 0
 
 
+@pytest.mark.parametrize("layout", ["dense", "csr"])
+def test_matrix_free_pcg_matches_explicit_clamps_gauge_and_repeated_damping(layout):
+    torch = pytest.importorskip("torch")
+    from ffba.runtime import _ensure_gluemap_imports
+
+    _ensure_gluemap_imports()
+    from bae.utils.linear_operator import NormalMatVec
+    from bae.utils.pysolvers import PCG
+
+    from ffba.dualfisheye.bae import _ClampedNormalOperator, _MatrixFreePCG
+
+    jacobian = torch.tensor([
+        [1e-5, 0, 0, 0, 2], [0, 1, 1, 0, 1], [0, 0, 1, 0, 0],
+        [0, 0, 0, 10, 0], [5e-6, 0, 0, 0, 1], [0, 0, 0, 0, 1],
+    ], dtype=torch.float64)
+    free = torch.tensor([True, True, True, True, False])
+    masked = jacobian * free
+    J = masked if layout == "dense" else masked.to_sparse_csr()
+    minimum, maximum = 0.05, 10.0
+    diagonal = masked.square().sum(0).clamp(minimum, maximum)
+    operator = NormalMatVec(J, diag=diagonal)
+    solver = _MatrixFreePCG(PCG(tol=1e-12, maxiter=100), clamp_min=minimum, clamp_max=maximum)
+    rhs = torch.tensor([[0.2], [-1], [0.5], [0.7], [0]], dtype=torch.float64)
+    vector = torch.tensor([[0.4], [-0.1], [0.2], [0.3], [0]], dtype=torch.float64)
+    cumulative = 1.0
+    for damping in (0.001, 0.1, 0.2):
+        cumulative *= 1 + damping
+        operator.set_damping(cumulative - 1)
+        actual = solver(operator, rhs)
+        explicit = jacobian.T @ jacobian
+        explicit[~free, :] = 0
+        explicit[:, ~free] = 0
+        explicit[~free, ~free] = 1
+        explicit.diagonal().copy_(explicit.diagonal().clamp(minimum, maximum) * cumulative)
+        expected = torch.linalg.solve(explicit, rhs)
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+        assert actual[-1] == 0
+        corrected = _ClampedNormalOperator(operator, operator._ffba_diagonal_correction)
+        output = torch.empty_like(vector)
+        assert torch.matmul(corrected, vector, out=output) is output
+        torch.testing.assert_close(output, explicit @ vector, rtol=1e-12, atol=1e-12)
+    assert len(solver.correction_history) == 1  # Same Jacobian across rejected-step retries.
+    assert solver.correction_history[0]["zero_jacobian_columns"] == 1
+    assert solver.correction_history[0]["nonzero_columns_clamped_up"] == 1
+    assert solver.correction_history[0]["nonzero_columns_clamped_down"] == 1
+
+
+def test_matrix_free_rig_bae_matches_explicit_convergence_and_preserves_binding():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("pycolmap")
+    if not torch.cuda.is_available():
+        pytest.skip("Explicit/matrix-free rig convergence comparison requires the test GPU")
+    from ffba.dualfisheye.bae import bundle_adjust_rig
+
+    results = []
+    for matrix_free in (False, True):
+        scene, _truth = synthetic_scene()
+        scene, report = bundle_adjust_rig(scene, iterations=12, device="cuda", huber_delta=2,
+                                         matrix_free_normal=matrix_free)
+        assert report["final"]["mean_pixels"] < report["initial"]["mean_pixels"] * 0.1
+        assert report["final"]["median_pixels"] < 0.1
+        assert report["rig"]["max_same_lens_centre_error"] < 1e-10
+        assert report["rig"]["max_fixed_sensor_transform_error"] < 1e-10
+        assert report["cuda_memory"]["setup_driver_free_bytes"] > 0
+        assert report["cuda_memory"]["peak_allocated_bytes"] > 0
+        assert report["cuda_memory"]["peak_reserved_bytes"] >= report["cuda_memory"]["peak_allocated_bytes"]
+        results.append((scene, report))
+    explicit_scene, explicit = results[0]
+    implicit_scene, implicit = results[1]
+    assert explicit["num_observations"] == implicit["num_observations"]
+    assert explicit["num_points"] == implicit["num_points"]
+    assert explicit["gauge"] == implicit["gauge"]
+    assert explicit["normal_equations"]["mode"] == "explicit"
+    assert implicit["normal_equations"]["mode"] == "matrix_free"
+    assert len(implicit["normal_equations"]["linearizations"]) == 12
+    for metric in ("mean_pixels", "median_pixels", "p90_pixels", "weighted_mse"):
+        assert implicit["final"][metric] == pytest.approx(explicit["final"][metric], rel=1e-4, abs=2e-5)
+    np.testing.assert_allclose(implicit["rig"]["back_from_rig"], explicit["rig"]["back_from_rig"], atol=2e-5)
+    for frame_id in explicit_scene.frames:
+        np.testing.assert_allclose(implicit_scene.frames[frame_id].rig_from_world.matrix(),
+                                   explicit_scene.frames[frame_id].rig_from_world.matrix(), atol=2e-5)
+
+
 def test_bae_returns_idle_cache_to_driver_without_releasing_live_tensors():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

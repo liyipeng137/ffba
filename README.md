@@ -124,6 +124,10 @@ BAE 优化每时刻 rig pose、三维点和全序列共享的后镜头 SE(3)；�
 投影后的工作 K 固定，`bae.optimize_intrinsics: false`；源鱼眼内参也不在此 BAE 中优化。
 INSV 记录的物理基线和旋转未直接用于重建定尺度，输出仍为任意场景单位。
 
+观测较多时可设置 `dualfisheye.bae_matrix_free_normal: true`，通过 `Jᵀ(Jv)` 求解，
+避免显式构建完整 `JᵀJ` 的显存峰值。它保留全部观测、FP64、原有残差与 rig 约束，
+继续使用相同容差的 PCG；每次迭代需要更多稀疏乘法，实际耗时可能增加。
+
 结果位于 `reconstruction/downstream/`：`images/`、`masks/` 包含与最终 pose 对应的全部十视图，
 `sparse/0/` 保存 COLMAP 相机、pose、rig/frame 与三维点；`manifest.json` 记录逐图身份、K 和
 `cam_from_world`，`validation.json` 校验图片、mask、尺寸、pose 与 checksum。默认复制实体文件，可整目录搬运。

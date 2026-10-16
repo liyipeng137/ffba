@@ -105,6 +105,7 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     assert args.dualfish_sequence_order == "temporal"
     assert args.dualfish_input_type == "images"
     assert args.dualfish_initialization_strategy == "dual_sequence"
+    assert not args.dualfish_bae_matrix_free_normal
     assert not args.dualfish_initial_rig_path
     assert not args.dualfish_insv_calibration_path
     assert not args.dualfish_insv_mapping_json

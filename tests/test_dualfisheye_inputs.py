@@ -58,6 +58,7 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     args = arguments(original, output, input_type)
     args.dualfish_work_size = 32
     args.dualfish_initialization_strategy = initialization_strategy
+    args.dualfish_bae_matrix_free_normal = initialization_strategy == "front_only"
     if initialization_strategy == "front_only":
         args.dualfish_initial_rig_path = str(tmp_path / "initial_rig.json")
     if kind == "images_with_insv":
@@ -102,13 +103,19 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     monkeypatch.setattr(pipeline, "initialize_dataset", initialize)
     monkeypatch.setattr(pipeline, "match_sift_dataset", lambda *a, **k: (None, {}))
     monkeypatch.setattr(pipeline, "run_loma_and_merge", lambda *a, **k: ("db", {}))
-    monkeypatch.setattr(pipeline, "refine_rig_database",
-                        lambda *a, **k: (None, {"output": str(output / "model")}))
+    refinement_calls = []
+
+    def refine(*args, **kwargs):
+        refinement_calls.append(kwargs)
+        return None, {"output": str(output / "model")}
+
+    monkeypatch.setattr(pipeline, "refine_rig_database", refine)
     summary = pipeline.run_pipeline(args)
     manifest = json.loads((output / "prepared/prepared_manifest.json").read_text())
     assert len(manifest["images"]) == 30
     assert summary["source_dataset"] == str(dataset.resolve())
     assert initialization_calls[0]["initialization_strategy"] == initialization_strategy
+    assert refinement_calls[0]["matrix_free_normal"] == args.dualfish_bae_matrix_free_normal
     assert initialization_calls[0]["initial_rig_path"] == args.dualfish_initial_rig_path
     assert summary["input_type"] == input_type
     uses_insv_calibration = kind != "images"

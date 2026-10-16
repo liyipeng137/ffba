@@ -273,6 +273,7 @@ def refine_rig_database(
     final_huber_delta=2.0,
     filter_error_type="angular",
     filter_error_threshold=1.0,
+    matrix_free_normal=False,
 ):
     import pycolmap
 
@@ -319,6 +320,9 @@ def refine_rig_database(
         "filter_error_threshold": filter_error_threshold,
         "version": 4,
     }
+    # Preserve the fingerprint of existing explicit-normal reconstructions.
+    if matrix_free_normal:
+        config["matrix_free_normal"] = True
     config_path = output / "refinement_configuration.json"
     if config_path.exists() and json.loads(config_path.read_text()) != config:
         raise ValueError(
@@ -363,6 +367,7 @@ def refine_rig_database(
         "input_rig": audit_rig(seed),
         "iterations": [],
         "optimize_extrinsics": optimize_extrinsics,
+        "matrix_free_normal": matrix_free_normal,
     }
     for outer in range(outer_iterations):
         options = pycolmap.IncrementalPipelineOptions()
@@ -429,6 +434,7 @@ def refine_rig_database(
             reconstruction,
             iterations=bae_iterations,
             optimize_extrinsics=optimize_extrinsics,
+            matrix_free_normal=matrix_free_normal,
             device=device,
             huber_delta=max(4.0, huber_delta)
             if outer == 0

@@ -498,6 +498,7 @@ for _key, _kind in {
     "bridge_batches": "int", "bridge_captures": "int", "bridge_pose_conditioning": "bool",
     "pose_neighbors": "int", "sift_center_budget": "int", "sift_side_budget": "int",
     "loma_center_budget": "int", "loma_side_budget": "int", "optimize_extrinsics": "bool",
+    "bae_matrix_free_normal": "bool",
 }.items():
     FIELD_MAP[f"dualfisheye.{_key}"] = f"dualfish_{_key}"
     FIELD_TYPES[f"dualfisheye.{_key}"] = _kind

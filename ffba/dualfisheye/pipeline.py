@@ -126,6 +126,7 @@ def run_pipeline(args):
         outer_iterations=args.num_refinement_iterations,
         bae_iterations=args.bae_max_num_iterations,
         optimize_extrinsics=args.dualfish_optimize_extrinsics,
+        matrix_free_normal=args.dualfish_bae_matrix_free_normal,
         device=args.device,
         select_track_min_support=args.select_track_min_support,
         tri_min_angle=args.tri_min_angle,
