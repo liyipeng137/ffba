@@ -60,13 +60,14 @@ def resolve_input(args, output_dir):
         return source.resolve(), calibrations, selection, report
     if args.dualfish_input_type == "insv":
         if args.subsample != 1 or args.num_images != -1:
-            raise ValueError("INSV frame selection is controlled by max_frame_pairs only")
+            raise ValueError("INSV frame selection is controlled by max_frame_pairs and sampling_fps")
         from .video import prepare_insv_input
 
         result = prepare_insv_input(
             source,
             Path(output_dir) / "insv_input",
             max_frame_pairs=args.dualfish_max_frame_pairs,
+            sampling_fps=args.dualfish_sampling_fps,
             companion_path=args.dualfish_insv_companion_path,
             mapping_json=args.dualfish_insv_mapping_json,
             fov=args.dualfish_source_fov,

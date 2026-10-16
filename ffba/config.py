@@ -201,16 +201,26 @@ def validate(config):
             "LoMa lite has no observation cap; set bae.max_observations to 0"
         )
     if values["input_format"] == "dualfisheye":
-        if values["dualfish_input_type"] == "insv" and values["dualfish_max_frame_pairs"] < 3:
-            raise ValueError("dualfisheye.max_frame_pairs must be at least 3")
+        if values["dualfish_sampling_fps"] < 0:
+            raise ValueError("dualfisheye.sampling_fps must be nonnegative")
+        maximum = values["dualfish_max_frame_pairs"]
+        if values["dualfish_input_type"] == "insv" and (
+            maximum < 3 and not (maximum == -1 and values["dualfish_sampling_fps"] > 0)
+        ):
+            raise ValueError(
+                "dualfisheye.max_frame_pairs must be at least 3, "
+                "or -1 with positive dualfisheye.sampling_fps"
+            )
         if values["dualfish_input_type"] == "insv" and (
             values["subsample"] != 1 or values["num_images"] != -1
         ):
             raise ValueError(
-                "INSV uses dualfisheye.max_frame_pairs for uniform sampling; "
+                "INSV uses dualfisheye.max_frame_pairs / sampling_fps for uniform sampling or timestamp sampling; "
                 "leave input.subsample=1 and input.num_images=-1"
             )
         if values["dualfish_input_type"] == "images":
+            if values["dualfish_sampling_fps"]:
+                raise ValueError("dualfisheye.sampling_fps requires dualfisheye.input_type=insv")
             if values["dualfish_insv_companion_path"]:
                 raise ValueError("INSV companion requires dualfisheye.input_type=insv")
             if bool(values["dualfish_insv_calibration_path"]) != bool(values["dualfish_insv_mapping_json"]):
@@ -475,7 +485,7 @@ FIELD_TYPES = {
 }
 
 for _key, _kind in {
-    "input_type": "str", "max_frame_pairs": "int",
+    "input_type": "str", "max_frame_pairs": "int", "sampling_fps": "float",
     "insv_companion_path": "str", "insv_calibration_path": "str", "insv_mapping_json": "str",
     "work_size": "int", "source_fov": "float", "radius_scale": "float",
     "detector": "str", "low_size": "int", "back_view": "str",

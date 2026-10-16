@@ -57,6 +57,40 @@ def test_uniform_sampling_cannot_claim_two_endpoints_for_single_sample():
         video.uniform_frame_indices(10, 1)
 
 
+@pytest.mark.parametrize("timestamps,time_base,fps,expected", [
+    ([1000, 1250, 1500, 1750, 2000, 2250, 2500, 2750, 3000, 3250], "1/1000", 1, [0, 4, 8]),
+    ([100, 130, 165, 191, 232, 260, 300], "1/100", 1, [0, 3, 6]),
+    ([0, 2, 4, 6], "1/1", 1, [0, 1, 2, 3]),
+    ([0, 1, 2, 3, 4], "1/4", 2, [0, 2, 4]),
+    ([0], "1/30", 1, [0]),
+])
+def test_timestamp_sampling_uses_pts_relative_to_start_and_deduplicates(timestamps, time_base, fps, expected):
+    assert video.timestamp_frame_indices(timestamps, time_base, fps) == expected
+
+
+def test_timestamp_sampling_has_no_implicit_200_pair_limit():
+    indices = video.timestamp_frame_indices(list(range(30 * 301)), "1/30", 1, maximum=-1)
+    assert indices == list(range(0, 30 * 301, 30))
+    with pytest.raises(ValueError, match="set max_frame_pairs=-1"):
+        video.timestamp_frame_indices(list(range(30 * 301)), "1/30", 1, maximum=200)
+
+
+def test_one_fps_ntsc_video_uses_integer_second_targets_without_frame_stride_drift():
+    # 6828 frames at 30000/1001 fps end at 227.794233 seconds.
+    indices = video.timestamp_frame_indices([i * 1001 for i in range(6828)], "1/30000", 1)
+    assert len(indices) == 228
+    assert indices[:18] == [*range(0, 481, 30), 509]
+    assert indices[50] == 1499
+    assert indices[200] == 5994
+    assert indices[-1] == 6803
+
+
+@pytest.mark.parametrize("fps", [True, -1, 0, float("nan"), float("inf")])
+def test_timestamp_sampling_rejects_invalid_rates(fps):
+    with pytest.raises(ValueError, match="sampling_fps"):
+        video.timestamp_frame_indices([0, 30, 60], "1/30", fps)
+
+
 def test_synchronization_uses_absolute_pts_not_individual_zeroed_clocks():
     report = video.validate_synchronized_timestamps([[0, 10, 20], [0, 20, 40]], ["1/100", "1/200"])
     assert report["maximum_pts_difference_seconds"] == 0
@@ -103,6 +137,54 @@ def test_cache_requires_identical_budget_and_unchanged_images(dual_video, tmp_pa
     image.write_bytes(b"changed cached image")
     with pytest.raises(ValueError, match="image hash changed"):
         video.prepare_insv_input(dual_video, output, 3)
+
+
+def test_uniform_sampling_reuses_legacy_cache_without_rate_field(dual_video, tmp_path, monkeypatch):
+    output = tmp_path / "input"
+    first = video.prepare_insv_input(dual_video, output, max_frame_pairs=3)
+    manifest_path = output / "input_manifest.json"
+    legacy = json.loads(manifest_path.read_text())
+    legacy["protocol"].pop("sampling_fps", None)
+    manifest_path.write_text(json.dumps(legacy))
+    monkeypatch.setattr(video, "_probe_timestamps", lambda *_: pytest.fail("Legacy cache must not probe again"))
+    monkeypatch.setattr(video, "_extract_images", lambda *_: pytest.fail("Legacy cache must not decode again"))
+    assert video.prepare_insv_input(dual_video, output, max_frame_pairs=3, sampling_fps=0)[3] == legacy
+    assert "sampling_fps" not in first[3]["protocol"]
+    assert legacy["selected_source_frame_indices"] == [0, 4, 9]
+    with pytest.raises(ValueError, match="configuration changed"):
+        video.prepare_insv_input(dual_video, output, max_frame_pairs=3, sampling_fps=1)
+
+
+def test_timestamp_decode_preserves_native_dimensions_full_rate_and_cache(dual_video, tmp_path, monkeypatch):
+    output = tmp_path / "input"
+    dataset, _, _, report = video.prepare_insv_input(
+        dual_video, output, max_frame_pairs=-1, sampling_fps=1.0
+    )
+    assert report["selected_source_frame_indices"] == [0, 4, 8]
+    assert report["protocol"]["sampling_fps"] == 1.0
+    assert report["protocol"]["max_frame_pairs"] == -1
+    assert report["protocol"]["decode"]["resize"] is False
+    assert len(report["images"]) == 6
+    assert {tuple(row["size"]) for row in report["images"]} == {(64, 64)}
+    for image in dataset.rglob("*.png"):
+        assert cv2.imread(str(image)).shape == (64, 64, 3)
+    monkeypatch.setattr(video, "_probe_timestamps", lambda *_: pytest.fail("Cache must reuse the full timeline"))
+    assert video.prepare_insv_input(dual_video, output, -1, sampling_fps=1)[3] == report
+    with pytest.raises(ValueError, match="configuration changed"):
+        video.prepare_insv_input(dual_video, output, -1, sampling_fps=2)
+
+
+def test_timestamp_budget_guard_rejects_before_decode_without_partial_output(dual_video, tmp_path, monkeypatch):
+    output = tmp_path / "input"
+    monkeypatch.setattr(video, "_extract_images", lambda *_: pytest.fail("Do not extract partial-rate output"))
+    with pytest.raises(ValueError, match="more frames than max_frame_pairs"):
+        video.prepare_insv_input(dual_video, output, 2, sampling_fps=1)
+    assert not output.exists()
+
+
+def test_uncapped_sampling_requires_explicit_timestamp_rate(tmp_path):
+    with pytest.raises(ValueError, match="positive sampling_fps"):
+        video.prepare_insv_input(tmp_path / "missing.insv", tmp_path / "input", max_frame_pairs=-1)
 
 
 def test_cache_binds_source_stat_and_metadata_digest(dual_video, tmp_path, monkeypatch):

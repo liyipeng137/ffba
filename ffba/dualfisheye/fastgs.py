@@ -84,6 +84,7 @@ def convert_downstream_for_fastgs(input_dir, output_dir, file_mode="copy"):
             "schema_version": 1,
             "source": str(source),
             "source_identity_sha256": manifest["identity_sha256"],
+            "prepared_fingerprint": manifest["prepared_fingerprint"],
             "file_mode": file_mode,
             "model_path": "sparse/0",
             "num_images": len(records),

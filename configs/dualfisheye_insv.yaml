@@ -6,6 +6,7 @@ input:
 dualfisheye:
   input_type: insv
   max_frame_pairs: 200
+  sampling_fps: 0.0 # For full-duration 1 fps: sampling_fps: 1.0 and max_frame_pairs: -1.
   insv_companion_path: ""
   insv_mapping_json: ""
 bae:

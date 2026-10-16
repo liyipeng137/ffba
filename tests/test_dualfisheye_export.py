@@ -199,6 +199,7 @@ def test_fastgs_conversion_preserves_geometry_tracks_and_media(tmp_path, file_mo
     after = pycolmap.Reconstruction(str(output / "sparse" / "0"))
 
     conversion = json.loads((output / "conversion_manifest.json").read_text())
+    assert conversion["prepared_fingerprint"] == prepared_manifest["fingerprint"]
     assert len(conversion["images"]) == len(before.images)
     assert not any(path.is_symlink() for path in output.rglob("*"))
     assert set(before.images) == set(after.images)

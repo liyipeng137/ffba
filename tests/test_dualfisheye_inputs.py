@@ -119,7 +119,24 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     if calls:
         assert calls[0][0] == original.resolve()
         assert calls[0][2]["max_frame_pairs"] == 200
+        assert calls[0][2]["sampling_fps"] == 0
         assert summary["input"]["selected_source_frame_indices"] == [0, 50, 99]
+
+
+def test_insv_uncapped_timestamp_options_reach_video_preparation(tmp_path, monkeypatch):
+    args = arguments(tmp_path / "source.insv", tmp_path / "out", "insv")
+    args.dualfish_max_frame_pairs = -1
+    args.dualfish_sampling_fps = 1.0
+    calls = []
+
+    def prepare(source, destination, **options):
+        calls.append(options)
+        return tmp_path, [], {}, {"selected_frame_pairs": 301}
+
+    monkeypatch.setitem(sys.modules, "ffba.dualfisheye.video", SimpleNamespace(prepare_insv_input=prepare))
+    assert resolve_input(args, tmp_path / "out")[3]["selected_frame_pairs"] == 301
+    assert calls[0]["max_frame_pairs"] == -1
+    assert calls[0]["sampling_fps"] == 1.0
 
 
 def test_insv_reconstruction_rejects_insufficient_pairs(tmp_path, monkeypatch):

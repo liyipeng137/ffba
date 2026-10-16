@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
 import tempfile
+from bisect import bisect_left
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
@@ -114,6 +116,53 @@ def uniform_frame_indices(total, maximum):
     if total > 1 and count == 1:
         raise ValueError("At least two frame pairs are needed to include the first and last frame")
     return np.linspace(0, total - 1, count).round().astype(int).tolist()
+
+
+def timestamp_frame_indices(timestamps, time_base, sampling_fps, maximum=-1):
+    """Select nearest unique frames at 0, 1/fps, ... from the first PTS.
+
+    Targets cover the complete common timeline. A positive maximum is a guard,
+    not permission to truncate the video or silently lower its sampling rate.
+    Equal-distance targets choose the earlier source frame.
+    """
+    if (type(sampling_fps) not in (int, float) or not math.isfinite(sampling_fps)
+            or sampling_fps <= 0):
+        raise ValueError("sampling_fps must be finite and positive")
+    if type(maximum) is not int or (maximum != -1 and maximum <= 0):
+        raise ValueError("max_frame_pairs must be -1 or a positive integer")
+    if not timestamps or any(type(value) is not int for value in timestamps):
+        raise ValueError("Timestamp sampling requires integer frame PTS")
+    base = Fraction(time_base)
+    if base <= 0 or any(right <= left for left, right in pairwise(timestamps)):
+        raise ValueError("Timestamp sampling requires a positive time base and increasing PTS")
+    times = [value * base for value in timestamps]
+    rate = Fraction(str(sampling_fps))
+    target_count = int((times[-1] - times[0]) * rate) + 1
+    indices = []
+    for ordinal in range(target_count):
+        target = times[0] + ordinal / rate
+        right = bisect_left(times, target)
+        if right == 0:
+            index = 0
+        elif right == len(times) or target - times[right - 1] <= times[right] - target:
+            index = right - 1
+        else:
+            index = right
+        if not indices or index != indices[-1]:
+            indices.append(index)
+            if maximum > 0 and len(indices) > maximum:
+                raise ValueError(
+                    "sampling_fps selects more frames than max_frame_pairs; "
+                    "set max_frame_pairs=-1 to retain the requested rate over the full video"
+                )
+    return indices
+
+
+def _select_frame_indices(timestamps, time_bases, synchronization, maximum, sampling_fps):
+    count = synchronization["num_source_frame_pairs"]
+    if sampling_fps > 0:
+        return timestamp_frame_indices(timestamps[0][:count], time_bases[0], sampling_fps, maximum)
+    return uniform_frame_indices(count, maximum)
 
 
 def validate_synchronized_timestamps(timestamps, time_bases):
@@ -262,17 +311,27 @@ def _check_cached_images(output, manifest):
 
 
 def prepare_insv_input(path, output_dir, max_frame_pairs=200, mapping_json="",
-                       fov=200.0, radius_scale=25 / 24, companion_path=""):
+                       fov=200.0, radius_scale=25 / 24, companion_path="", sampling_fps=0.0):
     """Return (dataset_path, typed calibrations, calibration selection, input report).
 
     The dataset contains lossless RGB PNGs from both unrotated native-size video
     streams, either in one file or a synchronized _00_/_10_ pair. Metadata or
     paired filenames establish default lens order; an explicit mapping can
     override it. Unknown layouts require that mapping. The output is an
-    immutable cache; changed inputs or budgets require another directory.
+    immutable cache; changed inputs or sampling require another directory.
+    sampling_fps=0 keeps uniform budget sampling; positive values sample the
+    complete synchronized timeline by PTS. max_frame_pairs=-1 removes the cap
+    only in that timestamp mode. Decoding never rotates or resizes images.
+    Uniform mode retains the legacy cache protocol; timestamp caches also
+    bind sampling_fps so changing the rate cannot reuse another frame set.
     """
-    if type(max_frame_pairs) is not int or max_frame_pairs <= 0:
-        raise ValueError("max_frame_pairs must be a positive integer")
+    if (type(sampling_fps) not in (int, float) or not math.isfinite(sampling_fps)
+            or sampling_fps < 0):
+        raise ValueError("sampling_fps must be finite and nonnegative")
+    if (type(max_frame_pairs) is not int
+            or (max_frame_pairs != -1 and max_frame_pairs <= 0)
+            or (max_frame_pairs == -1 and sampling_fps == 0)):
+        raise ValueError("max_frame_pairs must be positive, or -1 with positive sampling_fps")
     requested_path = Path(path).expanduser().absolute()
     path = requested_path.resolve()
     output = Path(output_dir).expanduser().resolve()
@@ -300,8 +359,15 @@ def prepare_insv_input(path, output_dir, max_frame_pairs=200, mapping_json="",
         "lens_mapping": mapping, "mapping_identity": mapping_identity,
         "decode": {"format": "png", "pixel_format": "rgb24", "rotate": False,
                    "resize": False, "mask_people": False},
-        "sampling": "uniform display-frame indices over the common synchronized prefix including endpoints",
+        "sampling": (
+            "nearest unique display frames at k/sampling_fps seconds from the first shared PTS; "
+            "complete synchronized prefix, earlier frame wins ties, positive max_frame_pairs is an error guard"
+            if sampling_fps > 0 else
+            "uniform display-frame indices over the common synchronized prefix including endpoints"
+        ),
     }
+    if sampling_fps > 0:
+        protocol["sampling_fps"] = sampling_fps
     selection = {
         "requested": "insv_video", "selected": "insv", "source_insv": str(paths[0]),
         "source_videos": [str(source) for source in paths],
@@ -319,7 +385,8 @@ def prepare_insv_input(path, output_dir, max_frame_pairs=200, mapping_json="",
         _check_cached_images(output, manifest)
         synchronization = validate_synchronized_timestamps(manifest["timeline"]["pts"],
                                                            manifest["timeline"]["time_bases"])
-        indices = uniform_frame_indices(synchronization["num_source_frame_pairs"], max_frame_pairs)
+        indices = _select_frame_indices(manifest["timeline"]["pts"], manifest["timeline"]["time_bases"],
+                                        synchronization, max_frame_pairs, sampling_fps)
         if (manifest["available_frame_pairs"] != synchronization["num_source_frame_pairs"]
                 or manifest["selected_source_frame_indices"] != indices
                 or manifest["selected_frame_pairs"] != len(indices)):
@@ -328,7 +395,8 @@ def prepare_insv_input(path, output_dir, max_frame_pairs=200, mapping_json="",
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise ValueError("INSV output has no complete input manifest; use a fresh output directory")
     timestamps, synchronization = _probe_timestamps(paths, streams)
-    indices = uniform_frame_indices(synchronization["num_source_frame_pairs"], max_frame_pairs)
+    indices = _select_frame_indices(timestamps, [stream["time_base"] for stream in streams],
+                                    synchronization, max_frame_pairs, sampling_fps)
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.tmp-", dir=output.parent))
     try:

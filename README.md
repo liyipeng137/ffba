@@ -76,8 +76,19 @@ dualfisheye:
   insv_companion_path: ""  # 配对文件位于其他位置时填写
 ```
 
-`max_frame_pairs` 至少为 3；实际抽取 `min(两路共有同步帧数, max_frame_pairs)` 对，
+默认 `sampling_fps: 0` 时，`max_frame_pairs` 至少为 3；实际抽取 `min(两路共有同步帧数, max_frame_pairs)` 对，
 均匀覆盖两路共同完整时段并包含共有首末帧，两镜头使用同一组帧索引。
+若要每秒抽一对、覆盖全部时长且不限制帧数，使用：
+
+```yaml
+dualfisheye:
+  input_type: insv
+  sampling_fps: 1.0
+  max_frame_pairs: -1
+```
+
+按从首帧开始的等间隔时间点选择最近同步原始帧；保留原生鱼眼尺寸，不 resize 或自动旋转。
+正数 `max_frame_pairs` 在定频模式中是上限检查，超过会报错，不会静默降低抽帧频率。
 末尾帧数不等时使用共有前缀，并记录多出的尾帧；起始时间偏移或共有帧 PTS 不同步会报错。
 `num_images`、`subsample` 仅用于图片模式；INSV 模式需保持 `input.num_images: -1`、`input.subsample: 1`。
 不支持的元数据模型或无法核对的镜头绑定会报错。
@@ -148,8 +159,27 @@ python /kiri/CloudInstaProcess/training/thirdparty/FastGS-Pano/run_pipeline.py \
 MoGe 使用转换后的稀疏点和 tracks 将深度对齐到本次重建的场景尺度，不能沿用另一套 SfM 的已对齐深度。
 FastGS 会按需从 `points3D.bin` 生成自己的 `points3D.ply`。
 
-与旧流程相比，FFBA 未生成天空语义 `skymasks/`，因此 MoGe 会跳过天空特殊深度处理；
-不能用白色有效的特征 mask 代替白色天空的 sky mask。
+可在转换之后、运行 MoGe 之前生成天空语义 mask，复用 CloudInstaProcess 的 DA3
+天空检测及 upright 二次检测。脚本使用本次精确源标定和最终 rig 的共享镜头旋转，
+不重复运行人物检测，也不修改已有特征/训练有效 mask：
+
+```bash
+python scripts/generate_dualfisheye_sky_masks.py \
+  --prepared_dir /kiri/tmp/ffba_dualfish/insv_run/prepared \
+  --sfm_dir "$FFBA_FASTGS_SFM" \
+  --output_dir /kiri/tmp/ffba_dualfish/insv_sky
+```
+
+默认复用 `/kiri/CloudInstaProcess/training/thirdparty/pano-capturer-remover/` 中的
+`remove_capturer_dual_fisheye.py`，以及本地 DA3 源码和权重；其他位置可用
+`--cloud_helper`、`--da3_source_dir`、`--model_dir` 指定。`--max_captures 5` 可先均匀抽样检查，
+去掉该参数后继续处理全序列并复用已完成样本。临时 ERP 宽 2048，检测处理尺寸 960，
+原尺寸源 mask 和全部 pinhole mask 均单独保存，预览及统计见 `sky_report.json`。
+
+MoGe 自动读取转换目录中的 `skymasks/`；白色表示天空，不能用白色有效的特征 mask 代替。
+它仅为“天空且 MoGe 原始预测无效”的像素设置天空深度，不排除天空的 RGB 训练。
+未运行此脚本时继续保留原有无天空 mask 的行为。上下镜头（如 A1）应给 MoGe 追加
+`--disable_inverted_filter`，避免把绕竖直光轴的正常转向当成倒置。
 转换保留 FFBA 世界坐标和任意尺度，不添加 gyro 重力摆正。
 现有默认 MoGe / FastGS / DiFix 不要求重力摆正；若另行启用 DiFix 的 coverage 采样，需先核对其固定世界上方向假设。
 

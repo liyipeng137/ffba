@@ -133,9 +133,21 @@ def test_insv_config_selects_uniform_video_sampling():
     ])
     assert args.input_format == "dualfisheye" and args.dualfish_input_type == "insv"
     assert args.dualfish_max_frame_pairs == 200
+    assert args.dualfish_sampling_fps == 0
     assert args.subsample == 1 and args.num_images == -1
     assert not args.dualfish_insv_companion_path
     assert not args.dualfish_insv_calibration_path
+
+
+def test_insv_config_accepts_uncapped_timestamp_sampling(tmp_path):
+    config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye_insv.yaml").read_text())
+    config["dualfisheye"].update({"sampling_fps": 1, "max_frame_pairs": -1})
+    path = tmp_path / "uncapped_insv.yaml"
+    path.write_text(yaml.safe_dump(config))
+    args = parse_args(["--dataset", "capture.insv", "--output_dir", "out", "--config", str(path)])
+    assert args.dualfish_sampling_fps == 1
+    assert args.dualfish_max_frame_pairs == -1
+    assert args.subsample == 1 and args.num_images == -1
 
 
 def test_existing_fisheye_frames_accept_explicit_insv_calibration_and_mapping(tmp_path):
@@ -171,6 +183,11 @@ def test_insv_cli_preserves_the_sibling_directory_of_a_symlink(tmp_path):
     ("dualfisheye:\n  input_type: video\n", "input_type"),
     ("dualfisheye:\n  input_type: insv\n  max_frame_pairs: 2\n", "at least 3"),
     ("dualfisheye:\n  input_type: insv\n  max_frame_pairs: true\n", "max_frame_pairs"),
+    ("dualfisheye:\n  input_type: insv\n  max_frame_pairs: -1\n", "positive.*sampling_fps"),
+    ("dualfisheye:\n  input_type: insv\n  sampling_fps: -1\n", "sampling_fps must be nonnegative"),
+    ("dualfisheye:\n  input_type: insv\n  sampling_fps: true\n", "sampling_fps"),
+    ("dualfisheye:\n  input_type: insv\n  sampling_fps: .nan\n", "finite float"),
+    ("dualfisheye:\n  sampling_fps: 1\n", "sampling_fps requires"),
     ("dualfisheye:\n  input_type: insv\ninput:\n  subsample: 2\n", "uniform sampling"),
     ("dualfisheye:\n  input_type: insv\ninput:\n  num_images: 50\n", "uniform sampling"),
     ("dualfisheye:\n  insv_companion_path: other.insv\n", "require"),
