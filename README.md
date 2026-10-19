@@ -214,26 +214,59 @@ python /kiri/CloudInstaProcess/training/thirdparty/FastGS-Pano/run_pipeline.py \
 MoGe 使用转换后的稀疏点和 tracks 将深度对齐到本次重建的场景尺度，不能沿用另一套 SfM 的已对齐深度。
 FastGS 会按需从 `points3D.bin` 生成自己的 `points3D.ply`。
 
-可在转换之后、运行 MoGe 之前生成天空语义 mask，复用 CloudInstaProcess 的 DA3
-天空检测及 upright 二次检测。脚本使用本次精确源标定和最终 rig 的共享镜头旋转，
-不重复运行人物检测，也不修改已有特征/训练有效 mask：
+天空分割已接入正式 `run.py`，双鱼眼与普通 pinhole 共用可选开关，默认关闭：
+
+```yaml
+sky:
+  enabled: true
+  model_dir: /data/models/depth-anything/DA3NESTED-GIANT-LARGE-1.1
+  source_dir: ""      # 默认使用已安装的 depth-anything-3；也可指定独立 DA3 src 目录
+  process_res: 960
+  threshold: 0.5
+  erp_width: 2048    # 仅双鱼眼：临时全景图宽度
+```
+
+推理实现位于 `ffba/sky.py`，使用 DA3 Nested 模型的 metric sky head，与原 CloudInstaProcess
+采用同一模型、预处理及阈值规则；不再导入 CloudInstaProcess 的脚本。
+在已有 GPU 环境中安装可选 SDK（固定上游版本，不自动替换已有 torch / pycolmap）：
+
+```bash
+source /opt/conda/bin/activate
+python -m pip install --no-deps -r requirements-sky.txt
+
+python run.py --config configs/dualfisheye_insv_sky.yaml \
+  --dataset /path/to/original.insv \
+  --output_dir /path/to/output/insv_with_sky
+```
+
+本地 `model_dir` 需包含 `config.json` 和 `model.safetensors`；开启时在重建前检查 SDK、权重和
+CUDA，关闭时不要求安装 DA3 或提供其权重。其他双鱼眼、无人机及普通 pinhole 配置同样可添加
+`sky.enabled: true`，重建命令不变。
+
+双鱼眼在最终 BAE 后使用精确源标定及拟合的共享镜头旋转拼接临时 ERP，执行天空检测；
+需要时按天空方向旋转 ERP 再做第二次检测，最后恢复原坐标并映射回源鱼眼与十张透视图。
+每个时刻仅检测一张全景，不逐张重复检测十视图。
+输出为 `sky/source_skymasks/`、`sky/skymasks/`，随最终模型复制到
+`reconstruction/downstream/skymasks/`，上述 FastGS 转换脚本会自动携带并改名。
+普通 pinhole 直接检测最终保留的工作图片，输出为 `skymasks/`；不会把透视图当 ERP 旋转。
+缓存绑定输入身份、投影、模型和检测配置；完整命中时不加载模型。双鱼眼统计与预览见
+`sky/sky_report.json` 和 `sky/sky_preview.jpg`；普通图片统计见 `skymasks/sky_manifest.json`。
+源投影或天空配置变化时应使用新的输出目录，避免混用已有缓存或下游数据。
+
+已有转换后数据仍可用独立脚本补天空 mask，调用同一套 FFBA 原生实现：
 
 ```bash
 python scripts/generate_dualfisheye_sky_masks.py \
-  --prepared_dir /kiri/tmp/ffba_dualfish/insv_run/prepared \
+  --prepared_dir /path/to/ffba_run/prepared \
   --sfm_dir "$FFBA_FASTGS_SFM" \
-  --output_dir /kiri/tmp/ffba_dualfish/insv_sky
+  --output_dir /path/to/sky_output
 ```
 
-默认复用 `/kiri/CloudInstaProcess/training/thirdparty/pano-capturer-remover/` 中的
-`remove_capturer_dual_fisheye.py`，以及本地 DA3 源码和权重；其他位置可用
-`--cloud_helper`、`--da3_source_dir`、`--model_dir` 指定。`--max_captures 5` 可先均匀抽样检查，
-去掉该参数后继续处理全序列并复用已完成样本。临时 ERP 宽 2048，检测处理尺寸 960，
-原尺寸源 mask 和全部 pinhole mask 均单独保存，预览及统计见 `sky_report.json`。
+`--max_captures 5` 可先均匀抽样检查；继续全量运行时复用已完成时刻。
 
 MoGe 自动读取转换目录中的 `skymasks/`；白色表示天空，不能用白色有效的特征 mask 代替。
 它仅为“天空且 MoGe 原始预测无效”的像素设置天空深度，不排除天空的 RGB 训练。
-未运行此脚本时继续保留原有无天空 mask 的行为。上下镜头（如 A1）应给 MoGe 追加
+`sky.enabled: false` 时保留原有无天空 mask 的行为。上下镜头（如 A1）应给 MoGe 追加
 `--disable_inverted_filter`，避免把绕竖直光轴的正常转向当成倒置。
 转换保留 FFBA 世界坐标和任意尺度，不添加 gyro 重力摆正。
 现有默认 MoGe / FastGS / DiFix 不要求重力摆正；若另行启用 DiFix 的 coverage 采样，需先核对其固定世界上方向假设。
@@ -358,6 +391,7 @@ ffba/
   matching/                 # SIFT、center 调度、group、VGGSfM、LoMa
   reconstruction/           # 数据库、三角化、SelectTrack、过滤、BAE
   reporting/                # 统计、深度导出、group 可视化
+  sky.py                    # 可选 DA3 天空推理与普通图片缓存
 ```
 
 双鱼眼正式链路由 `ffba/dualfisheye/pipeline.py` 串联：
@@ -396,9 +430,13 @@ python -m pytest -q tests
 
 `--help` 不加载 torch 或模型。完整测试需要 torch、pycolmap 与 pygluemap；CPU 主机可运行配置及匹配数据逻辑测试，不能替代 GPU 端到端验收。
 
-本次双鱼眼整理通过 **370 项回归测试**（含 CUDA rig BAE），并用真实 03、04 数据验证输入标定；
+双鱼眼输入整理阶段通过 **370 项回归测试**（含 CUDA rig BAE），并用真实 03、04 数据验证输入标定；
 03 的自动镜头绑定与旧显式 mapping 数值一致。新增无人机 SIFT 初始化在 04 的已有投影图上
 重新提取与匹配，CPU 约 38 秒，609 个内点覆盖 8/8 采样时刻，角误差中位数 0.119°、P90 0.260°。
 本次未重跑整套 SfM / 高斯训练，也没有新增完整重建质量 A/B。
+
+新增原生天空能力后，**423 项回归测试全部通过**。真实 04 的一对 3840×3840 源图成功生成两张源
+天空 mask 与十张 1024×1024 透视天空 mask，两张源 mask 与此前 CloudInstaProcess 适配版同一对结果
+逐像素一致；另验证了普通透视图分割和完整缓存复用。该验证未重跑全序列天空分割或 MoGe / FastGS。
 
 较早的普通 pinhole 整理版曾通过远程 **106 项测试**及 **5 次 8 图 GPU 全流程验证**，覆盖先验/前馈、两种 prior、有序/乱序、深度 fallback 与多子集对齐。详细产物与结论边界见整理方案；尚未完成 789 图质量 A/B。

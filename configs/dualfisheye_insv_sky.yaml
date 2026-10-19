@@ -1,0 +1,14 @@
+pipeline:
+  mode: lite
+  input_order: ordered
+input:
+  format: dualfisheye
+dualfisheye:
+  input_type: insv
+  profile: panorama
+  max_frame_pairs: 200
+sky:
+  enabled: true
+bae:
+  optimize_intrinsics: false
+  huber_delta: 2.0

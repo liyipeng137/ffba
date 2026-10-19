@@ -143,6 +143,32 @@ def test_insv_config_selects_uniform_video_sampling():
     assert not args.dualfish_insv_calibration_path
 
 
+def test_sky_is_optional_and_shared_by_both_input_formats(tmp_path):
+    assert not flatten(load_config())["sky_enabled"]
+    for name in ("config.yaml", "configs/dualfisheye.yaml"):
+        config = yaml.safe_load((DEFAULT_CONFIG.parent / name).read_text())
+        config["sky"] = {"enabled": True, "model_dir": "/models/da3", "source_dir": ""}
+        path = tmp_path / Path(name).name
+        path.write_text(yaml.safe_dump(config))
+        args = parse_args(["--dataset", "images", "--output_dir", "out", "--config", str(path)])
+        assert args.sky_enabled and args.sky_model_dir == "/models/da3"
+        assert args.sky_threshold == 0.5 and args.sky_process_res == 960
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("process_res", 0, "process_res must be positive"),
+    ("threshold", 1.1, "threshold must be between"),
+    ("threshold", True, "Invalid type"),
+    ("erp_width", 1023, "erp_width must be even"),
+    ("model_dir", "", "model_dir must name"),
+])
+def test_sky_configuration_fails_before_gpu_or_optional_imports(tmp_path, field, value, message):
+    path = tmp_path / "sky.yaml"
+    path.write_text(yaml.safe_dump({"sky": {"enabled": True, field: value}}))
+    with pytest.raises(ValueError, match=message):
+        load_config(path)
+
+
 def test_insv_config_accepts_uncapped_timestamp_sampling(tmp_path):
     config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye_insv.yaml").read_text())
     config["dualfisheye"].update({"sampling_fps": 1, "max_frame_pairs": -1})

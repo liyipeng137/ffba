@@ -76,12 +76,26 @@ def dataset(tmp_path):
     return prepared, reconstruction
 
 
-def test_copy_export_survives_source_removal_and_matches_saved_poses(tmp_path):
+def sky_masks(prepared, root):
+    records = json.loads((prepared / "prepared_manifest.json").read_text())["images"]
+    for index, record in enumerate(records):
+        mask = np.zeros((32, 32), np.uint8)
+        mask[index:index + 1, :index + 1] = 255
+        path = root / Path(record["image_name"]).with_suffix(".png")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        assert cv2.imwrite(str(path), mask)
+    return root
+
+
+@pytest.mark.parametrize("with_sky", [False, True])
+def test_copy_export_survives_source_removal_and_matches_saved_poses(tmp_path, with_sky):
     import pycolmap
 
     prepared, reconstruction = dataset(tmp_path)
     output = tmp_path / "downstream"
-    report = export_downstream_dataset(reconstruction, prepared, output)
+    sky = sky_masks(prepared, tmp_path / "native_sky") if with_sky else None
+    options = {"sky_dir": sky, "sky_fingerprint": "sky-model-settings"} if with_sky else {}
+    report = export_downstream_dataset(reconstruction, prepared, output, **options)
     assert report["num_images_verified"] == report["num_masks_verified"] == 20
     assert report["num_frames"] == 2
     assert report["num_cameras"] == 10
@@ -91,10 +105,17 @@ def test_copy_export_survives_source_removal_and_matches_saved_poses(tmp_path):
     assert manifest["images"][0]["cam_from_world"] == reconstruction.images[1].cam_from_world().matrix().tolist()
     model = pycolmap.Reconstruction(str(output / "sparse" / "0"))
     # Exporting an equivalent loaded model must recognize the same cached package.
-    assert export_downstream_dataset(model, prepared, output) == report
+    assert export_downstream_dataset(model, prepared, output, **options) == report
     source_image = prepared / manifest["images"][0]["image_path"]
     copied_image = output / manifest["images"][0]["image_path"]
     assert source_image.stat().st_ino != copied_image.stat().st_ino
+    if with_sky:
+        assert report["num_sky_masks_verified"] == 20
+        assert manifest["sky_masks"]["supplied"]
+        assert manifest["sky_masks"]["fingerprint"] == "sky-model-settings"
+        shutil.rmtree(sky)
+    else:
+        assert "sky_masks" not in manifest and "num_sky_masks_verified" not in report
     shutil.rmtree(prepared)
     assert validate_downstream_dataset(output)["all_files_portable"]
 
@@ -173,7 +194,8 @@ def test_validation_rejects_changed_model_and_manifest_metadata(tmp_path):
 
 
 @pytest.mark.parametrize("file_mode", ["copy", "hardlink"])
-def test_fastgs_conversion_preserves_geometry_tracks_and_media(tmp_path, file_mode):
+@pytest.mark.parametrize("with_sky", [False, True])
+def test_fastgs_conversion_preserves_geometry_tracks_and_media(tmp_path, file_mode, with_sky):
     import pycolmap
 
     prepared, reconstruction = dataset(tmp_path)
@@ -192,7 +214,8 @@ def test_fastgs_conversion_preserves_geometry_tracks_and_media(tmp_path, file_mo
         assert cv2.imwrite(str(prepared / record["mask_path"]), mask)
 
     source, output = tmp_path / "downstream", tmp_path / "fastgs"
-    export_downstream_dataset(reconstruction, prepared, source)
+    sky = sky_masks(prepared, tmp_path / "native_sky") if with_sky else None
+    export_downstream_dataset(reconstruction, prepared, source, sky_dir=sky)
     source_manifest = json.loads((source / "manifest.json").read_text())
     before = pycolmap.Reconstruction(str(source / "sparse" / "0"))
     convert_downstream_for_fastgs(source, output, file_mode=file_mode)
@@ -200,6 +223,13 @@ def test_fastgs_conversion_preserves_geometry_tracks_and_media(tmp_path, file_mo
 
     conversion = json.loads((output / "conversion_manifest.json").read_text())
     assert conversion["prepared_fingerprint"] == prepared_manifest["fingerprint"]
+    if with_sky:
+        assert conversion["sky_masks"]["supplied"] is True
+        assert conversion["sky_masks"]["num_masks"] == 20
+        assert len(list((output / "skymasks").iterdir())) == 20
+    else:
+        assert conversion["sky_masks"].startswith("Not supplied")
+        assert not (output / "skymasks").exists()
     assert len(conversion["images"]) == len(before.images)
     assert not any(path.is_symlink() for path in output.rglob("*"))
     assert set(before.images) == set(after.images)
@@ -229,6 +259,14 @@ def test_fastgs_conversion_preserves_geometry_tracks_and_media(tmp_path, file_mo
         assert new_mask.read_bytes() == old_mask.read_bytes()
         np.testing.assert_array_equal(cv2.imread(str(new_mask), cv2.IMREAD_GRAYSCALE), mask)
         assert (new_image.stat().st_ino == old_image.stat().st_ino) == (file_mode == "hardlink")
+        if with_sky:
+            converted_record = next(r for r in conversion["images"] if r["image_id"] == record["image_id"])
+            assert converted_record["sky_mask_path"] == f"skymasks/{stem}.png"
+            assert converted_record["source_sky_mask_path"] == record["sky_mask_path"]
+            old_sky, new_sky = source / record["sky_mask_path"], output / converted_record["sky_mask_path"]
+            assert old_sky.read_bytes() == new_sky.read_bytes()
+            assert converted_record["sky_mask_path_sha256"] == record["sky_mask_path_sha256"]
+            assert (new_sky.stat().st_ino == old_sky.stat().st_ino) == (file_mode == "hardlink")
     assert len(list((output / "images").iterdir())) == len(before.images)
     assert len(list((output / "masks").iterdir())) == len(before.images)
     for camera_id, old_camera in before.cameras.items():
@@ -318,3 +356,124 @@ def test_fastgs_conversion_copy_failure_cleans_staging(tmp_path, monkeypatch):
     assert copied
     assert not output.exists()
     assert not list(tmp_path.glob(".fastgs_*"))
+
+
+@pytest.mark.parametrize("defect", ["missing", "shape", "nonbinary", "color", "uint16"])
+def test_sky_export_requires_complete_correct_binary_masks(tmp_path, defect):
+    prepared, reconstruction = dataset(tmp_path)
+    sky = sky_masks(prepared, tmp_path / "native_sky")
+    path = next(sky.rglob("*.png"))
+    if defect == "missing":
+        path.unlink()
+    else:
+        data = {
+            "shape": np.zeros((16, 32), np.uint8),
+            "nonbinary": np.full((32, 32), 127, np.uint8),
+            "color": np.zeros((32, 32, 3), np.uint8),
+            "uint16": np.full((32, 32), 255, np.uint16),
+        }[defect]
+        assert cv2.imwrite(str(path), data)
+    output = tmp_path / "downstream"
+    with pytest.raises(ValueError, match="sky_mask_path|Sky mask"):
+        export_downstream_dataset(reconstruction, prepared, output, sky_dir=sky)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".downstream_*"))
+
+
+@pytest.mark.parametrize("defect", ["changed", "missing", "nonbinary", "symlink"])
+def test_sky_validation_and_conversion_reject_changed_or_nonportable_sky(tmp_path, defect):
+    prepared, reconstruction = dataset(tmp_path)
+    sky = sky_masks(prepared, tmp_path / "native_sky")
+    output = tmp_path / "downstream"
+    export_downstream_dataset(reconstruction, prepared, output, sky_dir=sky)
+    manifest = json.loads((output / "manifest.json").read_text())
+    path = output / manifest["images"][0]["sky_mask_path"]
+    if defect == "missing":
+        path.unlink()
+    elif defect == "symlink":
+        parent = output / "skymasks" / "camera1"
+        moved = tmp_path / "external_sky"
+        parent.rename(moved)
+        parent.symlink_to(moved, target_is_directory=True)
+    else:
+        assert cv2.imwrite(str(path), np.full((32, 32), 127 if defect == "nonbinary" else 0, np.uint8))
+    error = {"changed": "checksum", "missing": "Unreadable", "nonbinary": "binary", "symlink": "symlink"}[defect]
+    with pytest.raises(ValueError, match=error):
+        validate_downstream_dataset(output)
+    converted = tmp_path / "fastgs"
+    with pytest.raises(ValueError, match=error):
+        convert_downstream_for_fastgs(output, converted)
+    assert not converted.exists()
+    assert not list(tmp_path.glob(".fastgs_*"))
+
+
+def test_sky_provenance_and_mask_bytes_participate_in_export_cache_identity(tmp_path):
+    prepared, reconstruction = dataset(tmp_path)
+    sky = sky_masks(prepared, tmp_path / "native_sky")
+    output = tmp_path / "downstream"
+    export_downstream_dataset(reconstruction, prepared, output, sky_dir=sky, sky_fingerprint="sky-a")
+    for options in ({}, {"sky_dir": sky, "sky_fingerprint": "sky-b"}):
+        with pytest.raises(ValueError, match="dataset differs"):
+            export_downstream_dataset(reconstruction, prepared, output, **options)
+    manifest_path = output / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["sky_masks"]["fingerprint"] = "tampered"
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="manifest identity"):
+        validate_downstream_dataset(output)
+    manifest["sky_masks"]["fingerprint"] = "sky-a"
+    manifest_path.write_text(json.dumps(manifest))
+    path = next(sky.rglob("*.png"))
+    assert cv2.imwrite(str(path), np.zeros((32, 32), np.uint8))
+    with pytest.raises(ValueError, match="dataset differs"):
+        export_downstream_dataset(reconstruction, prepared, output, sky_dir=sky, sky_fingerprint="sky-a")
+
+
+def test_fastgs_conversion_checks_copied_sky_bytes_and_cleans_partial_output(tmp_path, monkeypatch):
+    prepared, reconstruction = dataset(tmp_path)
+    sky = sky_masks(prepared, tmp_path / "native_sky")
+    source = tmp_path / "downstream"
+    export_downstream_dataset(reconstruction, prepared, source, sky_dir=sky)
+    copy = shutil.copy2
+
+    def corrupt_sky(src, dst):
+        result = copy(src, dst)
+        if Path(dst).parent.name == "skymasks":
+            assert cv2.imwrite(str(dst), np.zeros((32, 32), np.uint8))
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", corrupt_sky)
+    output = tmp_path / "fastgs"
+    with pytest.raises(ValueError, match="sky mask checksum"):
+        convert_downstream_for_fastgs(source, output)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".fastgs_*"))
+
+
+@pytest.mark.parametrize("defer_export", [False, True])
+def test_cached_refinement_can_defer_export_until_sky_is_ready(tmp_path, monkeypatch, defer_export):
+    from ffba.dualfisheye import reconstruction as refinement
+
+    prepared, scene = dataset(tmp_path)
+    matching, output = tmp_path / "matching", tmp_path / "reconstruction"
+    matching.mkdir()
+    (matching / "active_images.json").write_text(
+        json.dumps(json.loads((prepared / "prepared_manifest.json").read_text())["images"])
+    )
+    np.savez(matching / "active_initialization.npz", cached=True)
+    (matching / "database_sift.db").write_bytes(b"cached model avoids opening the database")
+    model = output / "sparse"
+    model.mkdir(parents=True)
+    scene.write_binary(str(model))
+    (output / "refinement_report.json").write_text(json.dumps({"final_observations": {"count": 2}}))
+    monkeypatch.setattr("ffba.runtime._ensure_gluemap_imports", lambda: None)
+    monkeypatch.setattr(refinement, "bundle_adjust_rig", lambda *a, **k: pytest.fail("Cached model must skip BAE"))
+    options = {"export_downstream": False} if defer_export else {}
+    loaded, report = refinement.refine_rig_database(matching, prepared, output, **options)
+    assert loaded.num_images() == scene.num_images()
+    assert (output / "downstream").exists() is not defer_export
+    assert ("downstream_dataset" in report) is not defer_export
+    if defer_export:
+        sky = sky_masks(prepared, tmp_path / "native_sky")
+        exported = export_downstream_dataset(loaded, prepared, output / "downstream", sky_dir=sky)
+        assert exported["num_sky_masks_verified"] == 20

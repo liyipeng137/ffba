@@ -274,6 +274,7 @@ def refine_rig_database(
     filter_error_type="angular",
     filter_error_threshold=1.0,
     matrix_free_normal=False,
+    export_downstream=True,
 ):
     import pycolmap
 
@@ -335,9 +336,10 @@ def refine_rig_database(
         cached_report = json.loads(report_path.read_text())
         if "final_observations" in cached_report:
             reconstruction = pycolmap.Reconstruction(str(final_dir))
-            cached_report["downstream_dataset"] = export_downstream_dataset(
-                reconstruction, prepared_dir, output / "downstream"
-            )
+            if export_downstream:
+                cached_report["downstream_dataset"] = export_downstream_dataset(
+                    reconstruction, prepared_dir, output / "downstream"
+                )
             report_path.write_text(json.dumps(cached_report, indent=2, default=str))
             return reconstruction, cached_report
     database = pycolmap.Database.open(str(database_path))
@@ -501,9 +503,10 @@ def refine_rig_database(
         raise ValueError(f"Final tracks include {mask_violations} masked observations")
     report["seconds"] = time.time() - started
     report["output"] = str(final_dir)
-    report["downstream_dataset"] = export_downstream_dataset(
-        reconstruction, prepared_dir, output / "downstream"
-    )
+    if export_downstream:
+        report["downstream_dataset"] = export_downstream_dataset(
+            reconstruction, prepared_dir, output / "downstream"
+        )
     (output / "refinement_report.json").write_text(
         json.dumps(report, indent=2, default=str)
     )

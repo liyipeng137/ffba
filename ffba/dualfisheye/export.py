@@ -12,6 +12,8 @@ import numpy as np
 
 from .scene import audit_rig
 
+SKY_MASK_CONVENTION = "255 sky; 0 non-sky or outside projection support"
+
 
 def _relative_path(value):
     path = Path(value)
@@ -46,10 +48,21 @@ def _camera_intrinsics(camera):
     return [[float(fx), 0.0, float(cx)], [0.0, float(fy), float(cy)], [0.0, 0.0, 1.0]]
 
 
-def _dataset_identity(records, cameras, model_hashes):
-    return hashlib.sha256(json.dumps({
+def _dataset_identity(records, cameras, model_hashes, sky_masks=None):
+    content = {
         "images": records, "cameras": cameras, "model_sha256": model_hashes,
-    }, sort_keys=True).encode()).hexdigest()
+    }
+    if sky_masks is not None:
+        content["sky_masks"] = sky_masks
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def _validate_sky_mask(path, shape):
+    mask = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if mask is None or mask.shape != shape:
+        raise ValueError(f"Unreadable or incorrectly sized downstream sky_mask_path: {path}")
+    if mask.dtype != np.uint8 or mask.ndim != 2 or not np.isin(mask, [0, 255]).all():
+        raise ValueError(f"Sky mask must be single-channel uint8 binary (0/255): {path}")
 
 
 def validate_downstream_dataset(output_dir):
@@ -58,7 +71,8 @@ def validate_downstream_dataset(output_dir):
 
     output = Path(output_dir)
     manifest = json.loads((output / "manifest.json").read_text())
-    if _dataset_identity(manifest["images"], manifest["cameras"], manifest["model_sha256"]) != manifest["identity_sha256"]:
+    sky_masks = manifest.get("sky_masks")
+    if _dataset_identity(manifest["images"], manifest["cameras"], manifest["model_sha256"], sky_masks) != manifest["identity_sha256"]:
         raise ValueError("Downstream manifest identity checksum disagrees with its metadata")
     for name, digest in manifest["model_sha256"].items():
         relative = _relative_path(manifest["model_path"]) / _relative_path(name)
@@ -72,6 +86,13 @@ def validate_downstream_dataset(output_dir):
     records = manifest["images"]
     if len(records) != len(reconstruction.images):
         raise ValueError("Downstream manifest does not cover all COLMAP images")
+    has_sky = ["sky_mask_path" in record or "sky_mask_path_sha256" in record for record in records]
+    if sky_masks is not None:
+        if (sky_masks.get("supplied") is not True or sky_masks.get("num_masks") != len(records)
+                or sky_masks.get("mask_convention") != SKY_MASK_CONVENTION or not all(has_sky)):
+            raise ValueError("Sky mask metadata must cover every exported image with the white-is-sky convention")
+    elif any(has_sky):
+        raise ValueError("Sky mask files require sky_masks provenance metadata")
     seen = set()
     for record in records:
         image_id = record["image_id"]
@@ -91,18 +112,27 @@ def validate_downstream_dataset(output_dir):
             image.cam_from_world().matrix(), record["cam_from_world"], atol=1e-12
         )
         np.testing.assert_allclose(_camera_intrinsics(camera), record["intrinsics"], atol=1e-12)
-        for key, flags in (("image_path", cv2.IMREAD_COLOR), ("mask_path", cv2.IMREAD_GRAYSCALE)):
+        files = [("image_path", cv2.IMREAD_COLOR), ("mask_path", cv2.IMREAD_GRAYSCALE)]
+        if sky_masks is not None:
+            expected_sky = str(Path("skymasks") / Path(image.name).with_suffix(".png"))
+            if record.get("sky_mask_path") != expected_sky or "sky_mask_path_sha256" not in record:
+                raise ValueError(f"Sky mask identity disagrees with its COLMAP image: {image.name}")
+            files.append(("sky_mask_path", cv2.IMREAD_UNCHANGED))
+        for key, flags in files:
             path = output / _relative_path(record[key])
             # Actual files and parent directories must travel with the dataset.
             relative = path.relative_to(output)
             if _has_symlink_parent(output, relative):
                 raise ValueError(f"Downstream file must not depend on a symlink: {path}")
-            data = cv2.imread(str(path), flags)
-            if data is None or data.shape[:2] != (camera.height, camera.width):
-                raise ValueError(f"Unreadable or incorrectly sized downstream {key}: {path}")
+            if key == "sky_mask_path":
+                _validate_sky_mask(path, (camera.height, camera.width))
+            else:
+                data = cv2.imread(str(path), flags)
+                if data is None or data.shape[:2] != (camera.height, camera.width):
+                    raise ValueError(f"Unreadable or incorrectly sized downstream {key}: {path}")
             if _sha256(path) != record[f"{key}_sha256"]:
                 raise ValueError(f"Downstream file checksum disagrees with manifest: {path}")
-    return {
+    validation = {
         "num_rigs": rig["num_rigs"],
         "num_frames": rig["num_frames"],
         "num_images": rig["num_images"],
@@ -111,17 +141,28 @@ def validate_downstream_dataset(output_dir):
         "num_masks_verified": len(records),
         "all_files_portable": True,
     }
+    if sky_masks is not None:
+        validation["num_sky_masks_verified"] = len(records)
+    return validation
 
 
-def export_downstream_dataset(reconstruction, prepared_dir, output_dir, file_mode="copy"):
+def export_downstream_dataset(
+    reconstruction, prepared_dir, output_dir, file_mode="copy", sky_dir=None,
+    sky_fingerprint=None,
+):
     """Export the exact registered work views and masks with their final pinhole poses.
 
     Copy is the default. Optional hardlinks are regular files and also survive
     removal of the preparation directory; symlinks are never used.
+    Optional sky_dir mirrors image names with a .png suffix and carries separate
+    white-is-sky semantics; the feature/training masks remain unchanged.
     """
     if file_mode not in ("copy", "hardlink"):
         raise ValueError("Downstream file_mode must be copy or hardlink")
+    if sky_fingerprint is not None and sky_dir is None:
+        raise ValueError("sky_fingerprint requires sky_dir")
     prepared, output = Path(prepared_dir), Path(output_dir)
+    sky_root = Path(sky_dir) if sky_dir is not None else None
     prepared_manifest = json.loads((prepared / "prepared_manifest.json").read_text())
     prepared_records = {record["image_name"]: record for record in prepared_manifest["images"]}
     if len(prepared_records) != len(prepared_manifest["images"]):
@@ -164,6 +205,20 @@ def export_downstream_dataset(reconstruction, prepared_dir, output_dir, file_mod
             "intrinsics": intrinsics,
             "cam_from_world": image.cam_from_world().matrix().tolist(),
         })
+        if sky_root is not None:
+            relative = _relative_path(image.name).with_suffix(".png")
+            sky_path = sky_root / relative
+            _validate_sky_mask(sky_path, (camera.height, camera.width))
+            records[-1].update({
+                "sky_mask_path": str(Path("skymasks") / relative),
+                "sky_mask_path_sha256": _sha256(sky_path),
+            })
+    sky_masks = None
+    if sky_root is not None:
+        sky_masks = {"supplied": True, "num_masks": len(records),
+                     "mask_convention": SKY_MASK_CONVENTION}
+        if sky_fingerprint is not None:
+            sky_masks["fingerprint"] = sky_fingerprint
     cameras = [{
         "camera_id": camera.camera_id,
         "model": camera.model_name,
@@ -180,7 +235,7 @@ def export_downstream_dataset(reconstruction, prepared_dir, output_dir, file_mod
         reconstruction.write(str(model_dir))
         model_hashes = {path.name: _sha256(path) for path in sorted(model_dir.iterdir())}
         # Bind the cache to poses, K, media and all tracks/points in the model.
-        identity = _dataset_identity(records, cameras, model_hashes)
+        identity = _dataset_identity(records, cameras, model_hashes, sky_masks)
         if output.exists():
             manifest_path = output / "manifest.json"
             if not manifest_path.exists() or json.loads(manifest_path.read_text())["identity_sha256"] != identity:
@@ -189,8 +244,12 @@ def export_downstream_dataset(reconstruction, prepared_dir, output_dir, file_mod
             shutil.rmtree(staging)
             return {"output": str(output), **validation}
         for record in records:
-            for key in ("image_path", "mask_path"):
-                source = prepared / record[key]
+            keys = ["image_path", "mask_path"]
+            if sky_masks is not None:
+                keys.append("sky_mask_path")
+            for key in keys:
+                source = (sky_root / Path(record["image_name"]).with_suffix(".png")
+                          if key == "sky_mask_path" else prepared / record[key])
                 target = staging / record[key]
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if file_mode == "copy":
@@ -216,6 +275,8 @@ def export_downstream_dataset(reconstruction, prepared_dir, output_dir, file_mod
             "cameras": cameras,
             "images": records,
         }
+        if sky_masks is not None:
+            manifest["sky_masks"] = sky_masks
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2))
         validation = validate_downstream_dataset(staging)
         (staging / "validation.json").write_text(json.dumps(validation, indent=2))

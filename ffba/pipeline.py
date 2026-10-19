@@ -22,6 +22,10 @@ PIPELINE_MODEL = "pi3x"
 
 def run_pipeline(args):
     pipeline_t_start = time.time()
+    if args.sky_enabled:
+        from ffba.sky import validate_sky_runtime
+
+        validate_sky_runtime(args.sky_model_dir, args.sky_source_dir, args.device)
     if args.device.startswith("cuda") and (not torch.cuda.is_available()):
         raise RuntimeError("CUDA is required unless --device cpu is used.")
     prior_pose_mode = args.prior_transforms_json is not None
@@ -107,6 +111,16 @@ def run_pipeline(args):
     )
     refine_config = GluemapSpvRefineConfig.from_namespace(args)
     refine_result = run_gluemap_spv_refinement(state, output_dir, refine_config)
+    sky_report = None
+    if args.sky_enabled:
+        from ffba.sky import generate_image_sky_masks
+
+        sky_report = generate_image_sky_masks(
+            output_dir / "images", refine_result.image_names, output_dir / "skymasks",
+            model_dir=args.sky_model_dir, source_dir=args.sky_source_dir,
+            device=args.device, process_res=args.sky_process_res,
+            threshold=args.sky_threshold,
+        )
     save_resolved_config(
         args, output_dir, group_resolution=refine_result.stats.get("group_resolution")
     )
@@ -145,6 +159,7 @@ def run_pipeline(args):
             if refine_result.virtual_refined_dir is not None
             else None,
         },
+        "sky": sky_report,
     }
     with open(output_dir / "pipeline_run_summary.json", "w") as f:
         json.dump(pipeline_summary, f, indent=2)

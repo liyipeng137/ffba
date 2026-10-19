@@ -4,6 +4,8 @@ import json
 import time
 from pathlib import Path
 
+import numpy as np
+
 from ffba.config import save_resolved_config
 
 from .initialization import initialize_dataset
@@ -17,6 +19,10 @@ from .reconstruction import refine_rig_database
 def run_pipeline(args):
     output = Path(args.output_dir)
     validate_output_location(args, output)
+    if args.sky_enabled:
+        from ffba.sky import validate_sky_runtime
+
+        validate_sky_runtime(args.sky_model_dir, args.sky_source_dir, args.device)
     output.mkdir(parents=True, exist_ok=True)
     save_resolved_config(args, output)
     started = time.time()
@@ -102,7 +108,7 @@ def run_pipeline(args):
         min_pair_inliers=args.sift_schedule_min_pair_inliers,
         min_grid_coverage=args.sift_schedule_min_grid_coverage,
     )
-    _, refinement_report = refine_rig_database(
+    reconstruction, refinement_report = refine_rig_database(
         matching,
         prepared,
         output / "reconstruction",
@@ -118,7 +124,32 @@ def run_pipeline(args):
         final_huber_delta=args.final_bae_huber_delta or args.bae_huber_delta,
         filter_error_type=args.filter_reproj_error_type,
         filter_error_threshold=args.filter_reproj_error_threshold,
+        export_downstream=not args.sky_enabled,
     )
+    sky_report = None
+    if args.sky_enabled:
+        from .export import export_downstream_dataset
+        from .sky import generate_prepared_sky_masks
+
+        sky_report = generate_prepared_sky_masks(
+            prepared,
+            output / "sky",
+            np.asarray(refinement_report["final_rig"]["back_from_rig"])[:3, :3],
+            model_dir=args.sky_model_dir,
+            da3_source_dir=args.sky_source_dir,
+            device=args.device,
+            eq_width=args.sky_erp_width,
+            process_res=args.sky_process_res,
+            threshold=args.sky_threshold,
+            capture_indices=sorted({image.frame_id - 1 for image in reconstruction.images.values()}),
+        )
+        refinement_report["downstream_dataset"] = export_downstream_dataset(
+            reconstruction, prepared, output / "reconstruction" / "downstream",
+            sky_dir=sky_report["view_masks"], sky_fingerprint=sky_report["fingerprint"],
+        )
+        (output / "reconstruction" / "refinement_report.json").write_text(
+            json.dumps(refinement_report, indent=2, default=str)
+        )
     summary = {
         "input_format": "dualfisheye",
         "input_type": args.dualfish_input_type,
@@ -134,6 +165,7 @@ def run_pipeline(args):
         "sift": sift_report,
         "loma": loma_report,
         "refinement": refinement_report,
+        "sky": sky_report,
         "seconds": time.time() - started,
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2, default=str))

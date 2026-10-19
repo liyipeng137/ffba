@@ -201,6 +201,17 @@ def validate(config):
         raise ValueError(
             "LoMa lite has no observation cap; set bae.max_observations to 0"
         )
+    if values["sky_enabled"]:
+        if not values["device"].startswith("cuda"):
+            raise ValueError("sky.enabled requires a CUDA runtime.device")
+        if not values["sky_model_dir"].strip():
+            raise ValueError("sky.model_dir must name a local DA3 model directory")
+        if values["sky_process_res"] <= 0:
+            raise ValueError("sky.process_res must be positive")
+        if not 0 <= values["sky_threshold"] <= 1:
+            raise ValueError("sky.threshold must be between 0 and 1")
+        if values["sky_erp_width"] < 16 or values["sky_erp_width"] % 2:
+            raise ValueError("sky.erp_width must be even and at least 16")
     if values["input_format"] == "dualfisheye":
         if values["dualfish_profile"] == "drone":
             if not values["dualfish_ground_camera"]:
@@ -350,6 +361,12 @@ FIELD_MAP = {
     "input.stage1_downscale_n": "stage1_downscale_n",
     "input.stage1_multiple": "stage1_multiple",
     "input.stage2_scale_factor": "stage2_scale_factor",
+    "sky.enabled": "sky_enabled",
+    "sky.model_dir": "sky_model_dir",
+    "sky.source_dir": "sky_source_dir",
+    "sky.process_res": "sky_process_res",
+    "sky.threshold": "sky_threshold",
+    "sky.erp_width": "sky_erp_width",
     "retrieval.long_side": "prior_dino_long_side",
     "retrieval.batch_size": "prior_dino_batch_size",
     "retrieval.alpha": "alpha",
@@ -428,6 +445,12 @@ FIELD_TYPES = {
     "input.stage1_downscale_n": "int",
     "input.stage1_multiple": "int",
     "input.stage2_scale_factor": "int",
+    "sky.enabled": "bool",
+    "sky.model_dir": "str",
+    "sky.source_dir": "str",
+    "sky.process_res": "int",
+    "sky.threshold": "float",
+    "sky.erp_width": "int",
     "retrieval.long_side": "int",
     "retrieval.batch_size": "int",
     "retrieval.alpha": "float",

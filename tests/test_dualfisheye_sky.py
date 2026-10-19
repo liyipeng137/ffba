@@ -2,7 +2,6 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from typing import ClassVar
 
 import cv2
 import numpy as np
@@ -11,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ffba.dualfisheye.geometry import FisheyeCalibration, build_projection_maps
+from ffba.dualfisheye import sky as sky_module
 from ffba.dualfisheye.sky import (
     _fitted_lens_rotation,
     _validate_prepared_binding,
@@ -19,7 +19,7 @@ from ffba.dualfisheye.sky import (
     detect_upright_sky,
     erp_mask_to_source,
     generate_sky_masks,
-    load_cloud_sky_helper,
+    generate_prepared_sky_masks,
     rotate_erp,
     source_mask_to_views,
     stitch_erp,
@@ -64,30 +64,10 @@ def test_sky_options_fail_before_loading_files_or_gpu(tmp_path):
     for kwargs in ({"eq_width": 31}, {"process_res": 0}, {"threshold": 2}, {"max_captures": -1}):
         with pytest.raises(ValueError):
             generate_sky_masks(tmp_path, tmp_path, tmp_path, **kwargs)
-    with pytest.raises(ValueError, match="sky helper is missing"):
-        load_cloud_sky_helper(tmp_path / "missing.py")
-
-
-def test_cloud_helper_is_imported_without_loading_models(tmp_path):
-    helper = tmp_path / "helper.py"
-    helper.write_text("\n".join(f"def {name}(*args): return None" for name in (
-        "_load_sky_model", "_detect_sky_mask", "_largest_sky_component",
-        "_sky_component_direction", "_rotation_between_vectors", "_rotate_equirect",
-    )))
-    assert callable(load_cloud_sky_helper(helper)._detect_sky_mask)
 
 
 def test_empty_sky_skips_second_detection_pass():
-    class Helper:
-        @staticmethod
-        def _detect_sky_mask(*_args):
-            return np.zeros((8, 16), np.uint8)
-
-        @staticmethod
-        def _largest_sky_component(_mask):
-            return None, None
-
-    mask, stats = detect_upright_sky(Helper, None, np.zeros((8, 16, 3), np.uint8))
+    mask, stats = detect_upright_sky(lambda image: np.zeros(image.shape[:2], np.uint8), np.zeros((8, 16, 3), np.uint8))
     assert not stats["upright_second_pass"]
     assert not mask.any()
 
@@ -115,35 +95,24 @@ def test_known_erp_rotations_and_mask_roundtrips_preserve_pixel_centers():
 
 
 def test_upright_pass_restores_erp_coordinates_without_pixel_shift():
-    class Helper:
-        calls: ClassVar[list] = []
+    class Segmenter:
+        def __init__(self):
+            self.calls = []
 
-        @classmethod
-        def _detect_sky_mask(cls, _model, image, *_args):
-            cls.calls.append(image.copy())
+        def __call__(self, image):
+            self.calls.append(image.copy())
             mask = np.zeros((8, 16), np.uint8)
-            mask[4:] = 255 if len(cls.calls) == 1 else 0
-            mask[:4] = 0 if len(cls.calls) == 1 else 255
+            mask[4:] = 255 if len(self.calls) == 1 else 0
+            mask[:4] = 0 if len(self.calls) == 1 else 255
             return mask
 
-        @staticmethod
-        def _largest_sky_component(mask):
-            return mask.astype(bool), (8, 6)
-
-        @staticmethod
-        def _sky_component_direction(_component):
-            return np.array([0, -1, 0])
-
-        @staticmethod
-        def _rotation_between_vectors(_source, _destination):
-            return np.diag([-1, -1, 1])
-
     image = np.arange(8 * 16 * 3, dtype=np.uint16).astype(np.uint8).reshape(8, 16, 3)
-    mask, stats = detect_upright_sky(Helper, None, image)
+    segmenter = Segmenter()
+    mask, stats = detect_upright_sky(segmenter, image)
     assert stats["upright_second_pass"]
-    assert len(Helper.calls) == 2
-    np.testing.assert_array_equal(Helper.calls[0], image)
-    np.testing.assert_array_equal(Helper.calls[1], image[::-1, ::-1])
+    assert len(segmenter.calls) == 2
+    np.testing.assert_array_equal(segmenter.calls[0], image)
+    np.testing.assert_array_equal(segmenter.calls[1], image[::-1, ::-1])
     np.testing.assert_array_equal(mask[:4], 0)
     np.testing.assert_array_equal(mask[4:], 255)
 
@@ -224,3 +193,175 @@ def test_final_rig_rotation_is_read_from_synchronized_center_poses(tmp_path):
     scene.write_binary(str(model))
     actual = _fitted_lens_rotation(tmp_path, {"images": records, "model_path": "sparse/0"})
     np.testing.assert_allclose(actual, back[:3, :3], atol=1e-10)
+
+
+@pytest.fixture
+def prepared_sky_fixture(tmp_path, monkeypatch):
+    from ffba.dualfisheye.preparation import prepare_dataset
+
+    raw, prepared, output = tmp_path / "raw", tmp_path / "prepared", tmp_path / "sky"
+    for lens, color in ((1, (10, 20, 200)), (2, (50, 210, 90))):
+        directory = raw / f"camera{lens}"
+        directory.mkdir(parents=True)
+        for capture in range(2):
+            assert cv2.imwrite(str(directory / f"capture_{capture}.png"), np.full((65, 65, 3), color, np.uint8))
+    calibration = FisheyeCalibration(65, 65, 32, 32, 30, 200)
+    manifest = prepare_dataset(raw, prepared, size=32, calibrations=[calibration] * 2)
+
+    class FakeSegmenter:
+        instances = []
+
+        def __init__(self, model_dir, source_dir="", device="cuda", process_res=960, threshold=0.5):
+            self.configuration = {"model_dir": str(model_dir), "source_dir": str(source_dir), "device": device,
+                                  "process_res": process_res, "threshold": threshold}
+            self.calls, self.closed = [], False
+            self.instances.append(self)
+
+        def model_identity(self):
+            return {"weights": "fake-version-a"}
+
+        def __call__(self, image):
+            self.calls.append(image.copy())
+            mask = np.zeros(image.shape[:2], np.uint8)
+            mask[:image.shape[0] // 2] = 255
+            return mask
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(sky_module, "DA3SkySegmenter", FakeSegmenter)
+    return prepared, output, manifest, FakeSegmenter, calibration
+
+
+def test_native_sky_preserves_paths_rgb_geometry_and_existing_feature_masks(prepared_sky_fixture):
+    prepared, output, manifest, segmenter_class, calibration = prepared_sky_fixture
+    original_valid = {record["mask_path"]: (prepared / record["mask_path"]).read_bytes() for record in manifest["images"]}
+    report = generate_prepared_sky_masks(prepared, output, np.diag([-1, 1, -1]), eq_width=64, device="cpu")
+    assert report["status"] == "complete" and report["num_view_masks_validated"] == 20
+    assert report["num_inferred_captures"] == 2 and report["num_cached_captures"] == 0
+    segmenter = segmenter_class.instances[0]
+    assert len(segmenter.calls) == 2 and segmenter.closed
+    np.testing.assert_array_equal(segmenter.calls[0][16, 32], [200, 20, 10])
+    root = Path(report["view_masks"])
+    assert len(list(root.rglob("*.png"))) == 20
+    maps = build_projection_maps(calibration, 32, 110)
+    for record in manifest["images"]:
+        path = root / Path(record["image_name"]).with_suffix(".png")
+        mask = cv2.imread(str(path), 0)
+        assert mask.shape == (32, 32) and set(np.unique(mask)) <= {0, 255}
+        assert not np.any((mask > 127) & ~maps[record["view_name"]][2])
+        assert (prepared / record["mask_path"]).read_bytes() == original_valid[record["mask_path"]]
+    assert (root / "camera1/center/capture_000000.png").is_file()
+    assert (root / "camera2/center/capture_000000.png").is_file()
+    center = cv2.imread(str(root / "camera1/center/capture_000000.png"), 0)
+    assert center[8, 16] == 255 and center[24, 16] == 0
+    assert Path(report["preview"]).is_file()
+
+
+def test_native_sky_cache_skips_inference_and_inverse_maps_and_repairs_corrupt_capture(prepared_sky_fixture, monkeypatch):
+    prepared, output, _, segmenter_class, _ = prepared_sky_fixture
+    rotation = np.diag([-1, 1, -1])
+    first = generate_prepared_sky_masks(prepared, output, rotation, eq_width=64)
+    mask = Path(first["view_masks"]) / "camera1/center/capture_000000.png"
+    original = mask.read_bytes()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Fully cached sky masks must not build expensive inverse/ERP maps")
+
+    with monkeypatch.context() as context:
+        context.setattr(sky_module, "build_source_erp_maps", forbidden)
+        context.setattr(sky_module, "build_erp_maps", forbidden)
+        context.setattr(sky_module, "build_projection_maps", forbidden)
+        cached = generate_prepared_sky_masks(prepared, output, rotation, eq_width=64)
+    assert cached["num_cached_captures"] == 2 and not segmenter_class.instances[-1].calls
+    mask.write_bytes(b"truncated output")
+    repaired = generate_prepared_sky_masks(prepared, output, rotation, eq_width=64)
+    assert repaired["num_cached_captures"] == 1 and repaired["num_inferred_captures"] == 1
+    assert len(segmenter_class.instances[-1].calls) == 1 and mask.read_bytes() == original
+
+
+def test_native_sky_subset_can_extend_without_repeating_captures(prepared_sky_fixture):
+    prepared, output, _, segmenter_class, _ = prepared_sky_fixture
+    first = generate_prepared_sky_masks(prepared, output, np.diag([-1, 1, -1]), eq_width=64, capture_indices=[1])
+    assert first["status"] == "sample_complete" and first["capture_indices"] == [1]
+    complete = generate_prepared_sky_masks(prepared, output, np.diag([-1, 1, -1]), eq_width=64)
+    assert complete["fingerprint"] == first["fingerprint"]
+    assert complete["num_cached_captures"] == complete["num_inferred_captures"] == 1
+    assert [len(instance.calls) for instance in segmenter_class.instances] == [1, 1]
+
+
+@pytest.mark.parametrize("change", ["threshold", "rotation", "prepared", "model"])
+def test_native_sky_cache_binds_model_options_rotation_and_preparation(prepared_sky_fixture, change, monkeypatch):
+    prepared, output, manifest, segmenter_class, _ = prepared_sky_fixture
+    rotation = np.diag([-1, 1, -1])
+    generate_prepared_sky_masks(prepared, output, rotation, eq_width=64)
+    options = {"eq_width": 64}
+    if change == "threshold":
+        options["threshold"] = 0.6
+    elif change == "rotation":
+        rotation = np.diag([1, -1, -1])
+    elif change == "prepared":
+        manifest["fingerprint"] = "different-source-calibration"
+        (prepared / "prepared_manifest.json").write_text(json.dumps(manifest))
+    else:
+        monkeypatch.setattr(segmenter_class, "model_identity", lambda self: {"weights": "fake-version-b"})
+    with pytest.raises(ValueError, match="Sky configuration changed"):
+        generate_prepared_sky_masks(prepared, output, rotation, **options)
+    assert not segmenter_class.instances[-1].calls
+
+
+def test_native_sky_checks_changed_source_even_when_masks_are_cached(prepared_sky_fixture):
+    prepared, output, manifest, segmenter_class, _ = prepared_sky_fixture
+    generate_prepared_sky_masks(prepared, output, np.diag([-1, 1, -1]), eq_width=64)
+    source = Path(manifest["captures"][0]["source_paths"][0])
+    source.write_bytes(source.read_bytes() + b"changed source")
+    with pytest.raises(ValueError, match="Source image changed since preparation"):
+        generate_prepared_sky_masks(prepared, output, np.diag([-1, 1, -1]), eq_width=64)
+    assert not segmenter_class.instances[-1].calls and segmenter_class.instances[-1].closed
+
+
+def test_native_sky_closes_backend_on_inference_failure(prepared_sky_fixture, monkeypatch):
+    prepared, output, _, segmenter_class, _ = prepared_sky_fixture
+
+    def failed(_self, _image):
+        raise RuntimeError("synthetic inference failure")
+
+    monkeypatch.setattr(segmenter_class, "__call__", failed)
+    with pytest.raises(RuntimeError, match="synthetic inference failure"):
+        generate_prepared_sky_masks(prepared, output, np.diag([-1, 1, -1]), eq_width=64)
+    assert segmenter_class.instances[-1].closed
+
+
+@pytest.mark.parametrize("name", ["../escape.jpg", "/absolute.jpg", "camera1/center/capture_000000.png"])
+def test_native_sky_rejects_unsafe_or_colliding_mask_names_before_backend(prepared_sky_fixture, name):
+    prepared, output, manifest, segmenter_class, _ = prepared_sky_fixture
+    manifest["images"][1]["image_name"] = name
+    (prepared / "prepared_manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Unsafe|collide"):
+        generate_prepared_sky_masks(prepared, output, np.diag([-1, 1, -1]), eq_width=64)
+    assert not segmenter_class.instances
+
+
+def test_native_sky_rejects_unknown_capture_before_constructing_backend(prepared_sky_fixture):
+    prepared, output, _, segmenter_class, _ = prepared_sky_fixture
+    with pytest.raises(ValueError, match="existing prepared captures"):
+        generate_prepared_sky_masks(prepared, output, np.diag([-1, 1, -1]), capture_indices=[9])
+    assert segmenter_class.instances == []
+
+
+def test_converted_sky_wrapper_reuses_native_masks_and_ignores_cloud_helper(prepared_sky_fixture, monkeypatch, tmp_path):
+    prepared, output, manifest, segmenter_class, _ = prepared_sky_fixture
+    sfm = tmp_path / "converted"
+    sfm.mkdir()
+    records = [{**record, "image_name": f"frame_{index:06d}.jpg"} for index, record in enumerate(manifest["images"])]
+    conversion = {"prepared_fingerprint": manifest["fingerprint"], "source_identity_sha256": "converted-a", "images": records}
+    (sfm / "conversion_manifest.json").write_text(json.dumps(conversion))
+    monkeypatch.setattr(sky_module, "_fitted_lens_rotation", lambda *_args: np.diag([-1, 1, -1]))
+    with pytest.warns(DeprecationWarning, match="ignored"):
+        report = generate_sky_masks(prepared, sfm, output, helper_path=tmp_path / "nonexistent_cloud.py", eq_width=64)
+    assert len(list((sfm / "skymasks").glob("*.png"))) == 20
+    native = Path(report["native_view_masks"])
+    for index, record in enumerate(manifest["images"]):
+        assert (sfm / f"skymasks/frame_{index:06d}.png").read_bytes() == (native / Path(record["image_name"]).with_suffix(".png")).read_bytes()
+    generate_sky_masks(prepared, sfm, output, eq_width=64)
+    assert not segmenter_class.instances[-1].calls

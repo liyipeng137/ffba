@@ -36,6 +36,13 @@ dualfisheye:
   loma_side_budget: 512
   optimize_extrinsics: true
   bae_matrix_free_normal: false # Avoid materializing J^T J; preserves all observations and FP64.
+sky:
+  enabled: false # Export semantic sky masks for downstream depth processing.
+  model_dir: /data/models/depth-anything/DA3NESTED-GIANT-LARGE-1.1
+  source_dir: "" # Optional DA3 src directory; empty uses the installed depth-anything-3 package.
+  process_res: 960
+  threshold: 0.5
+  erp_width: 2048 # Dual-fisheye only: temporary panorama width before sky detection.
 retrieval:
   long_side: 512
   batch_size: 16

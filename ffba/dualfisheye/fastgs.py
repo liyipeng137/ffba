@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .export import validate_downstream_dataset
+from .export import _sha256, _validate_sky_mask, validate_downstream_dataset
 from .geometry import VIEW_NAMES
 
 
@@ -62,21 +62,35 @@ def convert_downstream_for_fastgs(input_dir, output_dir, file_mode="copy"):
             "image_path": f"images/{name}",
             "mask_path": f"masks/{stem}.png",
         })
+        if "sky_mask_path" in record:
+            records[-1].update({
+                "source_sky_mask_path": record["sky_mask_path"],
+                "sky_mask_path": f"skymasks/{stem}.png",
+            })
 
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}_", dir=output.parent))
     try:
         (staging / "images").mkdir()
         (staging / "masks").mkdir()
+        if "sky_masks" in manifest:
+            (staging / "skymasks").mkdir()
         for record in records:
             reconstruction.images[record["image_id"]].name = record["image_name"]
-            for key in ("image_path", "mask_path"):
+            keys = ["image_path", "mask_path"]
+            if "sky_mask_path" in record:
+                keys.append("sky_mask_path")
+            for key in keys:
                 source_file = source / record[f"source_{key}"]
                 target = staging / record[key]
                 if file_mode == "copy":
                     shutil.copy2(source_file, target)
                 else:
                     os.link(source_file, target)
+                if key == "sky_mask_path":
+                    _validate_sky_mask(target, (record["height"], record["width"]))
+                    if _sha256(target) != record["sky_mask_path_sha256"]:
+                        raise ValueError(f"Converted sky mask checksum disagrees with source: {target}")
         model_dir = staging / "sparse" / "0"
         model_dir.mkdir(parents=True)
         reconstruction.write_binary(str(model_dir))
@@ -97,6 +111,8 @@ def convert_downstream_for_fastgs(input_dir, output_dir, file_mode="copy"):
             "sky_masks": "Not supplied; feature-valid masks do not encode sky semantics",
             "images": records,
         }
+        if "sky_masks" in manifest:
+            report["sky_masks"] = {**manifest["sky_masks"], "directory": "skymasks"}
         (staging / "conversion_manifest.json").write_text(json.dumps(report, indent=2))
         staging.rename(output)
     except Exception:

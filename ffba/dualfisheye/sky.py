@@ -1,18 +1,20 @@
-"""Reuse CloudInstaProcess DA3 sky detection with the prepared source geometry.
+"""DA3 semantic sky masks projected through the exact prepared source geometry.
 
 Sky masks are semantic masks (white means sky). They are deliberately separate
 from the white-is-valid feature and training masks.
 """
 
 import hashlib
-import importlib.util
 import json
-import sys
+import shutil
 import time
+import warnings
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+from ffba.sky import DA3SkySegmenter, DEFAULT_SKY_MODEL
 
 from .geometry import (
     VIEW_NAMES,
@@ -22,31 +24,7 @@ from .geometry import (
     source_pixels_to_rays,
 )
 
-DEFAULT_HELPER = Path(
-    "/kiri/CloudInstaProcess/training/thirdparty/pano-capturer-remover/"
-    "remove_capturer_dual_fisheye.py"
-)
-DEFAULT_DA3_SOURCE = DEFAULT_HELPER.parent.parent / "Depth-Anything-3" / "src"
-DEFAULT_SKY_MODEL = Path("/data/models/depth-anything/DA3NESTED-GIANT-LARGE-1.1")
-
-
-def load_cloud_sky_helper(path=DEFAULT_HELPER):
-    """Import the existing helpers without running their portrait pipeline."""
-    path = Path(path).resolve()
-    if not path.is_file():
-        raise ValueError(f"CloudInstaProcess sky helper is missing: {path}")
-    name = "_ffba_cloud_dualfisheye_sky"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module  # dataclasses resolve the defining module here.
-    spec.loader.exec_module(module)
-    for function in (
-        "_load_sky_model", "_detect_sky_mask", "_largest_sky_component",
-        "_sky_component_direction", "_rotation_between_vectors",
-    ):
-        if not callable(getattr(module, function, None)):
-            raise TypeError(f"CloudInstaProcess helper lacks {function}: {path}")
-    return module
+DEFAULT_DA3_SOURCE = ""
 
 
 def _erp_rays(width, height):
@@ -165,10 +143,52 @@ def rotate_erp(image, source_to_destination, interpolation):
     return cv2.remap(image, u.astype(np.float32), v.astype(np.float32), interpolation, borderMode=cv2.BORDER_WRAP)
 
 
-def detect_upright_sky(helper, model, image, process_res=960, threshold=0.5):
-    """Follow the existing CloudInstaProcess optional second upright pass."""
-    rough = helper._detect_sky_mask(model, image, process_res, threshold)
-    component, centroid = helper._largest_sky_component(rough)
+def _largest_sky_component(mask):
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        (mask > 127).astype(np.uint8), connectivity=8)
+    if count == 1:
+        return None, None
+    label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return labels == label, tuple(float(value) for value in centroids[label])
+
+
+def _sky_component_direction(component):
+    rays = _erp_rays(component.shape[1], component.shape[0])
+    rays[..., 1] *= -1  # Uprighting rotations use X-right/Y-up coordinates.
+    direction = rays[component].mean(axis=0)
+    norm = np.linalg.norm(direction)
+    return direction / norm if np.isfinite(norm) and norm > 1e-8 else None
+
+
+def _rotation_between_vectors(source, destination):
+    source = np.asarray(source, dtype=float) / np.linalg.norm(source)
+    destination = np.asarray(destination, dtype=float) / np.linalg.norm(destination)
+    cross = np.cross(source, destination)
+    sine = np.linalg.norm(cross)
+    cosine = float(np.clip(source @ destination, -1, 1))
+    if sine < 1e-8:
+        if cosine > 0:
+            return np.eye(3)
+        basis = np.array([1., 0., 0.]) if abs(source[0]) <= 0.9 else np.array([0., 1., 0.])
+        axis = np.cross(source, basis)
+        axis /= np.linalg.norm(axis)
+        return 2 * np.outer(axis, axis) - np.eye(3)
+    axis = cross / sine
+    x, y, z = axis
+    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    return np.eye(3) + skew * sine + (skew @ skew) * (1 - cosine)
+
+
+def _validate_mask(mask, shape):
+    if mask is None or mask.shape != tuple(shape) or mask.dtype != np.uint8 or not np.isin(mask, [0, 255]).all():
+        raise ValueError("DA3 returned invalid sky-mask dimensions, dtype or values")
+
+
+def detect_upright_sky(segmenter, image):
+    """Detect ERP sky, optionally rotate its main component up and detect again."""
+    rough = segmenter(image)
+    _validate_mask(rough, image.shape[:2])
+    component, centroid = _largest_sky_component(rough)
     already_upright = (
         component is not None
         and np.array_equal(component, rough.astype(bool))
@@ -176,10 +196,14 @@ def detect_upright_sky(helper, model, image, process_res=960, threshold=0.5):
     )
     if component is None or already_upright:
         return rough, {"upright_second_pass": False, "rough_sky_fraction": float((rough > 127).mean())}
-    direction = helper._sky_component_direction(component)
-    rotation = helper._rotation_between_vectors(direction, np.array([0.0, 1.0, 0.0]))
+    direction = _sky_component_direction(component)
+    if direction is None:
+        return rough, {"upright_second_pass": False, "rough_sky_fraction": float((rough > 127).mean()),
+                       "upright_skipped_reason": "sky component has no stable spherical direction"}
+    rotation = _rotation_between_vectors(direction, np.array([0.0, 1.0, 0.0]))
     upright = rotate_erp(image, rotation, cv2.INTER_LINEAR)
-    refined = helper._detect_sky_mask(model, upright, process_res, threshold)
+    refined = segmenter(upright)
+    _validate_mask(refined, image.shape[:2])
     final = rotate_erp(refined, rotation.T, cv2.INTER_NEAREST)
     return final, {"upright_second_pass": True, "rough_sky_fraction": float((rough > 127).mean())}
 
@@ -255,7 +279,11 @@ def _fitted_lens_rotation(sfm, conversion):
     centers = {}
     for record in conversion["images"]:
         if record["view_name"] == "center":
+            if record["image_id"] not in reconstruction.images:
+                raise ValueError("Converted image identity disagrees with final rig model")
             image = reconstruction.images[record["image_id"]]
+            if image.name != record["image_name"]:
+                raise ValueError("Converted image identity disagrees with final rig model")
             centers[record["capture_index"], record["lens_index"]] = image.cam_from_world().rotation.matrix()
     rotations = []
     for capture in sorted({key[0] for key in centers}):
@@ -267,24 +295,58 @@ def _fitted_lens_rotation(sfm, conversion):
     return _back_rotation(1, rotations[0])
 
 
-def _preview(records, sfm, sky_root, output):
-    if not records:
+def _relative_mask_path(image_name):
+    relative = Path(image_name)
+    if relative.is_absolute() or ".." in relative.parts or not relative.name:
+        raise ValueError(f"Unsafe prepared image name: {image_name}")
+    return relative.with_suffix(".png")
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _artifact(path, output, shape):
+    return {"path": path.relative_to(output).as_posix(), "sha256": _sha256(path), "shape": list(shape)}
+
+
+def _cached_capture(cache, output, expected, fingerprint):
+    if not cache.is_file():
         return None
-    capture_ids = sorted({r["capture_index"] for r in records})
+    try:
+        stats = json.loads(cache.read_text())
+        artifacts = {record["path"]: record for record in stats["artifacts"]}
+        if stats["fingerprint"] != fingerprint or len(artifacts) != len(expected):
+            return None
+        for path, shape in expected:
+            record = artifacts.get(path.relative_to(output).as_posix())
+            if (record is None or record["shape"] != list(shape) or not path.is_file()
+                    or record["sha256"] != _sha256(path)):
+                return None
+        return stats
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+
+
+def _preview(records, prepared, sky_root, output):
     rows = []
-    selected_captures = np.linspace(0, len(capture_ids) - 1, min(10, len(capture_ids)), dtype=int)
-    for row_index, capture_offset in enumerate(selected_captures):
-        capture = capture_ids[capture_offset]
-        lens = row_index % 2
-        view = VIEW_NAMES[row_index % len(VIEW_NAMES)]
-        record = next(r for r in records if (r["capture_index"], r["lens_index"], r["view_name"]) == (capture, lens, view))
-        image = cv2.imread(str(sfm / record["image_path"]))
-        mask = cv2.imread(str(sky_root / (Path(record["image_name"]).stem + ".png")), 0)
+    for index in np.linspace(0, len(records) - 1, min(10, len(records)), dtype=int):
+        record = records[index]
+        image = cv2.imread(str(prepared / record["path"]))
+        path = sky_root / _relative_mask_path(record["image_name"])
+        mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if image is None or mask is None or image.shape[:2] != mask.shape:
+            raise ValueError(f"Missing prepared image/sky mask for preview: {record['image_name']}")
         overlay = image.copy()
-        sky = mask > 127
-        overlay[sky] = (image[sky] * 0.5 + np.array([255, 100, 0]) * 0.5).astype(np.uint8)
-        row = np.concatenate([cv2.resize(image, (384, 384)), cv2.resize(overlay, (384, 384))], axis=1)
-        cv2.putText(row, f"capture {capture} / cam {lens + 1} / {view}", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
+        selected = mask > 127
+        overlay[selected] = (image[selected] * 0.5 + np.array([255, 100, 0]) * 0.5).astype(np.uint8)
+        row = np.concatenate([cv2.resize(image, (320, 320)), cv2.resize(overlay, (320, 320))], axis=1)
+        cv2.putText(row, f"capture {record['capture_index']} / cam {record['lens_index'] + 1} / {record['view_name']}",
+                    (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
         rows.append(row)
     path = output / "sky_preview.jpg"
     if not cv2.imwrite(str(path), np.concatenate(rows, axis=0)):
@@ -292,141 +354,201 @@ def _preview(records, sfm, sky_root, output):
     return str(path)
 
 
-def generate_sky_masks(
-    prepared_dir, sfm_dir, output_dir, *, helper_path=DEFAULT_HELPER,
-    da3_source_dir=DEFAULT_DA3_SOURCE, model_dir=DEFAULT_SKY_MODEL,
-    eq_width=2048, process_res=960, threshold=0.5, max_captures=0,
+def generate_prepared_sky_masks(
+    prepared_dir, output_dir, back_from_front_rotation, *, model_dir=DEFAULT_SKY_MODEL,
+    da3_source_dir="", device="cuda", eq_width=2048, process_res=960, threshold=0.5,
+    capture_indices=None,
 ):
-    """Create native source masks and flat semantic masks consumed by MoGe.
+    """Create semantic sky masks without requiring a downstream conversion.
 
-    The fitted shared relative lens rotation is used for temporary ERP stitching.
-    Projection within either physical lens uses its exact prepared calibration.
-    Existing feature/training masks and COLMAP geometry are never edited.
+    Mask paths preserve the complete prepared image hierarchy. Each synchronized
+    pair is inferred once as an ERP (with at most one upright second pass), then
+    projected back through the exact source models to all ten formal views.
     """
-    validate_sky_options(eq_width, process_res, threshold, max_captures)
-    prepared, sfm, output = (Path(p).resolve() for p in (prepared_dir, sfm_dir, output_dir))
+    validate_sky_options(eq_width, process_res, threshold, 0)
+    rotation = _back_rotation(1, back_from_front_rotation)
+    prepared, output = Path(prepared_dir).resolve(), Path(output_dir).resolve()
     prepared_bytes = (prepared / "prepared_manifest.json").read_bytes()
     manifest = json.loads(prepared_bytes)
-    conversion = json.loads((sfm / "conversion_manifest.json").read_text())
-    calibrations = [calibration_from_dict(c) for c in manifest["source_calibrations"]]
+    calibrations = [calibration_from_dict(value) for value in manifest["source_calibrations"]]
     if len(calibrations) != 2:
         raise ValueError("Prepared dataset must contain two physical lenses")
-    prepared_keys = {(r["capture_index"], r["lens_index"], r["view_name"]) for r in manifest["images"]}
-    converted_keys = {(r["capture_index"], r["lens_index"], r["view_name"]) for r in conversion["images"]}
-    if not converted_keys <= prepared_keys or len(converted_keys) != len(conversion["images"]):
-        raise ValueError("Converted image identities do not match prepared views")
-    _validate_prepared_binding(prepared, manifest, conversion)
-    back_rotation = _fitted_lens_rotation(sfm, conversion)
-    helper_path, model_dir = Path(helper_path).resolve(), Path(model_dir).resolve()
-    helper = load_cloud_sky_helper(helper_path)
-    weights = model_dir / "model.safetensors"
-    weights_stat = weights.stat()
+    by_capture = {int(record["capture_index"]): record for record in manifest["captures"]}
+    selected = sorted(by_capture) if capture_indices is None else sorted(set(map(int, capture_indices)))
+    if not selected or not set(selected) <= set(by_capture):
+        raise ValueError("Sky capture_indices must select existing prepared captures")
+    records = [record for record in manifest["images"] if record["capture_index"] in selected]
+    keys = {(record["capture_index"], record["lens_index"], record["view_name"]) for record in records}
+    expected_keys = {(capture, lens, view) for capture in selected for lens in (0, 1) for view in VIEW_NAMES}
+    if keys != expected_keys or len(keys) != len(records):
+        raise ValueError("Sky export requires exactly ten distinct prepared views per selected capture")
+    relative_paths = [_relative_mask_path(record["image_name"]) for record in records]
+    if len(set(relative_paths)) != len(relative_paths):
+        raise ValueError("Prepared image names collide after changing the sky-mask suffix")
+    segmenter = DA3SkySegmenter(model_dir, source_dir=da3_source_dir, device=device,
+                               process_res=process_res, threshold=threshold)
     config = {
-        "adapter_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "protocol": "prepared_erp_sky_v2", "adapter_sha256": _sha256(Path(__file__)),
         "prepared_manifest_sha256": hashlib.sha256(prepared_bytes).hexdigest(),
-        "conversion_source_identity_sha256": conversion["source_identity_sha256"],
-        "helper_path": str(helper_path),
-        "helper_sha256": hashlib.sha256(helper_path.read_bytes()).hexdigest(),
-        "da3_source_dir": str(Path(da3_source_dir).resolve()),
-        "model_dir": str(model_dir),
-        "model_config_sha256": hashlib.sha256((model_dir / "config.json").read_bytes()).hexdigest(),
-        "weights_size": weights_stat.st_size, "weights_mtime_ns": weights_stat.st_mtime_ns,
-        "eq_width": eq_width, "process_res": process_res, "threshold": threshold,
-        "fitted_back_from_front_rotation": back_rotation.tolist(),
+        "prepared_fingerprint": manifest["fingerprint"], "segmenter": segmenter.configuration,
+        "model_identity": segmenter.model_identity(), "eq_width": eq_width,
+        "back_from_front_rotation": rotation.tolist(),
     }
     fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     output.mkdir(parents=True, exist_ok=True)
     identity_path = output / "sky_configuration.json"
+    sky_root = output / "skymasks"
     if identity_path.exists():
         if json.loads(identity_path.read_text())["fingerprint"] != fingerprint:
-            raise ValueError("Sky configuration changed; use a new output_dir and empty sfm/skymasks")
-    elif (sfm / "skymasks").exists():
-        raise ValueError("Existing sfm/skymasks lacks matching sky_configuration.json; use a new output")
+            raise ValueError("Sky configuration changed; use a new output_dir")
+    elif any(output.iterdir()):
+        raise ValueError("Existing sky output lacks sky_configuration.json; use a new output_dir")
     _write_json(identity_path, {"fingerprint": fingerprint, "configuration": config})
-    captures = sorted(manifest["captures"], key=lambda c: c["capture_index"])
-    if max_captures and len(captures) > max_captures:
-        selected = np.linspace(0, len(captures) - 1, max_captures, dtype=int)
-        captures = [captures[index] for index in selected]
-    selected_ids = {c["capture_index"] for c in captures}
-    records = [r for r in conversion["images"] if r["capture_index"] in selected_ids]
-    if len(records) != 10 * len(captures):
-        raise ValueError("Sky export requires all ten converted views per selected capture")
-    print(f"[SKY] {len(captures)} paired captures, {len(records)} views; exact prepared source models", flush=True)
-    started = time.monotonic()
-    erp_maps = build_erp_maps(calibrations, eq_width, back_rotation)
-    source_maps = [build_source_erp_maps(c, lens, eq_width, back_from_front_rotation=back_rotation) for lens, c in enumerate(calibrations)]
-    view_maps = [build_projection_maps(c, manifest["work_size"], manifest["work_fov_degrees"]) for c in calibrations]
-    sky_root = sfm / "skymasks"
     sky_root.mkdir(parents=True, exist_ok=True)
-    model = None
-    capture_stats = []
-    for index, capture in enumerate(captures):
-        capture_id = capture["capture_index"]
-        cache = output / f"capture_{capture_id:06d}.json"
-        capture_records = [r for r in records if r["capture_index"] == capture_id]
-        paths = [output / "source_skymasks" / f"camera{lens + 1}" / f"capture_{capture_id:06d}.png" for lens in (0, 1)]
-        targets = [sky_root / (Path(r["image_name"]).stem + ".png") for r in capture_records]
-        if cache.exists() and all(p.is_file() for p in (*paths, *targets)):
-            stats = json.loads(cache.read_text())
-            if stats["fingerprint"] == fingerprint:
+    print(f"[SKY] {len(selected)} paired captures, {len(records)} views; native prepared geometry", flush=True)
+    started = time.monotonic()
+    source_shapes = [(calibration.height, calibration.width) for calibration in calibrations]
+    view_shape = (manifest["work_size"],) * 2
+    source_stats = {str(path): (size, modified) for path, size, modified
+                    in manifest.get("configuration", {}).get("source_files", [])}
+    erp_maps = source_maps = view_maps = None
+    capture_stats, cache_hits = [], 0
+    try:
+        for index, capture_id in enumerate(selected):
+            capture = by_capture[capture_id]
+            # Preparation owns immutable source pixels. Check cheap file stats
+            # even on a cache hit, without decoding native-resolution images.
+            for source in capture["source_paths"]:
+                path = Path(source)
+                if str(path) in source_stats and (not path.is_file() or
+                        (path.stat().st_size, path.stat().st_mtime_ns) != source_stats[str(path)]):
+                    raise ValueError(f"Source image changed since preparation: {path}")
+            capture_records = [record for record in records if record["capture_index"] == capture_id]
+            source_paths = [output / "source_skymasks" / f"camera{lens + 1}" / f"capture_{capture_id:06d}.png"
+                            for lens in (0, 1)]
+            targets = [sky_root / _relative_mask_path(record["image_name"]) for record in capture_records]
+            cache = output / f"capture_{capture_id:06d}.json"
+            expected = list(zip(source_paths, source_shapes, strict=True)) + [(path, view_shape) for path in targets]
+            stats = _cached_capture(cache, output, expected, fingerprint)
+            if stats is not None:
+                cache_hits += 1
                 capture_stats.append(stats)
-                print(f"[SKY] {index + 1}/{len(captures)} capture {capture_id}: cached", flush=True)
+                print(f"[SKY] {index + 1}/{len(selected)} capture {capture_id}: cached", flush=True)
                 continue
-        images = []
-        for source_path, calibration in zip(capture["source_paths"], calibrations, strict=True):
-            image = cv2.imread(source_path)
-            if image is None or image.shape[:2] != (calibration.height, calibration.width):
-                raise ValueError(f"Source image missing or has changed dimensions: {source_path}")
-            images.append(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-        if model is None:
-            model = helper._load_sky_model(da3_source_dir, model_dir)
-        erp = stitch_erp(images, erp_maps)
-        mask, detection_stats = detect_upright_sky(helper, model, erp, process_res, threshold)
-        if mask.shape != erp.shape[:2] or not np.isin(mask, [0, 255]).all():
-            raise ValueError("CloudInstaProcess returned an invalid ERP sky mask")
-        stats = {"fingerprint": fingerprint, "capture_index": capture_id, **detection_stats, "final_erp_sky_fraction": float((mask > 127).mean()), "source_sky_fractions": [], "views": []}
-        for lens in (0, 1):
-            source_mask = erp_mask_to_source(mask, source_maps[lens])
-            _write_mask(paths[lens], source_mask)
-            stats["source_sky_fractions"].append(float((source_mask > 127).mean()))
-            views = source_mask_to_views(source_mask, view_maps[lens])
-            for record in capture_records:
-                if record["lens_index"] != lens:
-                    continue
-                sky = views[record["view_name"]]
-                name = Path(record["image_name"]).stem + ".png"
-                _write_mask(sky_root / name, sky)
-                stats["views"].append({"image_name": record["image_name"], "sky_fraction": float((sky > 127).mean())})
-        _write_json(cache, stats)
-        capture_stats.append(stats)
-        print(f"[SKY] {index + 1}/{len(captures)} capture {capture_id}: ERP sky {stats['final_erp_sky_fraction']:.1%}, second pass {stats['upright_second_pass']}", flush=True)
-    del model
-    validated = 0
-    for record in records:
-        path = sky_root / (Path(record["image_name"]).stem + ".png")
-        mask = cv2.imread(str(path), 0)
-        projection_valid = view_maps[record["lens_index"]][record["view_name"]][2]
-        if mask is None or mask.shape != projection_valid.shape or not np.isin(mask, [0, 255]).all():
-            raise ValueError(f"Invalid sky-mask dimensions or values: {path}")
-        if np.any((mask > 127) & ~projection_valid):
-            raise ValueError(f"Sky marked outside the source projection support: {path}")
-        validated += 1
-    preview = _preview(records, sfm, sky_root, output)
-    fractions = [v["sky_fraction"] for c in capture_stats for v in c["views"]]
+            if erp_maps is None:
+                erp_maps = build_erp_maps(calibrations, eq_width, rotation)
+                source_maps = [build_source_erp_maps(calibration, lens, eq_width, back_from_front_rotation=rotation)
+                               for lens, calibration in enumerate(calibrations)]
+                view_maps = [build_projection_maps(calibration, manifest["work_size"], manifest["work_fov_degrees"])
+                             for calibration in calibrations]
+            images = []
+            for source, shape in zip(capture["source_paths"], source_shapes, strict=True):
+                path = Path(source)
+                image = cv2.imread(str(path))
+                if image is None or image.shape[:2] != shape:
+                    raise ValueError(f"Source image missing or has changed dimensions: {path}")
+                images.append(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+            erp = stitch_erp(images, erp_maps)
+            mask, detection_stats = detect_upright_sky(segmenter, erp)
+            stats = {"fingerprint": fingerprint, "capture_index": capture_id, **detection_stats,
+                     "final_erp_sky_fraction": float((mask > 127).mean()), "source_sky_fractions": [], "views": []}
+            for lens in (0, 1):
+                source_mask = erp_mask_to_source(mask, source_maps[lens])
+                _write_mask(source_paths[lens], source_mask)
+                stats["source_sky_fractions"].append(float((source_mask > 127).mean()))
+                views = source_mask_to_views(source_mask, view_maps[lens])
+                for record in capture_records:
+                    if record["lens_index"] == lens:
+                        sky = views[record["view_name"]]
+                        _validate_mask(sky, view_shape)
+                        if np.any((sky > 127) & ~view_maps[lens][record["view_name"]][2]):
+                            raise ValueError("Sky mask escaped prepared projection support")
+                        relative = _relative_mask_path(record["image_name"])
+                        _write_mask(sky_root / relative, sky)
+                        stats["views"].append({"image_name": record["image_name"], "mask_path": relative.as_posix(),
+                                               "sky_fraction": float((sky > 127).mean())})
+            stats["artifacts"] = [_artifact(path, output, shape) for path, shape in expected]
+            _write_json(cache, stats)
+            capture_stats.append(stats)
+            print(f"[SKY] {index + 1}/{len(selected)} capture {capture_id}: ERP sky {stats['final_erp_sky_fraction']:.1%}", flush=True)
+    finally:
+        segmenter.close()
+    fractions = [view["sky_fraction"] for capture in capture_stats for view in capture["views"]]
     report = {
-        "status": "complete" if len(captures) == len(manifest["captures"]) else "sample_complete",
-        "fingerprint": fingerprint, "configuration": config,
-        "num_selected_captures": len(captures), "num_total_captures": len(manifest["captures"]),
-        "num_source_masks": 2 * len(captures), "num_view_masks_validated": validated,
+        "status": "complete" if len(selected) == len(by_capture) else "sample_complete",
+        "fingerprint": fingerprint, "configuration": config, "capture_indices": selected,
+        "num_selected_captures": len(selected), "num_total_captures": len(by_capture),
+        "num_source_masks": 2 * len(selected), "num_view_masks_validated": len(records),
+        "num_cached_captures": cache_hits, "num_inferred_captures": len(selected) - cache_hits,
         "mask_convention": "255 sky; 0 non-sky or outside projection support",
         "source_masks": str(output / "source_skymasks"), "view_masks": str(sky_root),
         "feature_and_training_masks": "Unchanged; semantic sky masks remain separate",
-        "downstream_behavior": "MoGe autodiscovers skymasks; sky AND native-MoGe-invalid pixels receive training-only depth 65535",
-        "assumptions": ["Temporary ERP uses the final fitted shared lens rotation and ignores lens baseline; both physical lens projections use the exact prepared source calibration", "No world gravity alignment or pose changes are applied"],
-        "upright_second_pass_count": sum(c["upright_second_pass"] for c in capture_stats),
-        "view_sky_fraction": {"min": float(np.min(fractions)), "median": float(np.median(fractions)), "mean": float(np.mean(fractions)), "max": float(np.max(fractions))},
-        "preview": preview, "elapsed_seconds": time.monotonic() - started,
-        "captures": capture_stats,
+        "assumptions": ["Temporary ERP uses the supplied shared physical-lens rotation and ignores lens baseline",
+                        "Both source projections use the exact prepared camera models; no pose or gravity changes"],
+        "upright_second_pass_count": sum(capture["upright_second_pass"] for capture in capture_stats),
+        "view_sky_fraction": {"min": float(np.min(fractions)), "median": float(np.median(fractions)),
+                              "mean": float(np.mean(fractions)), "max": float(np.max(fractions))},
+        "preview": _preview(records, prepared, sky_root, output),
+        "elapsed_seconds": time.monotonic() - started, "captures": capture_stats,
     }
+    _write_json(output / "sky_report.json", report)
+    return report
+
+
+def generate_sky_masks(
+    prepared_dir, sfm_dir, output_dir, *, helper_path=None, da3_source_dir=DEFAULT_DA3_SOURCE,
+    model_dir=DEFAULT_SKY_MODEL, eq_width=2048, process_res=960, threshold=0.5, max_captures=0,
+    device="cuda",
+):
+    """Compatibility export for a converted MoGe/FastGS dataset.
+
+    ``helper_path`` is deprecated and ignored; DA3 is loaded by FFBA's backend.
+    """
+    validate_sky_options(eq_width, process_res, threshold, max_captures)
+    if helper_path is not None:
+        warnings.warn("helper_path is deprecated and ignored; FFBA owns its DA3 sky backend", DeprecationWarning, stacklevel=2)
+    prepared, sfm, output = (Path(path).resolve() for path in (prepared_dir, sfm_dir, output_dir))
+    manifest = json.loads((prepared / "prepared_manifest.json").read_text())
+    conversion_bytes = (sfm / "conversion_manifest.json").read_bytes()
+    conversion = json.loads(conversion_bytes)
+    prepared_keys = {(record["capture_index"], record["lens_index"], record["view_name"]): record for record in manifest["images"]}
+    converted_keys = {(record["capture_index"], record["lens_index"], record["view_name"]) for record in conversion["images"]}
+    if not converted_keys <= set(prepared_keys) or len(converted_keys) != len(conversion["images"]):
+        raise ValueError("Converted image identities do not match prepared views")
+    _validate_prepared_binding(prepared, manifest, conversion)
+    rotation = _fitted_lens_rotation(sfm, conversion)
+    captures = sorted({record["capture_index"] for record in conversion["images"]})
+    if max_captures and len(captures) > max_captures:
+        captures = [captures[index] for index in np.linspace(0, len(captures) - 1, max_captures, dtype=int)]
+    records = [record for record in conversion["images"] if record["capture_index"] in captures]
+    if len(records) != 10 * len(captures):
+        raise ValueError("Sky export requires all ten converted views per selected capture")
+    flat_names = [Path(record["image_name"]).stem + ".png" for record in records]
+    if len(set(flat_names)) != len(flat_names):
+        raise ValueError("Converted image names collide in flat sky-mask output")
+    identity_path = output / "sky_conversion_configuration.json"
+    sky_root = sfm / "skymasks"
+    if not identity_path.is_file() and sky_root.exists() and any(sky_root.iterdir()):
+        raise ValueError("Existing sfm/skymasks lacks matching sky conversion provenance; use a new output")
+    report = generate_prepared_sky_masks(
+        prepared, output, rotation, model_dir=model_dir, da3_source_dir=da3_source_dir, device=device,
+        eq_width=eq_width, process_res=process_res, threshold=threshold, capture_indices=captures)
+    config = {"native_fingerprint": report["fingerprint"],
+              "conversion_manifest_sha256": hashlib.sha256(conversion_bytes).hexdigest()}
+    if identity_path.exists() and json.loads(identity_path.read_text()) != config:
+        raise ValueError("Sky conversion configuration changed; use a new output_dir")
+    _write_json(identity_path, config)
+    sky_root.mkdir(parents=True, exist_ok=True)
+    native_root = Path(report["view_masks"])
+    for record, name in zip(records, flat_names, strict=True):
+        prepared_record = prepared_keys[record["capture_index"], record["lens_index"], record["view_name"]]
+        source = native_root / _relative_mask_path(prepared_record["image_name"])
+        target = sky_root / name
+        if target.exists() and _sha256(target) != _sha256(source):
+            raise ValueError(f"Existing converted sky mask differs: {target}")
+        if not target.exists():
+            shutil.copyfile(source, target)
+    report = {**report, "native_view_masks": report["view_masks"], "view_masks": str(sky_root),
+              "downstream_behavior": "MoGe autodiscovers semantic skymasks; feature/training-valid masks remain separate"}
     _write_json(output / "sky_report.json", report)
     return report
