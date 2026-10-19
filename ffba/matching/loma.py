@@ -753,6 +753,7 @@ def run_loma_prior(
     feature_masks=None,
     mask_paths=None,
     keypoint_limits=None,
+    geometry_max_error=4.0,
 ):
     from ffba.matching.loma_execution import validate_execution
 
@@ -772,6 +773,8 @@ def run_loma_prior(
         raise ValueError("LoMa mask/image count mismatch")
     if keypoint_limits is not None and (len(keypoint_limits) != len(image_paths) or min(keypoint_limits) < 1):
         raise ValueError("LoMa keypoint limits must be positive and match images")
+    if isinstance(geometry_max_error, bool) or not np.isfinite(geometry_max_error) or geometry_max_error <= 0:
+        raise ValueError("LoMa geometry_max_error must be a positive pixel threshold")
     empty_masks = ([i for i, path in enumerate(feature_masks)
                     if path is not None and not load_feature_mask(path, image_size_hw).any()]
                    if feature_masks is not None else None)
@@ -805,6 +808,7 @@ def run_loma_prior(
                 preprocess_workers,
                 geometry_workers,
                 feature_cache,
+                geometry_max_error,
             )
             result.stats["execution"].update(thread_settings)
             return result
@@ -827,7 +831,7 @@ class _EmptyLoMaBackend:
         pass
 
 
-def _verify_pair(pair, points0, points1, matches, intrinsic0, intrinsic1, size):
+def _verify_pair(pair, points0, points1, matches, intrinsic0, intrinsic1, size, max_error=4.0):
     import pycolmap
 
     start = time.perf_counter()
@@ -836,6 +840,7 @@ def _verify_pair(pair, points0, points1, matches, intrinsic0, intrinsic1, size):
         if len(matches):
             options = pycolmap.TwoViewGeometryOptions()
             options.ransac.num_threads = 1
+            options.ransac.max_error = max_error
             geometry = pycolmap.estimate_two_view_geometry(
                 _camera(pycolmap, intrinsic0, size),
                 points0,
@@ -861,6 +866,7 @@ def _run_loma_prior(
     preprocess_workers,
     geometry_workers,
     feature_cache,
+    geometry_max_error=4.0,
 ):
     import pycolmap
 
@@ -962,6 +968,7 @@ def _run_loma_prior(
     timing.update(matching=0.0, geometric_verification=0.0, schema_version=2)
     options = pycolmap.TwoViewGeometryOptions()
     options.ransac.num_threads = 1
+    options.ransac.max_error = geometry_max_error
     geometries = {}
     records = [dict(record) for record in pair_records]
     # Reject invalid/duplicate input before dispatch; restoration assumes one job per pair.
@@ -1077,6 +1084,7 @@ def _run_loma_prior(
                     intrinsics[i],
                     intrinsics[j],
                     image_size_hw,
+                    geometry_max_error,
                 )
             previous = completed
             completed += len(batch)

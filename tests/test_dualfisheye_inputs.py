@@ -70,7 +70,7 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     args = arguments(original, output, input_type)
     # Input routing is independent of optional sky inference and local presets.
     args.sky_enabled = False
-    args.dualfish_work_size = 32
+    args.dualfish_pinhole_size = 32
     args.dualfish_profile = profile
     args.bae_matrix_free_normal = profile == "drone"
     if profile == "drone":
@@ -130,6 +130,12 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     monkeypatch.setattr(pipeline, "refine_rig_database", refine)
     summary = pipeline.run_pipeline(args)
     manifest = json.loads((output / "prepared/prepared_manifest.json").read_text())
+    # The actual resolution decision must also be readable as plain YAML,
+    # including the coarse model's NumPy-derived focal values.
+    import yaml
+    resolved = yaml.safe_load((output / "resolved_config.yaml").read_text())
+    assert resolved["run"]["projection_resolution"]["size"] == 32
+    assert summary["projection_resolution"] == manifest["projection_resolution"]
     assert len(manifest["images"]) == 30
     assert summary["source_dataset"] == str(dataset.resolve())
     assert initialization_calls[0]["profile"] == profile

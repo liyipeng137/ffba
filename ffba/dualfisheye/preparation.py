@@ -16,6 +16,7 @@ from .geometry import (
     source_to_view_maps,
     view_rotations,
 )
+from .resolution import resolve_projection_resolution
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
 
@@ -71,10 +72,29 @@ def _finished_detector_download(previous, current):
     return previous == current
 
 
+def resolve_source_calibrations(pairs, calibrations=None, *, source_fov=200.0, radius_scale=25 / 24):
+    """Keep supplied native models, or estimate them from the first source pair."""
+    if calibrations is not None:
+        if len(calibrations) != 2:
+            raise ValueError("Exactly two source lens calibrations are required")
+        return list(calibrations)
+    result = []
+    for path in pairs[0][1:]:
+        image = cv2.imread(str(path))
+        if image is None:
+            raise ValueError(f"Cannot read source image: {path}")
+        h, w = image.shape[:2]
+        result.append(FisheyeCalibration(
+            w, h, (w - 1) / 2, (h - 1) / 2,
+            min(w, h) / 2 * radius_scale, source_fov,
+        ))
+    return result
+
+
 def prepare_dataset(
     root,
     output,
-    size=1024,
+    size=None,
     fov=110.0,
     source_fov=200.0,
     radius_scale=25 / 24,
@@ -84,8 +104,17 @@ def prepare_dataset(
     masker=None,
     mask_config=None,
     source_mask_prepared_dir=None,
+    *,
+    source_max_side=0,
+    pinhole_max_size=2048,
 ):
-    """A matching manifest is a cache; configuration changes cannot reuse stale masks."""
+    """Prepare ten native-source projections at an automatic or manual size.
+
+    ``size`` remains a low-level compatibility argument for experiment scripts;
+    positive values specify an exact manual pinhole edge. The source budget
+    affects sampling density only and never resizes source arrays or models.
+    Configuration changes cannot reuse stale images or masks.
+    """
     cv2.setNumThreads(4)
     if subsample <= 0 or num_captures == 0 or num_captures < -1:
         raise ValueError("subsample must be positive and num_captures positive or -1")
@@ -93,6 +122,14 @@ def prepare_dataset(
     pairs = collect_pairs(root)[::subsample]
     if num_captures > 0:
         pairs = pairs[:num_captures]
+    calibrations = resolve_source_calibrations(
+        pairs, calibrations, source_fov=source_fov, radius_scale=radius_scale
+    )
+    resolution = resolve_projection_resolution(
+        calibrations, fov_degrees=fov, source_max_side=source_max_side,
+        pinhole_size=0 if size is None else size, pinhole_max_size=pinhole_max_size,
+    )
+    size = resolution["size"]
     cached_masks = {}
     mask_source_identity = None
     if source_mask_prepared_dir is not None:
@@ -142,6 +179,21 @@ def prepare_dataset(
             "files": mask_files,
         }
     person_masks_enabled = masker is not None or source_mask_prepared_dir is not None
+    if masker is not None and hasattr(masker, "dilation"):
+        # This is a work-image radius, so preserve its reference angular width.
+        # Keep the baseline on a reused backend to avoid multiplying it twice.
+        reference_dilation = (mask_config or {}).get(
+            "dilation_work_pixels", getattr(masker, "_ffba_reference_dilation", masker.dilation)
+        )
+        masker._ffba_reference_dilation = reference_dilation
+        masker.dilation = int(round(reference_dilation * resolution["pixel_scale"]))
+        mask_config = {
+            **(mask_config or {}),
+            "dilation_reference_pixels": reference_dilation,
+            "dilation_work_pixels": masker.dilation,
+            "pixel_scale": resolution["pixel_scale"],
+            "source_dilation_native_pixels": 5,
+        }
     backend = getattr(masker, "configuration", None)
     if backend is not None:
         mask_config = {**(mask_config or {}), "backend": backend}
@@ -153,7 +205,8 @@ def prepare_dataset(
         "radius_scale": radius_scale,
         "subsample": subsample,
         "num_captures": num_captures,
-        "calibrations": [c.to_dict() for c in calibrations] if calibrations else None,
+        "calibrations": [c.to_dict() for c in calibrations],
+        "projection_resolution": resolution,
         "mask": mask_config,
         "person_mask_enabled": person_masks_enabled,
         "source_files": [
@@ -161,7 +214,7 @@ def prepare_dataset(
             for pair in pairs
             for p in pair[1:]
         ],
-        "version": 1,
+        "version": 2,
     }
     if mask_source_identity is not None:
         config["cached_source_masks"] = mask_source_identity
@@ -198,23 +251,13 @@ def prepare_dataset(
         json.dumps({"fingerprint": fingerprint, "configuration": config}, indent=2)
     )
     started = time.time()
-    if calibrations is None:
-        calibrations = []
-        for path in pairs[0][1:]:
-            image = cv2.imread(str(path))
-            if image is None:
-                raise ValueError(f"Cannot read source image: {path}")
-            h, w = image.shape[:2]
-            calibrations.append(
-                FisheyeCalibration(
-                    w,
-                    h,
-                    (w - 1) / 2,
-                    (h - 1) / 2,
-                    min(w, h) / 2 * radius_scale,
-                    source_fov,
-                )
-            )
+    print(
+        f"[DUALFISH] Projection: {size}x{size}, FOV={fov:g}deg, "
+        f"mode={'manual' if resolution['manual'] else 'auto'}, "
+        f"source_max_side={source_max_side or 'native'}, "
+        f"pixel_scale={resolution['pixel_scale']:.6f}",
+        flush=True,
+    )
     projection_maps = [build_projection_maps(c, size, fov) for c in calibrations]
     # Native-resolution inverse maps are expensive. Empty person masks do not
     # need them; build once per physical lens only when a nonzero mask appears.
@@ -382,6 +425,7 @@ def prepare_dataset(
         "work_intrinsics": K.tolist(),
         "work_size": size,
         "work_fov_degrees": fov,
+        "projection_resolution": resolution,
         "working_pixel_center_offset": 0.5,
         "captures": capture_records,
         "images": records,

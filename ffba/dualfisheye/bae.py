@@ -132,7 +132,9 @@ def collect_problem(reconstruction):
     )
 
 
-def make_rig_model(runtime, optimize_extrinsics=True, huber_delta=1.0):
+def make_rig_model(
+    runtime, optimize_extrinsics=True, huber_delta=1.0, *, residual_pixel_scale=1.0
+):
     pp = runtime.pp
 
     @runtime.psjac
@@ -148,7 +150,10 @@ def make_rig_model(runtime, optimize_extrinsics=True, huber_delta=1.0):
         )
         residual = projected - xy
         # Behind-camera observations cannot reduce the objective to zero.
-        return torch.where(z > 1e-6, residual, (1000 * (1 - z)).expand_as(residual))
+        return torch.where(
+            z > 1e-6, residual,
+            (1000 * residual_pixel_scale * (1 - z)).expand_as(residual),
+        )
 
     class RigResidual(nn.Module):
         def __init__(self, poses, points, back_pose):
@@ -199,6 +204,7 @@ def bundle_adjust_rig(
     device="cuda",
     huber_delta=1.0,
     matrix_free_normal=False,
+    residual_pixel_scale=1.0,
 ):
     memory_before_setup = _release_cuda_cache(device, "before setup")
     if torch.device(device).type == "cuda":
@@ -236,7 +242,9 @@ def bundle_adjust_rig(
     data["back_indices"] = torch.zeros(
         len(problem.points_2d), dtype=torch.int64, device=device
     )
-    model_class = make_rig_model(runtime, optimize_extrinsics, huber_delta)
+    model_class = make_rig_model(
+        runtime, optimize_extrinsics, huber_delta, residual_pixel_scale=residual_pixel_scale
+    )
     model = model_class(
         torch.as_tensor(problem.camera_params, dtype=torch.float64, device=device),
         torch.as_tensor(problem.points_3d, dtype=torch.float64, device=device),

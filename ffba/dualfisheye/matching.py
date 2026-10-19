@@ -11,6 +11,7 @@ import numpy as np
 
 from ffba.masks import load_feature_mask, points_valid
 
+from .resolution import projection_fov_degrees, projection_pixel_scale
 from .scene import active_records, build_rig_reconstruction, write_database_identities
 
 
@@ -99,7 +100,8 @@ def match_sift_dataset(
         manifest["work_size"],
     )
     pairs, temporal = build_candidate_pairs(
-        records, extrinsics, temporal_window, pose_neighbors
+        records, extrinsics, temporal_window, pose_neighbors,
+        projection_fov=projection_fov_degrees(manifest),
     )
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -128,7 +130,17 @@ def match_sift_dataset(
     )
 
 
-def build_candidate_pairs(records, extrinsics, temporal_window=2, pose_neighbors=6):
+def _overlap_min_dot(projection_fov):
+    """Conservative intersection test for square projected camera frusta."""
+    if not np.isfinite(projection_fov) or not 0 < projection_fov < 180:
+        raise ValueError("Projection FOV must be between 0 and 180 degrees")
+    corner_angle = np.arctan(np.sqrt(2) * np.tan(np.deg2rad(projection_fov / 2)))
+    return np.cos(min(np.pi, 2 * corner_angle + np.deg2rad(5)))
+
+
+def build_candidate_pairs(
+    records, extrinsics, temporal_window=2, pose_neighbors=6, *, projection_fov=110.0
+):
     """Recall by capture motion and overlapping wide frusta, never flat image index."""
     captures = list(dict.fromkeys(r["capture_index"] for r in records))
     by_capture = {
@@ -139,9 +151,7 @@ def build_candidate_pairs(records, extrinsics, temporal_window=2, pose_neighbors
     front_centres = np.stack([centres[by_capture[t][0]] for t in captures])
     distances = np.linalg.norm(front_centres[:, None] - front_centres[None], axis=-1)
     axes = extrinsics[:, 2, :3]
-    # Circumscribed cone for a 110x110-degree rectangle; candidates are conservative.
-    corner_angle = np.arctan(np.sqrt(2) * np.tan(np.deg2rad(55)))
-    min_dot = np.cos(min(np.pi, 2 * corner_angle + np.deg2rad(5)))
+    min_dot = _overlap_min_dot(projection_fov)
     capture_pairs = set()
     for i in range(len(captures)):
         neighbours = [j for j in np.argsort(distances[i]) if j != i][:pose_neighbors]
@@ -188,6 +198,7 @@ def extract_and_match_sift(
     database_path = output / "database_sift.db"
     report_path = output / "sift_report.json"
     manifest = json.loads((prepared_dir / "prepared_manifest.json").read_text())
+    pixel_scale = projection_pixel_scale(manifest)
     mask_paths, nonempty, mask_identity = resolve_feature_masks(
         prepared_dir, manifest, records, feature_masks, feature_mask_fingerprint
     )
@@ -197,6 +208,10 @@ def extract_and_match_sift(
         "side_budget": side_budget,
         "pairs": pairs.tolist(),
         "prepared_dir": str(prepared_dir.resolve()),
+        "prepared_fingerprint": manifest["fingerprint"],
+        "projection_fov_degrees": projection_fov_degrees(manifest),
+        "projection_pixel_scale": pixel_scale,
+        "verification_max_error_pixels": 4.0 * pixel_scale,
         "feature_masks": mask_identity,
         "version": 2,
     }
@@ -292,8 +307,11 @@ def extract_and_match_sift(
         gpu_index=device.split(":")[1] if ":" in device else "0",
     )
     if len(executed_pairs):
+        verification = pycolmap.TwoViewGeometryOptions()
+        verification.ransac.max_error = 4.0 * pixel_scale
         pycolmap.match_image_pairs(
-            database_path=database_path, matching_options=matching, pairing_options=pairing
+            database_path=database_path, matching_options=matching, pairing_options=pairing,
+            verification_options=verification,
         )
     report = {
         "num_images": len(records),
@@ -303,6 +321,8 @@ def extract_and_match_sift(
         "empty_mask_image_ids": [record["image_id"] for record, valid in zip(records, nonempty, strict=True) if not valid],
         "zero_keypoint_image_ids": [record["image_id"] for record, count in zip(records, counts, strict=True) if not count],
         "feature_masks": mask_identity,
+        "projection_pixel_scale": pixel_scale,
+        "verification_max_error_pixels": 4.0 * pixel_scale,
         "keypoint_counts": counts,
         "num_keypoints": sum(counts),
         "mask_rejections": sum(rejected),
@@ -381,6 +401,7 @@ def run_loma_and_merge(
 
     prepared_dir, matching_dir = Path(prepared_dir), Path(matching_dir)
     manifest = json.loads((prepared_dir / "prepared_manifest.json").read_text())
+    pixel_scale = projection_pixel_scale(manifest)
     records = json.loads((matching_dir / "active_images.json").read_text())
     initial = np.load(matching_dir / "active_initialization.npz")
     mask_paths, nonempty, mask_identity = resolve_feature_masks(
@@ -391,6 +412,9 @@ def run_loma_and_merge(
     config = {
         "version": 2,
         "prepared_fingerprint": manifest["fingerprint"],
+        "projection_fov_degrees": projection_fov_degrees(manifest),
+        "projection_pixel_scale": pixel_scale,
+        "verification_max_error_pixels": 4.0 * pixel_scale,
         "feature_masks": mask_identity,
         "image_ids": [r["source_image_id"] for r in records],
         "dino_candidates": dino_candidates,
@@ -467,7 +491,7 @@ def run_loma_and_merge(
         for pair in pairs
     }
     axes = initial["extrinsics"][:, 2, :3]
-    min_dot = np.cos(2 * np.arctan(np.sqrt(2) * np.tan(np.deg2rad(55))) + np.deg2rad(5))
+    min_dot = _overlap_min_dot(projection_fov_degrees(manifest))
     for i in range(len(records)):
         if not nonempty[i]:
             continue
@@ -538,6 +562,7 @@ def run_loma_and_merge(
             centre_budget if r["view_name"] == "center" else side_budget
             for r in records
         ],
+        geometry_max_error=4.0 * pixel_scale,
     )
     learned_path = matching_dir / "database_loma.db"
     write_loma_database(learned_path, names, (size, size), K, result)
@@ -566,6 +591,8 @@ def run_loma_and_merge(
         "side_budget": side_budget,
         "masks_applied_before_detector_topk": True,
         "feature_masks": mask_identity,
+        "projection_pixel_scale": pixel_scale,
+        "verification_max_error_pixels": 4.0 * pixel_scale,
         "empty_mask_image_ids": [record["image_id"] for record, valid in zip(records, nonempty, strict=True) if not valid],
     }
     report_path.write_text(json.dumps(report, indent=2, default=str))

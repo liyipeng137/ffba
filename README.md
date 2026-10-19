@@ -109,9 +109,40 @@ dualfisheye:
 不支持的元数据模型或无法核对的镜头绑定会报错。
 
 两种入口后续流程相同：每个时刻生成前后各 `center/left/right/up/down`，中心及四个 ±45° 朝向，
-共十张 1024×1024 pinhole，水平和垂直 FOV 均为 110°。Pi3X 将对应图片整张缩至 280×280，
-使用同步缩放的已知 K；SIFT/LoMa、BAE 和下游图片使用正式 1024 分辨率。
+共十张统一尺寸的正方形 pinhole；水平和垂直 FOV 默认均为 110°，可用 `pinhole_fov` 调整。
+Pi3X 将对应图片整张缩至 280×280，使用同步缩放的已知 K；SIFT、BAE 与下游图片使用推导出的
+正式分辨率。LoMa 仍有自己的 detector/descriptor 输入缩放，工作图片变大不保证各阶段同比增加细节。
 前后主干按时序分别分块重建，少量桥接批次统一坐标系，辅助预测不进入最终模型。
+
+投影尺寸由真实 INSV 标定或共享粗源模型自动确定，旧配置 `dualfisheye.work_size` 已移除：
+
+```yaml
+dualfisheye:
+  source_max_side: 0     # 可选源采样预算；0 使用原生分辨率，不放大较小源图
+  pinhole_size: 0        # 0 自动；正整数手动指定十张图的精确统一边长
+  pinhole_max_size: 2048 # 输出上限；0 不限制。手动尺寸超过正数上限会报错
+  pinhole_fov: 110.0     # 每张正方形透视图的 HFOV/VFOV，必须在 (0,180) 度
+```
+
+自动规则以每个物理镜头光轴中心一比一采样为基准：粗等距模型的角采样为 `f`，Mei 为
+`f/(1+xi)`；取两镜头、两轴经源预算缩放后的最大值 `a`，计算 `S=2*a*tan(FOV/2)`，
+向上对齐到 16 像素后应用输出上限。它是明确的采样预算，不保证五视图全域一比一，也不替代标定。
+源图保持原生像素和长宽比，`source_max_side` 只改变目标采样密度，不会先写一份缩小/拉伸的鱼眼图；
+例如 2944×2880 源图使用 1920 预算，对应约 1920×1878 的虚拟预算，重映射仍直接读取原图。
+
+1920²粗源模型（200°、半径系数25/24）在 110° 自动为1648²，在90°为1152²；05真实标定
+原生自动候选约2672²，默认输出上限使其为2048²，源预算1920时约1744²。具体候选、上限是否生效、
+实际 K 与像素缩放记录在 `prepared/prepared_manifest.json` 的 `projection_resolution`、
+`resolved_config.yaml` 的 `run.projection_resolution` 和 `summary.json`。
+
+需要保持旧工作尺寸时，将旧 `work_size: 1024` 改为 `pinhole_size: 1024`，保持 `pinhole_fov: 110`。
+尺寸、源预算、FOV 或源标定改变均需新的输出目录；旧 prepared/匹配/初始化缓存不会混用。
+调整 FOV 也会改变实际覆盖与可匹配方向，匹配视锥门限随真实 K 更新。
+
+双鱼眼的像素容忍度以旧1024/110°为基准，按 `s=实际焦距/旧焦距` 缩放：SIFT/LoMa几何验证、
+三角化合并/补全、PnP工作图接受误差、最终4px过滤、BAE Huber和人物10px膨胀。配置的pixel类型
+过滤阈值同样按基准解释；angular/normalized阈值、Pi3X的280坐标、源图像素域阈值和模型内部阈值不缩放。
+因此改变FOV时使用焦距比而非简单边长比；有效阈值写入各阶段报告。普通pinhole参数语义保持原样。
 
 采集类型默认是 `dualfisheye.profile: panorama`，使用上述前后两路主干与桥接。
 对于上下镜头且一路主要朝天的无人机全景，配置：
@@ -183,7 +214,7 @@ bae:
 转换会将十视图平铺并命名为 `images/frame_000000_cam1_center.jpg` 等，mask 改为
 `masks/frame_000000_cam1_center.png`，并同步更新 `sparse/0` 中的 COLMAP 图片名。
 这也是 MoGe 按镜头分组及 DiFix 识别双鱼眼视角所要求的命名。
-图片和 mask 的内容、工作分辨率、110° FOV、K、最终 pose、rig/frame、三维点与 tracks 全部保留。
+图片和 mask 的内容、实际工作分辨率与 FOV、K、最终 pose、rig/frame、三维点与 tracks 全部保留。
 `conversion_manifest.json` 记录转换前后逐图映射；无需生成 `transforms.json` 或重新投影。
 
 ```bash

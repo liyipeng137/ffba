@@ -18,7 +18,10 @@ dualfisheye:
   insv_companion_path: "" # Optional second single-stream INSV; canonical _00_/_10_ siblings are discovered.
   insv_calibration_path: "" # Images only: read source lens calibration from this INSV without extracting frames.
   insv_mapping_json: "" # Optional explicit lens/pixel mapping when metadata/file layout is insufficient.
-  work_size: 1024
+  source_max_side: 0 # Optional source sampling budget; 0 uses native resolution, never stretch or resize source files.
+  pinhole_size: 0 # 0 derives one size from the two native source models; positive sets an exact output size.
+  pinhole_max_size: 2048 # Maximum output side; 0 removes the limit, manual sizes above a positive limit are rejected.
+  pinhole_fov: 110.0 # Horizontal and vertical FOV for each of the ten square views, in degrees.
   source_fov: 200.0 # 未标定的等距投影初值，不是相机测量值。
   radius_scale: 1.0416666666666667
   initial_rig_path: "" # Drone only: optional calibrated back_from_rig JSON; otherwise bootstrap shared rotation with SIFT.

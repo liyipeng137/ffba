@@ -254,10 +254,18 @@ def validate(config):
             raise ValueError("Dual-fisheye rig BAE currently requires a CUDA device")
         if values["mode"] != "lite" or values["input_order"] != "ordered":
             raise ValueError("Dual-fisheye currently requires pipeline.mode=lite and ordered synchronized captures")
-        for key in ("work_size", "low_size", "bridge_batches", "bridge_captures", "pose_neighbors",
+        for key in ("low_size", "bridge_batches", "bridge_captures", "pose_neighbors",
                     "sift_center_budget", "sift_side_budget", "loma_center_budget", "loma_side_budget"):
             if values[f"dualfish_{key}"] <= 0:
                 raise ValueError(f"dualfisheye.{key} must be positive")
+        for key in ("source_max_side", "pinhole_size", "pinhole_max_size"):
+            if values[f"dualfish_{key}"] < 0:
+                raise ValueError(f"dualfisheye.{key} must be nonnegative (0 selects automatic/unlimited)")
+        if not 0 < values["dualfish_pinhole_fov"] < 180:
+            raise ValueError("dualfisheye.pinhole_fov must be in (0, 180)")
+        if (values["dualfish_pinhole_max_size"] > 0
+                and values["dualfish_pinhole_size"] > values["dualfish_pinhole_max_size"]):
+            raise ValueError("dualfisheye.pinhole_size exceeds pinhole_max_size; raise the limit or set it to 0")
         if values["dualfish_low_size"] % 14:
             raise ValueError("dualfisheye.low_size must be a multiple of 14")
         if not 180 < values["dualfish_source_fov"] <= 220 or values["dualfish_radius_scale"] <= 0:
@@ -319,7 +327,7 @@ def parse_args(argv=None):
     return SimpleNamespace(**values)
 
 
-def save_resolved_config(args, output_dir, *, group_resolution=None):
+def save_resolved_config(args, output_dir, *, group_resolution=None, projection_resolution=None):
     config = deepcopy(args.resolved_config)
     config["run"] = {
         "dataset": args.dataset,
@@ -335,6 +343,8 @@ def save_resolved_config(args, output_dir, *, group_resolution=None):
         "loma_torch_threads": 8,
     }
     config["run"]["group_resolution"] = group_resolution
+    if projection_resolution is not None:
+        config["run"]["projection_resolution"] = projection_resolution
     import subprocess
 
     try:
@@ -525,7 +535,8 @@ for _key, _kind in {
     "input_type": "str", "max_frame_pairs": "int", "sampling_fps": "float",
     "profile": "str", "ground_camera": "str",
     "insv_companion_path": "str", "insv_calibration_path": "str", "insv_mapping_json": "str",
-    "work_size": "int", "source_fov": "float", "radius_scale": "float",
+    "source_max_side": "int", "pinhole_size": "int", "pinhole_max_size": "int", "pinhole_fov": "float",
+    "source_fov": "float", "radius_scale": "float",
     "low_size": "int", "back_view": "str",
     "sequence_order": "str",
     "initial_rig_path": "str",

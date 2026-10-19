@@ -49,7 +49,10 @@ def run_pipeline(args):
         manifest = prepare_dataset(
             dataset,
             prepared,
-            args.dualfish_work_size,
+            size=args.dualfish_pinhole_size,
+            fov=args.dualfish_pinhole_fov,
+            source_max_side=args.dualfish_source_max_side,
+            pinhole_max_size=args.dualfish_pinhole_max_size,
             source_fov=args.dualfish_source_fov,
             radius_scale=args.dualfish_radius_scale,
             calibrations=calibrations,
@@ -62,6 +65,16 @@ def run_pipeline(args):
         if masker is not None:
             masker.close()
     del masker
+    projection_resolution = manifest.get("projection_resolution")
+    if projection_resolution is not None:
+        save_resolved_config(args, output, projection_resolution=projection_resolution)
+        print(
+            f"[DUALFISH] Projection: {projection_resolution['size']}x{projection_resolution['size']}, "
+            f"FOV={projection_resolution['fov_degrees']:g}deg, "
+            f"pixel_scale={projection_resolution['pixel_scale']:.4f}, "
+            f"manual={projection_resolution['manual']}, capped={projection_resolution['capped']}",
+            flush=True,
+        )
     import torch
 
     if args.device.startswith("cuda"):
@@ -188,11 +201,13 @@ def run_pipeline(args):
         "auxiliary_cameras_in_final_model": 0,
         "prepared_fingerprint": manifest["fingerprint"],
         "source_calibration": calibration_selection,
+        "projection_resolution": projection_resolution,
         "initialization": initialization_report,
         "sift": sift_report,
         "loma": loma_report,
         "refinement": refinement_report,
-        "person": {"enabled": args.person_enabled, "configuration": mask_config},
+        "person": {"enabled": args.person_enabled,
+                   "configuration": manifest.get("configuration", {}).get("mask", mask_config)},
         "feature_masks": feature_report,
         "sky": sky_report,
         "seconds": time.time() - started,

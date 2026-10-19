@@ -101,7 +101,10 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     args = parse_args(["--dataset", "images", "--output_dir", "out", "--config",
                        str(DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml")])
     assert args.input_format == "dualfisheye" and args.mode == "lite"
-    assert args.dualfish_work_size == 1024 and args.dualfish_bridge_pose_conditioning
+    assert args.dualfish_pinhole_size == 0 and args.dualfish_bridge_pose_conditioning
+    assert args.dualfish_source_max_side == 0
+    assert args.dualfish_pinhole_max_size == 2048 and args.dualfish_pinhole_fov == 110
+    assert not hasattr(args, "dualfish_work_size")
     assert args.dualfish_sequence_order == "temporal"
     assert args.dualfish_input_type == "images"
     assert args.dualfish_profile == "panorama"
@@ -141,6 +144,44 @@ def test_insv_config_selects_uniform_video_sampling():
     assert args.subsample == 1 and args.num_images == -1
     assert not args.dualfish_insv_companion_path
     assert not args.dualfish_insv_calibration_path
+
+
+def test_dualfisheye_projection_controls_are_explicit_and_strict(tmp_path):
+    config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml").read_text())
+    config["dualfisheye"].update({"source_max_side": 1920, "pinhole_size": 1536,
+                                 "pinhole_max_size": 1536, "pinhole_fov": 90.0})
+    path = tmp_path / "projection.yaml"
+    path.write_text(yaml.safe_dump(config))
+    args = parse_args(["--config", str(path), "--dataset", "images", "--output_dir", "out"])
+    assert args.dualfish_source_max_side == 1920
+    assert args.dualfish_pinhole_size == args.dualfish_pinhole_max_size == 1536
+    assert args.dualfish_pinhole_fov == 90.0
+    config["dualfisheye"].update({"pinhole_max_size": 0, "source_max_side": 0})
+    path.write_text(yaml.safe_dump(config))
+    assert flatten(load_config(path))["dualfish_pinhole_max_size"] == 0
+
+
+@pytest.mark.parametrize("field,value", [
+    ("work_size", 1024), ("source_max_side", -1), ("pinhole_size", -1),
+    ("pinhole_max_size", -1), ("pinhole_fov", 0), ("pinhole_fov", 180),
+    ("pinhole_fov", float("nan")), ("source_max_side", True), ("pinhole_size", 1024.0),
+])
+def test_dualfisheye_projection_invalid_config_rejected_before_models(tmp_path, field, value):
+    config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml").read_text())
+    config["dualfisheye"][field] = value
+    path = tmp_path / "invalid_projection.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError):
+        load_config(path)
+
+
+def test_dualfisheye_manual_size_cannot_silently_exceed_output_cap(tmp_path):
+    config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml").read_text())
+    config["dualfisheye"].update({"pinhole_size": 2049, "pinhole_max_size": 2048})
+    path = tmp_path / "capped_projection.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="exceeds pinhole_max_size"):
+        load_config(path)
 
 
 @pytest.mark.parametrize("input_format,mode", [("pinhole", "standard"), ("pinhole", "lite"), ("dualfisheye", "lite")])

@@ -14,6 +14,7 @@ from .bae import bundle_adjust_rig
 from .export import export_downstream_dataset
 from .geometry import view_rotations
 from .matching import resolve_feature_masks
+from .resolution import projection_fov_degrees, projection_pixel_scale
 from .scene import audit_rig, build_rig_reconstruction
 
 
@@ -128,7 +129,7 @@ def prune_duplicate_observations(reconstruction, min_capture_times=2):
     }
 
 
-def repair_outlying_capture_poses(reconstruction, database_path=None):
+def repair_outlying_capture_poses(reconstruction, database_path=None, pixel_scale=1.0):
     """Recover temporal pose jumps using static 3D tracks in the front lens.
 
     Repeated projections supply bearings, not extra centers. The central PnP
@@ -157,6 +158,8 @@ def repair_outlying_capture_poses(reconstruction, database_path=None):
     camera = pycolmap.Camera(
         model="SIMPLE_PINHOLE", width=1024, height=1024, params=[200.0, 512.0, 512.0]
     )
+    # All views are mapped to this fixed f=200 virtual camera for central PnP.
+    # Its RANSAC threshold stays in virtual pixels as work sampling changes.
     rotations = list(view_rotations().values())
     reports = []
     recovered_matches = {}
@@ -249,7 +252,7 @@ def repair_outlying_capture_poses(reconstruction, database_path=None):
         new = result["cam_from_world"].matrix()
         before, after = median_error(old), median_error(new)
         accepted = result["num_inliers"] >= max(30, 0.2 * len(xy)) and after < min(
-            4.0, 0.7 * before
+            4.0 * pixel_scale, 0.7 * before
         )
         if accepted:
             reconstruction.frames[frame_id].rig_from_world = rigid3d(
@@ -321,6 +324,12 @@ def refine_rig_database(
     records = json.loads((matching_dir / "active_images.json").read_text())
     initial = np.load(matching_dir / "active_initialization.npz")
     manifest = json.loads((prepared_dir / "prepared_manifest.json").read_text())
+    pixel_scale = projection_pixel_scale(manifest)
+    # Configured pixel tolerances retain their meaning at the former 1024/110
+    # sampling. Angular/normalized tolerances already describe ray geometry.
+    effective_filter_threshold = filter_error_threshold * (
+        pixel_scale if filter_error_type == "pixel" else 1.0
+    )
     mask_paths, _, mask_identity = resolve_feature_masks(
         prepared_dir, manifest, records, feature_masks, feature_mask_fingerprint
     )
@@ -344,6 +353,8 @@ def refine_rig_database(
         "final_huber_delta": final_huber_delta,
         "filter_error_type": filter_error_type,
         "filter_error_threshold": filter_error_threshold,
+        "projection_pixel_scale": pixel_scale,
+        "projection_fov_degrees": projection_fov_degrees(manifest),
         "version": 4,
     }
     # Preserve the fingerprint of existing explicit-normal reconstructions.
@@ -401,6 +412,18 @@ def refine_rig_database(
         "iterations": [],
         "optimize_extrinsics": optimize_extrinsics,
         "matrix_free_normal": matrix_free_normal,
+        "pixel_thresholds": {
+            "reference_size": 1024,
+            "reference_fov_degrees": 110.0,
+            "projection_pixel_scale": pixel_scale,
+            "triangulation_merge_complete": 15.0 * pixel_scale,
+            "final_reprojection": 4.0 * pixel_scale,
+            "capture_pose_recovery_acceptance": 4.0 * pixel_scale,
+            "capture_pose_recovery_virtual_ransac": 6.0,
+            "huber_delta": huber_delta * pixel_scale,
+            "final_huber_delta": final_huber_delta * pixel_scale,
+            "first_huber_delta": max(4.0, huber_delta) * pixel_scale,
+        },
     }
     if feature_masks is not None:
         report["feature_masks"] = mask_identity
@@ -424,8 +447,8 @@ def refine_rig_database(
         options.triangulation.continue_max_angle_error = (
             options.triangulation.create_max_angle_error
         )
-        options.triangulation.merge_max_reproj_error = 15.0
-        options.triangulation.complete_max_reproj_error = 15.0
+        options.triangulation.merge_max_reproj_error = 15.0 * pixel_scale
+        options.triangulation.complete_max_reproj_error = 15.0 * pixel_scale
         tri_dir = output / f"triangulated_{outer + 1}"
         tri_dir.mkdir(exist_ok=True)
         reconstruction = pycolmap.triangulate_points(
@@ -458,7 +481,7 @@ def refine_rig_database(
             )
         before = summarize_reconstruction(reconstruction)
         recovery = (
-            repair_outlying_capture_poses(reconstruction, database_path)
+            repair_outlying_capture_poses(reconstruction, database_path, pixel_scale)
             if outer == 0
             else {"num_recovered": 0}
         )
@@ -492,17 +515,19 @@ def refine_rig_database(
             optimize_extrinsics=optimize_extrinsics,
             matrix_free_normal=matrix_free_normal,
             device=device,
-            huber_delta=max(4.0, huber_delta)
-            if outer == 0
-            else (final_huber_delta if outer == outer_iterations - 1 else huber_delta),
+            huber_delta=(
+                max(4.0, huber_delta) if outer == 0
+                else (final_huber_delta if outer == outer_iterations - 1 else huber_delta)
+            ) * pixel_scale,
+            residual_pixel_scale=pixel_scale,
         )
         filtering = run_reprojection_filter_with_stats(
             reconstruction,
             filter_error_type,
-            filter_error_threshold * (2.0 if outer < outer_iterations - 1 else 1.0),
+            effective_filter_threshold * (2.0 if outer < outer_iterations - 1 else 1.0),
         )
         pixel_filter = (
-            run_reprojection_filter_with_stats(reconstruction, "pixel", 4.0)
+            run_reprojection_filter_with_stats(reconstruction, "pixel", 4.0 * pixel_scale)
             if outer == outer_iterations - 1
             else None
         )
