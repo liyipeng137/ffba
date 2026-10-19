@@ -139,7 +139,7 @@ def test_matrix_free_pcg_matches_explicit_clamps_gauge_and_repeated_damping(layo
     from bae.utils.linear_operator import NormalMatVec
     from bae.utils.pysolvers import PCG
 
-    from ffba.dualfisheye.bae import _ClampedNormalOperator, _MatrixFreePCG
+    from ffba.reconstruction.bae_normal import _ClampedNormalOperator, _MatrixFreePCG
 
     jacobian = torch.tensor([
         [1e-5, 0, 0, 0, 2], [0, 1, 1, 0, 1], [0, 0, 1, 0, 0],

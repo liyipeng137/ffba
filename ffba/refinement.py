@@ -181,6 +181,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
             "active_sift_pair_count": int(pairs.shape[0]),
         },
         "ba_backend": config.ba_backend,
+        "bae_matrix_free_normal": config.bae_matrix_free_normal,
         "bae_optimize_intrinsics": config.bae_optimize_intrinsics,
         "bae_fix_gauge": config.bae_fix_gauge,
         "bae_robust_loss": config.bae_robust_loss,

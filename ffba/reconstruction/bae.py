@@ -26,6 +26,7 @@ class IterativeBAOptions:
     bae_fix_gauge: str
     bae_robust_loss: str
     bae_huber_delta: float
+    bae_matrix_free_normal: bool = False
     run_post_ba_filter: bool = True
     last_ba_summary: dict | None = None
 
@@ -42,6 +43,9 @@ def iterative_bundle_adjustment(
         raise ValueError("The formal BAE controller accepts real tracks only")
     from gluemap.estimators.bae_solver import bundle_adjustment_bae
 
+    solver_options = {}
+    if options.bae_matrix_free_normal:
+        solver_options["matrix_free_normal"] = True
     reconstruction, _, summary = bundle_adjustment_bae(
         reconstruction,
         None,
@@ -53,6 +57,7 @@ def iterative_bundle_adjustment(
         fix_gauge=options.bae_fix_gauge,
         robust_loss=options.bae_robust_loss,
         huber_delta=options.bae_huber_delta,
+        **solver_options,
     )
     options.last_ba_summary = summary
     if options.run_post_ba_filter:

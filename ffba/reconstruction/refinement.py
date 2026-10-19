@@ -61,6 +61,7 @@ def run_merg3r_augmented_refinement_loop(
         "enabled": True,
         "refinement_mode": "SP",
         "ba_backend": "bae",
+        "bae_matrix_free_normal": bool(getattr(args, "bae_matrix_free_normal", False)),
         "num_refinement_iterations": int(args.num_refinement_iterations),
         "filter_reproj_error_threshold": float(args.filter_reproj_error_threshold),
         "bae_huber_delta": float(getattr(args, "bae_huber_delta", 1.0)),
@@ -109,6 +110,7 @@ def run_merg3r_augmented_refinement_loop(
         bae_fix_gauge=getattr(args, "bae_fix_gauge", "two_cams"),
         bae_robust_loss=getattr(args, "bae_robust_loss", "none"),
         bae_huber_delta=getattr(args, "bae_huber_delta", 1.0),
+        bae_matrix_free_normal=bool(getattr(args, "bae_matrix_free_normal", False)),
     )
     reconstruction = None
     for outer_iter in range(args.num_refinement_iterations):

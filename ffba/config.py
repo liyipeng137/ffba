@@ -419,6 +419,7 @@ FIELD_MAP = {
     "refinement.select_track_min_support": "select_track_min_support",
     "refinement.filter_reproj_error_type": "filter_reproj_error_type",
     "refinement.filter_reproj_error_threshold": "filter_reproj_error_threshold",
+    "bae.matrix_free_normal": "bae_matrix_free_normal",
     "bae.max_iterations": "bae_max_num_iterations",
     "bae.max_observations": "bae_max_observations",
     "bae.optimize_intrinsics": "bae_optimize_intrinsics",
@@ -505,6 +506,7 @@ FIELD_TYPES = {
     "refinement.select_track_min_support": "int",
     "refinement.filter_reproj_error_type": "str",
     "refinement.filter_reproj_error_threshold": "float",
+    "bae.matrix_free_normal": "bool",
     "bae.max_iterations": "int",
     "bae.max_observations": "int",
     "bae.optimize_intrinsics": "bool",
@@ -530,7 +532,6 @@ for _key, _kind in {
     "bridge_batches": "int", "bridge_captures": "int", "bridge_pose_conditioning": "bool",
     "pose_neighbors": "int", "sift_center_budget": "int", "sift_side_budget": "int",
     "loma_center_budget": "int", "loma_side_budget": "int", "optimize_extrinsics": "bool",
-    "bae_matrix_free_normal": "bool",
 }.items():
     FIELD_MAP[f"dualfisheye.{_key}"] = f"dualfish_{_key}"
     FIELD_TYPES[f"dualfisheye.{_key}"] = _kind

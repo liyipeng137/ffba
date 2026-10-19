@@ -106,7 +106,7 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     assert args.dualfish_input_type == "images"
     assert args.dualfish_profile == "panorama"
     assert not args.dualfish_ground_camera
-    assert not args.dualfish_bae_matrix_free_normal
+    assert not args.bae_matrix_free_normal
     assert not args.dualfish_initial_rig_path
     assert not args.dualfish_insv_calibration_path
     assert not args.dualfish_insv_mapping_json
@@ -141,6 +141,40 @@ def test_insv_config_selects_uniform_video_sampling():
     assert args.subsample == 1 and args.num_images == -1
     assert not args.dualfish_insv_companion_path
     assert not args.dualfish_insv_calibration_path
+
+
+@pytest.mark.parametrize("input_format,mode", [("pinhole", "standard"), ("pinhole", "lite"), ("dualfisheye", "lite")])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_matrix_free_normal_is_a_shared_bae_option(tmp_path, input_format, mode, enabled):
+    from ffba.config import save_resolved_config
+    from ffba.refinement_config import GluemapSpvRefineConfig, _make_refine_args
+
+    path = tmp_path / "matrix_free.yaml"
+    path.write_text(yaml.safe_dump({
+        "pipeline": {"mode": mode}, "input": {"format": input_format},
+        "bae": {"matrix_free_normal": enabled, "optimize_intrinsics": False},
+    }))
+    args = parse_args(["--dataset", "images", "--output_dir", str(tmp_path), "--config", str(path)])
+    assert args.bae_matrix_free_normal == enabled
+    assert not hasattr(args, "dualfish_bae_matrix_free_normal")
+    refine_args = _make_refine_args(GluemapSpvRefineConfig.from_namespace(args))
+    assert refine_args.bae_matrix_free_normal == enabled
+    save_resolved_config(args, tmp_path)
+    saved = yaml.safe_load((tmp_path / "resolved_config.yaml").read_text())
+    assert saved["bae"]["matrix_free_normal"] == enabled
+    assert "bae_matrix_free_normal" not in saved["dualfisheye"]
+
+
+def test_matrix_free_preset_and_legacy_config_migration(tmp_path):
+    assert not flatten(load_config())["bae_matrix_free_normal"]
+    assert flatten(load_config(DEFAULT_CONFIG.parent / "configs/dualfisheye_drone.yaml"))["bae_matrix_free_normal"]
+    path = tmp_path / "old.yaml"
+    path.write_text("dualfisheye:\n  bae_matrix_free_normal: true\n")
+    with pytest.raises(ValueError, match="Unknown configuration field: dualfisheye.bae_matrix_free_normal"):
+        load_config(path)
+    path.write_text("bae:\n  matrix_free_normal: 'true'\n")
+    with pytest.raises(ValueError, match="Invalid type for bae.matrix_free_normal"):
+        load_config(path)
 
 
 def test_sky_is_optional_and_shared_by_both_input_formats(tmp_path):

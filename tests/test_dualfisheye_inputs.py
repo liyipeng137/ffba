@@ -70,7 +70,7 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     args = arguments(original, output, input_type)
     args.dualfish_work_size = 32
     args.dualfish_profile = profile
-    args.dualfish_bae_matrix_free_normal = profile == "drone"
+    args.bae_matrix_free_normal = profile == "drone"
     if profile == "drone":
         args.dualfish_ground_camera = "camera2"
         args.dualfish_initial_rig_path = str(tmp_path / "initial_rig.json")
@@ -132,7 +132,7 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     assert summary["source_dataset"] == str(dataset.resolve())
     assert initialization_calls[0]["profile"] == profile
     assert initialization_calls[0]["ground_camera"] == args.dualfish_ground_camera
-    assert refinement_calls[0]["matrix_free_normal"] == args.dualfish_bae_matrix_free_normal
+    assert refinement_calls[0]["matrix_free_normal"] == args.bae_matrix_free_normal
     assert initialization_calls[0]["initial_rig_path"] == args.dualfish_initial_rig_path
     assert summary["input_type"] == input_type
     uses_insv_calibration = kind != "images"

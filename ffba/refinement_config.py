@@ -94,6 +94,9 @@ class GluemapSpvRefineConfig:
         default_factory=lambda: default_values()["min_frame_observations"]
     )
     ba_backend: str = field(default_factory=lambda: default_values()["ba_backend"])
+    bae_matrix_free_normal: bool = field(
+        default_factory=lambda: default_values()["bae_matrix_free_normal"]
+    )
     bae_max_num_iterations: int = field(
         default_factory=lambda: default_values()["bae_max_num_iterations"]
     )
@@ -285,6 +288,7 @@ def _make_refine_args(config: GluemapSpvRefineConfig):
         device=config.device,
         camera_model=CAMERA_MODEL,
         ba_backend=config.ba_backend,
+        bae_matrix_free_normal=config.bae_matrix_free_normal,
         bae_max_num_iterations=config.bae_max_num_iterations,
         bae_max_observations=config.bae_max_observations,
         bae_optimize_intrinsics=config.bae_optimize_intrinsics,

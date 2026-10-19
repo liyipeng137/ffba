@@ -34,7 +34,6 @@ dualfisheye:
   loma_center_budget: 1024
   loma_side_budget: 512
   optimize_extrinsics: true
-  bae_matrix_free_normal: false # Avoid materializing J^T J; preserves all observations and FP64.
 person:
   enabled: false # Exclude people from feature extraction/matching for either input format.
   detector: yolov8n.pt
@@ -102,6 +101,7 @@ refinement:
   filter_reproj_error_type: angular
   filter_reproj_error_threshold: 1.0
 bae:
+  matrix_free_normal: false # Shared by pinhole/dual-fisheye: avoid materializing J^T J; retain observations and FP64.
   max_iterations: 20
   max_observations: 0
   optimize_intrinsics: true
