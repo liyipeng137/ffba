@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from utils.geometry import (
+from ffba.initialization.geometry import (
     depth_intrinsics_to_local_points,
     estimate_intrinsics_and_depth,
     remove_homogeneous_row,
@@ -56,7 +56,7 @@ def load_model(model_name="pi3x", device=None):
         if not os.path.isfile(VGGT_OMEGA_CKPT):
             raise FileNotFoundError(
                 f"VGGT-Omega checkpoint not found: {VGGT_OMEGA_CKPT}. "
-                "Update VGGT_OMEGA_CKPT in utils/feedforward.py to point to your local weights."
+                "Update VGGT_OMEGA_CKPT in ffba/initialization/feedforward.py to point to your local weights."
             )
         print(f"Loading VGGT-Omega checkpoint: {VGGT_OMEGA_CKPT}")
         model = VGGTOmega()
@@ -89,12 +89,17 @@ def run_inference_step_by_step(
     ensure_feedforward_on_path()
     from pi3x_model.models.pi3x import Pi3X
     from pi3x_model.utils.transforms_utils import recover_intrinsics_from_output
-    from vggt_omega.models import VGGTOmega
+
+    is_vggt_omega = False
+    if not isinstance(model, Pi3X):
+        from vggt_omega.models import VGGTOmega
+
+        is_vggt_omega = isinstance(model, VGGTOmega)
 
     predictions = []
     start = time.time()
 
-    if isinstance(model, VGGTOmega):
+    if is_vggt_omega:
         for i, images in enumerate(batches):
             prediction = dict()
             if images.shape[-2] % 16 != 0 or images.shape[-1] % 16 != 0:

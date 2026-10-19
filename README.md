@@ -23,12 +23,13 @@ DINO 内部调度顺序只用于 center / owner 选择，不改变图片身份�
 
 ### 双鱼眼输入
 
-双鱼眼使用 `lite + ordered`，提供两种输入入口：
+双鱼眼使用 `lite + ordered`。输入来源和采集类型分别配置：
 
 | 输入 | 配置 | `--dataset` | 源鱼眼内参 |
 | --- | --- | --- | --- |
 | 同步双鱼眼图片 | `configs/dualfisheye.yaml`，`dualfisheye.input_type: images` | 包含 `camera1/`、`camera2/` 的目录 | 每镜头全序列共享的粗估内参 |
 | 原始 INSV 视频 | `configs/dualfisheye_insv.yaml`，`dualfisheye.input_type: insv` | 原始 `.insv` 文件 | 自动读取文件内镜头标定并转换到解码图像坐标 |
+| 图片 + 原始 INSV | `configs/dualfisheye_images_insv.yaml` | `camera1/`、`camera2/` 目录；配置中填写 `insv_calibration_path` | 只读取视频标定，按已有图片尺寸转换，不重新抽帧 |
 
 ```bash
 source /opt/conda/bin/activate
@@ -52,13 +53,27 @@ python run.py --config configs/dualfisheye_insv.yaml \
 dualfisheye:
   input_type: images
   insv_calibration_path: /path/to/original.insv
-  insv_mapping_json: /path/to/existing_frames_mapping.json
+  insv_mapping_json: ""  # 仅改变镜头绑定、裁剪或旋转时需要显式映射
 ```
 
-这两个字段需要同时提供。映射 JSON 使用 `pixel_convention: continuous_corners`，
-`cameras.camera1/camera2` 分别指定 `lens_index`、`rotation_degrees` 和可选 `crop`。
-必须核对已有帧的镜头绑定、裁切、缩放和旋转；不能直接套用原始视频的像素坐标。
-显式标定或映射无效会报错，不会静默回退粗标定。
+默认约定 `camera1/`、`camera2/` 对应原始视频流 0、1，图片为原始整幅解码图，
+保持原始方向，可以做等比例 resize。程序结合元数据的流—镜头绑定和实际图片尺寸转换
+焦距、主点及畸变模型的像素映射；两路标定仍分别在各自整个序列内共享。
+对于 `_00_` / `_10_` 双文件视频，目录分别对应 `_00_` / `_10_`，与指定哪份文件读取标定无关；
+已有双路图片时，只读标定不要求伴随视频存在。无法识别布局时需要显式映射。
+同一路图片必须尺寸一致，不能把缩放后的图片直接配上原尺寸像素内参。
+
+若曾交换镜头目录、裁剪或旋转，必须提供映射 JSON：`pixel_convention: continuous_corners`，
+`cameras.camera1/camera2` 分别指定 `lens_index`、`rotation_degrees` 和需要的 `crop`。
+仅凭分辨率无法识别裁剪或旋转；导出工具做过这些处理时应核对后显式描述。
+不支持的元数据、未知像素域或无效映射会报错，不会静默回退粗标定。
+
+```bash
+# 先修改 configs/dualfisheye_images_insv.yaml 中的 insv_calibration_path
+python run.py --config configs/dualfisheye_images_insv.yaml \
+  --dataset /path/to/dualfish \
+  --output_dir /path/to/output/images_with_insv
+```
 
 INSV 模式需要 `ffmpeg`、`ffprobe` 在 PATH 中。双路视频可以放在一个文件中，也可以是老机型的
 `_00_` / `_10_` 配对文件：默认寻找同目录中的另一份，或配置 `dualfisheye.insv_companion_path`。
@@ -98,21 +113,41 @@ dualfisheye:
 使用同步缩放的已知 K；SIFT/LoMa、BAE 和下游图片使用正式 1024 分辨率。
 前后主干按时序分别分块重建，少量桥接批次统一坐标系，辅助预测不进入最终模型。
 
-对于上下镜头且一路主要朝天的数据，可以只让地面镜头的 `camera1/center` 进入 Pi3X：
+采集类型默认是 `dualfisheye.profile: panorama`，使用上述前后两路主干与桥接。
+对于上下镜头且一路主要朝天的无人机全景，配置：
 
 ```yaml
 dualfisheye:
-  initialization_strategy: front_only
-  initial_rig_path: /path/to/initial_rig.json
+  profile: drone
+  ground_camera: camera1  # 按本次数据实际朝向填写 camera1 或 camera2
+  initial_rig_path: ""   # 可选：已有可信外参时填写
 ```
 
-此模式需要显式共享外参初值，不会自动判断哪个镜头朝地面。JSON 必须包含有限、刚性的
-4×4 `back_from_rig` 和非空 `evidence`，其约定为 `X_camera2 = back_from_rig @ X_camera1`。
-相对旋转应来自标定或可信的跨镜头匹配；零平移只能作为明确记录的光心重合近似，
-不能把厘米单位的物理基线直接填入任意尺度的重建。
-它跳过第二路 Pi3X 和桥接，从地面轨迹与共享外参展开全部十视图，后续 SIFT/LoMa、
-rig BAE 与下游训练仍使用两路图片；`optimize_extrinsics: true` 时继续优化共享 SE(3)。
-默认 `dual_sequence` 保持原有两路前馈与桥接流程。
+当前没有经验证可可靠判断下镜头的方向元数据，因此无人机模式必须显式选择；
+不能把某个视频流序号永久等同于下镜头。`ground_camera` 只选择进入 Pi3X 的 center 序列，
+不会交换两路图片、标定或最终相机编号。rig 始终以 `camera1` 为参考，
+选择 `camera2` 时会将预测轨迹换算回这个统一参考系。
+
+无人机模式跳过独立的上镜头 Pi3X 与桥接。缺少人工外参时，先从少量均匀时刻的侧向透视图，
+利用有效 mask 和 CPU SIFT 匹配稳健估计一份共享相对旋转；要求多个时刻及足够角分布的支持，
+证据不足时停止并提示提供外参。初始平移设零是光心重合近似，不是物理基线测量。
+后续 SIFT/LoMa、rig BAE 与下游训练仍使用两路十视图；
+`optimize_extrinsics: true` 时继续优化全序列共享的 SE(3)。
+
+可选 JSON 必须包含有限、刚性的 4×4 `back_from_rig` 和非空 `evidence`，
+其约定为 `X_camera2 = back_from_rig @ X_camera1`。
+相对旋转应来自标定或可信匹配；平移使用重建场景单位，不能把厘米单位的物理基线
+直接填入任意尺度的重建。初始化缓存绑定所选镜头、投影和外参来源，切换配置不会复用旧轨迹。
+
+```bash
+# 先核对 configs/dualfisheye_drone.yaml 的 ground_camera
+python run.py --config configs/dualfisheye_drone.yaml \
+  --dataset /path/to/drone.insv \
+  --output_dir /path/to/output/drone
+```
+
+无人机使用已有图片时，把同一配置的 `input_type` 改成 `images`，`--dataset` 指向双鱼眼目录；
+有原始视频再填写 `insv_calibration_path`，没有则使用粗估标定。
 
 圆外、投影无效区和人物 mask 在特征选点及匹配时排除。人物检测使用 YOLO 与
 `ZhengPeng7/BiRefNet-portrait`，覆盖检测到的全部人物，并通过源鱼眼像素保持各视图 mask 一致。
@@ -314,7 +349,8 @@ group 保留两种选择：
 ```text
 ffba/
   config.py                 # YAML / CLI / 校验 / 生效配置
-  pipeline.py               # 主流程调度
+  pipeline.py               # 普通 pinhole 主流程调度
+  dualfisheye/              # 输入/标定 → 透视图及 mask → 初始化 → 匹配 → rig BAE → 导出
   refinement.py             # Stage B：连接匹配与重建
   types.py                  # Stage A 状态
   refinement_config.py      # 后端配置适配（默认值来自同一 YAML）
@@ -324,7 +360,26 @@ ffba/
   reporting/                # 统计、深度导出、group 可视化
 ```
 
-旧 `algos/` 暂时保留，正式管道不再导入它。旧 `utils` 路径仅保留少量转发，避免历史分析脚本复制实现。
+双鱼眼正式链路由 `ffba/dualfisheye/pipeline.py` 串联：
+
+```text
+inputs.py / video.py        # 配对图片、同步抽帧与输入约定
+insv.py / calibration_source.py  # 元数据解析、镜头绑定、源像素标定转换
+preparation.py / masks.py   # 一次性生成十视图与一致的有效 mask
+initialization.py           # panorama 双序列桥接 / drone 单镜头轨迹
+rig_bootstrap.py            # drone 无人工外参时的小规模共享旋转估计
+matching.py                # 正式透视图上的 SIFT + LoMa
+scene.py / bae.py / reconstruction.py  # rig 模型、优化、筛选
+export.py / fastgs.py / sky.py  # 下游输出与脚本使用的转换能力
+```
+
+已删除无引用的旧 MERG3R 入口、重复 BAE 实现及旧 `algos` 算法。正式入口统一为 `run.py`；
+`run.sh` 仅转发其参数。`algos/lingbot_depth_refine.py`、少量 `utils` 转发以及实验标定模块
+仍由现有 `scripts/` 使用，暂时保留；本次未整理 `scripts/`。
+`calibration.py`、`source_refinement.py`、`evaluation.py` 供历史实验脚本使用，
+不参与上述正式链路。旧 YAML 的 `initialization_strategy: front_only` 改用
+`profile: drone` 加 `ground_camera`；`initialization_projection` 试验字段已移除，
+Pi3X、匹配和 BAE 统一使用当前源标定生成的透视图。
 [旧流程与实验 CLI](docs/legacy_pipeline.md) 仅供历史对照，不能直接用于新入口。
 设计和验证记录见 [整理方案](.ai/plan/pipeline_cleanup_design.md)。
 
@@ -341,4 +396,9 @@ python -m pytest -q tests
 
 `--help` 不加载 torch 或模型。完整测试需要 torch、pycolmap 与 pygluemap；CPU 主机可运行配置及匹配数据逻辑测试，不能替代 GPU 端到端验收。
 
-当前整理版已通过远程 **106 项测试**及 **5 次 8 图 GPU 全流程验证**，覆盖先验/前馈、两种 prior、有序/乱序、深度 fallback 与多子集对齐。详细产物与结论边界见整理方案；尚未完成 789 图质量 A/B。
+本次双鱼眼整理通过 **370 项回归测试**（含 CUDA rig BAE），并用真实 03、04 数据验证输入标定；
+03 的自动镜头绑定与旧显式 mapping 数值一致。新增无人机 SIFT 初始化在 04 的已有投影图上
+重新提取与匹配，CPU 约 38 秒，609 个内点覆盖 8/8 采样时刻，角误差中位数 0.119°、P90 0.260°。
+本次未重跑整套 SfM / 高斯训练，也没有新增完整重建质量 A/B。
+
+较早的普通 pinhole 整理版曾通过远程 **106 项测试**及 **5 次 8 图 GPU 全流程验证**，覆盖先验/前馈、两种 prior、有序/乱序、深度 fallback 与多子集对齐。详细产物与结论边界见整理方案；尚未完成 789 图质量 A/B。

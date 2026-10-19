@@ -17,7 +17,7 @@ def validate_output_location(args, output_dir):
 
 
 def resolve_input(args, output_dir):
-    """Resolve paired frames and coarse or explicitly mapped INSV calibration."""
+    """Resolve paired frames and coarse or metadata-bound INSV calibration."""
     source = Path(args.dataset).expanduser()
     validate_output_location(args, output_dir)
     if args.dualfish_input_type == "images":
@@ -27,6 +27,8 @@ def resolve_input(args, output_dir):
         selected = pairs[::args.subsample]
         if args.num_images > 0:
             selected = selected[:args.num_images]
+        if len(selected) < 3:
+            raise ValueError("Dual-fisheye reconstruction requires at least three synchronized frame pairs")
         report = {
             "input_type": "images",
             "source": str(source.resolve()),
@@ -55,7 +57,12 @@ def resolve_input(args, output_dir):
                 fov=args.dualfish_source_fov,
                 radius_scale=args.dualfish_radius_scale,
             )
-            report["calibration_policy"] = "INSV metadata with explicit existing-frame lens/pixel mapping"
+            report["calibration_policy"] = (
+                "INSV metadata with explicit existing-frame lens/pixel mapping"
+                if args.dualfish_insv_mapping_json else
+                "INSV metadata; camera folders follow original stream ordinals and full-frame uniform resize"
+            )
+            report["calibration_mapping"] = selection.get("mapping")
             report["calibration_insv"] = str(Path(args.dualfish_insv_calibration_path).expanduser().resolve())
         return source.resolve(), calibrations, selection, report
     if args.dualfish_input_type == "insv":

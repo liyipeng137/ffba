@@ -11,6 +11,8 @@ input:
   stage2_scale_factor: 0
 dualfisheye:
   input_type: images # images: camera1/camera2 folders; insv: original video(s) + metadata.
+  profile: panorama # panorama: two Pi3X sequences + bridges; drone: one ground-facing sequence.
+  ground_camera: "" # Drone only: explicitly select camera1 or camera2; stream order does not imply direction.
   max_frame_pairs: 200 # INSV: uniform budget, or a guard with sampling_fps; -1 disables the cap only when sampling_fps > 0.
   sampling_fps: 0.0 # INSV: 0 preserves uniform sampling and its existing caches; positive values sample nearest PTS at this rate.
   insv_companion_path: "" # Optional second single-stream INSV; canonical _00_/_10_ siblings are discovered.
@@ -19,9 +21,7 @@ dualfisheye:
   work_size: 1024
   source_fov: 200.0 # 未标定的等距投影初值，不是相机测量值。
   radius_scale: 1.0416666666666667
-  initialization_projection: source # estimated permits coarse Pi3X warmstarts with calibrated matching/BA.
-  initialization_strategy: dual_sequence # front_only uses only camera1 center Pi3X and an explicit shared initial rig.
-  initial_rig_path: "" # front_only only: JSON with back_from_rig (proper 4x4 transform) and nonempty evidence.
+  initial_rig_path: "" # Drone only: optional calibrated back_from_rig JSON; otherwise bootstrap shared rotation with SIFT.
   detector: yolov8n.pt
   low_size: 280
   sequence_order: temporal

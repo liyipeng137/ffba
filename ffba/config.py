@@ -110,10 +110,10 @@ def validate(config):
     choices = {
         "input.format": {"pinhole", "dualfisheye"},
         "dualfisheye.input_type": {"images", "insv"},
+        "dualfisheye.profile": {"panorama", "drone"},
+        "dualfisheye.ground_camera": {"", "camera1", "camera2"},
         "dualfisheye.back_view": {"center", "left", "right", "up", "down"},
         "dualfisheye.sequence_order": {"temporal", "appearance"},
-        "dualfisheye.initialization_projection": {"source", "estimated"},
-        "dualfisheye.initialization_strategy": {"dual_sequence", "front_only"},
         "pipeline.mode": {"standard", "lite"},
         "pipeline.input_order": {"ordered", "unordered"},
         "prior.vggsfm.group_strategy": {"projected_overlap", "sift_pose_dino"},
@@ -202,8 +202,11 @@ def validate(config):
             "LoMa lite has no observation cap; set bae.max_observations to 0"
         )
     if values["input_format"] == "dualfisheye":
-        if (values["dualfish_initialization_strategy"] == "front_only") != bool(values["dualfish_initial_rig_path"]):
-            raise ValueError("dualfisheye.front_only requires initial_rig_path; dual_sequence must leave initial_rig_path empty")
+        if values["dualfish_profile"] == "drone":
+            if not values["dualfish_ground_camera"]:
+                raise ValueError("dualfisheye.profile=drone requires explicit ground_camera: camera1 or camera2")
+        elif values["dualfish_ground_camera"] or values["dualfish_initial_rig_path"]:
+            raise ValueError("ground_camera and initial_rig_path require dualfisheye.profile=drone")
         if values["dualfish_sampling_fps"] < 0:
             raise ValueError("dualfisheye.sampling_fps must be nonnegative")
         maximum = values["dualfish_max_frame_pairs"]
@@ -226,8 +229,8 @@ def validate(config):
                 raise ValueError("dualfisheye.sampling_fps requires dualfisheye.input_type=insv")
             if values["dualfish_insv_companion_path"]:
                 raise ValueError("INSV companion requires dualfisheye.input_type=insv")
-            if bool(values["dualfish_insv_calibration_path"]) != bool(values["dualfish_insv_mapping_json"]):
-                raise ValueError("Image calibration requires both insv_calibration_path and insv_mapping_json")
+            if values["dualfish_insv_mapping_json"] and not values["dualfish_insv_calibration_path"]:
+                raise ValueError("Image insv_mapping_json requires insv_calibration_path")
         elif values["dualfish_insv_calibration_path"]:
             raise ValueError("INSV input reads calibration from dataset; insv_calibration_path is for images")
         if values["bae_optimize_intrinsics"]:
@@ -489,12 +492,12 @@ FIELD_TYPES = {
 
 for _key, _kind in {
     "input_type": "str", "max_frame_pairs": "int", "sampling_fps": "float",
+    "profile": "str", "ground_camera": "str",
     "insv_companion_path": "str", "insv_calibration_path": "str", "insv_mapping_json": "str",
     "work_size": "int", "source_fov": "float", "radius_scale": "float",
     "detector": "str", "low_size": "int", "back_view": "str",
     "sequence_order": "str",
-    "initialization_projection": "str",
-    "initialization_strategy": "str", "initial_rig_path": "str",
+    "initial_rig_path": "str",
     "bridge_batches": "int", "bridge_captures": "int", "bridge_pose_conditioning": "bool",
     "pose_neighbors": "int", "sift_center_budget": "int", "sift_side_budget": "int",
     "loma_center_budget": "int", "loma_side_budget": "int", "optimize_extrinsics": "bool",

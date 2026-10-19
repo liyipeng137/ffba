@@ -33,9 +33,9 @@ def arguments(dataset, output, kind):
 
 
 def test_images_use_coarse_calibration_without_reading_insv(tmp_path, monkeypatch):
-    dataset = source_pairs(tmp_path / "images", 5)
+    dataset = source_pairs(tmp_path / "images", 7)
     args = arguments(dataset, tmp_path / "out", "images")
-    args.subsample, args.num_images = 2, 2
+    args.subsample, args.num_images = 2, 3
     def forbidden(*args, **kwargs):
         raise AssertionError("Image input must not read video or factory parameters")
     monkeypatch.setitem(sys.modules, "ffba.dualfisheye.video",
@@ -43,12 +43,24 @@ def test_images_use_coarse_calibration_without_reading_insv(tmp_path, monkeypatc
     resolved, calibrations, selection, report = resolve_input(args, tmp_path / "out")
     assert resolved == dataset.resolve() and calibrations is None
     assert selection["selected"] == "estimated"
-    assert report["available_frame_pairs"] == 5 and report["selected_frame_pairs"] == 2
+    assert report["available_frame_pairs"] == 7 and report["selected_frame_pairs"] == 3
 
 
-@pytest.mark.parametrize("kind", ["images", "insv", "images_with_insv"])
-@pytest.mark.parametrize("initialization_strategy", ["dual_sequence", "front_only"])
-def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeypatch, kind, initialization_strategy):
+@pytest.mark.parametrize("subsample,limit", [(2, -1), (1, 2)])
+def test_image_reconstruction_rejects_insufficient_selected_pairs_before_calibration(tmp_path, monkeypatch, subsample, limit):
+    dataset = source_pairs(tmp_path / "images", 3)
+    args = arguments(dataset, tmp_path / "out", "images")
+    args.subsample, args.num_images = subsample, limit
+    args.dualfish_insv_calibration_path = str(tmp_path / "metadata.insv")
+    monkeypatch.setattr("ffba.dualfisheye.calibration_source.select_source_calibration",
+                        lambda *a, **k: pytest.fail("Too few selected pairs must fail before calibration or models"))
+    with pytest.raises(ValueError, match="at least three"):
+        resolve_input(args, tmp_path / "out")
+
+
+@pytest.mark.parametrize("kind", ["images", "insv", "images_with_insv", "images_with_insv_auto"])
+@pytest.mark.parametrize("profile", ["panorama", "drone"])
+def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeypatch, kind, profile):
     from ffba.dualfisheye import pipeline
 
     dataset = source_pairs(tmp_path / "frames")
@@ -57,13 +69,15 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     output = tmp_path / "output"
     args = arguments(original, output, input_type)
     args.dualfish_work_size = 32
-    args.dualfish_initialization_strategy = initialization_strategy
-    args.dualfish_bae_matrix_free_normal = initialization_strategy == "front_only"
-    if initialization_strategy == "front_only":
+    args.dualfish_profile = profile
+    args.dualfish_bae_matrix_free_normal = profile == "drone"
+    if profile == "drone":
+        args.dualfish_ground_camera = "camera2"
         args.dualfish_initial_rig_path = str(tmp_path / "initial_rig.json")
-    if kind == "images_with_insv":
+    if kind.startswith("images_with_insv"):
         args.dualfish_insv_calibration_path = str(tmp_path / "calibration.insv")
-        args.dualfish_insv_mapping_json = str(tmp_path / "mapping.json")
+        if kind == "images_with_insv":
+            args.dualfish_insv_mapping_json = str(tmp_path / "mapping.json")
     factory = [MeiCalibration(64, 64, 31.5, 31.5, 33.3333, 2.0, 80.0)] * 2
     calls = []
     calibration_calls = []
@@ -114,7 +128,8 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     manifest = json.loads((output / "prepared/prepared_manifest.json").read_text())
     assert len(manifest["images"]) == 30
     assert summary["source_dataset"] == str(dataset.resolve())
-    assert initialization_calls[0]["initialization_strategy"] == initialization_strategy
+    assert initialization_calls[0]["profile"] == profile
+    assert initialization_calls[0]["ground_camera"] == args.dualfish_ground_camera
     assert refinement_calls[0]["matrix_free_normal"] == args.dualfish_bae_matrix_free_normal
     assert initialization_calls[0]["initial_rig_path"] == args.dualfish_initial_rig_path
     assert summary["input_type"] == input_type
@@ -123,7 +138,7 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     assert {c["model"] for c in manifest["source_calibrations"]} == {expected_model}
     assert summary["source_calibration"]["selected"] == ("insv" if uses_insv_calibration else "estimated")
     assert bool(calls) == (kind == "insv")
-    assert bool(calibration_calls) == (kind == "images_with_insv")
+    assert bool(calibration_calls) == kind.startswith("images_with_insv")
     if calibration_calls:
         assert calibration_calls == [(dataset.resolve(), {
             "mode": "insv",

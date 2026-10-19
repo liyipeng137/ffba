@@ -1,4 +1,4 @@
-"""Two lens-local Pi3X sequences connected by shared-image bridge batches."""
+"""Panorama two-sequence and drone ground-lens Pi3X initialization."""
 
 import gc
 import hashlib
@@ -19,6 +19,7 @@ from .alignment import (
     transform_prediction,
 )
 from .geometry import VIEW_NAMES, expand_rig_poses
+from .rig_bootstrap import bootstrap_initial_rig
 
 
 def _serializable(value):
@@ -55,10 +56,16 @@ def _load_initial_rig(path):
     return matrix, {"path": str(path), "sha256": hashlib.sha256(payload).hexdigest(), "evidence": evidence}
 
 
-def _finish_front_only(manifest, lookup, captures, front, front_report, output, config, fingerprint,
-                       back_from_rig, rig_source, started, front_cache_reused):
-    front_poses = to_homogeneous(front["extrinsic"])
+def _finish_single_lens(manifest, lookup, captures, prediction, sequence_report, output, config, fingerprint,
+                        back_from_rig, rig_source, started, sequence_cache_reused, ground_lens,
+                        legacy_front_only=False):
+    predicted_poses = to_homogeneous(prediction["extrinsic"])
+    # The canonical rig reference remains camera1 for either ground camera.
+    front_poses = (predicted_poses if ground_lens == 0
+                   else np.linalg.inv(back_from_rig)[None] @ predicted_poses)
     back_poses = back_from_rig[None] @ front_poses
+    ground_camera = f"camera{ground_lens + 1}"
+    skipped = {"status": "skipped", "reason": f"drone profile uses only {ground_camera} center images for Pi3X"}
     records = [lookup[t, lens, view] for t in captures for lens in (0, 1) for view in VIEW_NAMES]
     result = {
         "rig_from_world": front_poses,
@@ -69,32 +76,40 @@ def _finish_front_only(manifest, lookup, captures, front, front_report, output, 
         "front_unconstrained": front_poses,
         # Retain the legacy NPZ key, with explicit provenance in this report.
         "back_unconstrained": back_poses,
-        "back_independently_predicted": np.asarray(False),
+        "front_independently_predicted": np.asarray(ground_lens == 0),
+        "back_independently_predicted": np.asarray(ground_lens == 1),
         "intrinsics": np.asarray(manifest["work_intrinsics"]),
     }
     report = {
         "fingerprint": fingerprint, "configuration": config,
-        "initialization_strategy": "front_only", "front": front_report,
-        "front_sequence_cache_reused": front_cache_reused,
-        "back": {"status": "skipped", "reason": "front_only uses only physical camera1 center images for Pi3X"},
+        "profile": "drone", "ground_camera": ground_camera,
+        "initialization_strategy": "front_only" if legacy_front_only else "single_lens",
+        "front": sequence_report if ground_lens == 0 else skipped,
+        "back": sequence_report if ground_lens == 1 else skipped,
+        "ground_sequence_cache_reused": sequence_cache_reused,
+        "front_sequence_cache_reused": sequence_cache_reused and ground_lens == 0,
         "bridges": [], "selected_bridge": None,
-        "bridge_status": "skipped; no independent rear sequence to align",
+        "bridge_status": "skipped; only one physical lens sequence was predicted",
         "rig_quality": {
-            "method": "explicit_initial_rig", "status": "not_estimated_from_synchronized_poses",
+            "method": rig_source.get("method", "explicit_initial_rig"),
+            "status": "not_estimated_from_synchronized_poses",
             "baseline_scene_units": float(np.linalg.norm(back_from_rig[:3, 3])),
             "initial_baseline_is_zero": bool(np.all(back_from_rig[:3, 3] == 0)),
         },
         "initial_rig_source": rig_source,
-        "pose_recovery": {"status": "skipped", "reason": "no independent rear trajectory", "recovered_capture_positions": []},
-        "pose_provenance": {"front_unconstrained": "Pi3X front center sequence",
-                            "back_unconstrained": "derived as supplied back_from_rig @ front_unconstrained; not independently predicted"},
+        "pose_recovery": {"status": "skipped", "reason": "no independent second trajectory", "recovered_capture_positions": []},
+        "pose_provenance": {
+            "front_unconstrained": ("Pi3X camera1 center sequence" if ground_lens == 0 else
+                                    "derived as inverse(back_from_rig) @ Pi3X camera2 center poses; not independently predicted"),
+            "back_unconstrained": ("Pi3X camera2 center sequence" if ground_lens == 1 else
+                                   "derived as back_from_rig @ Pi3X camera1 center poses; not independently predicted")},
         "back_from_rig": back_from_rig.tolist(),
         "num_formal_images": len(records), "num_rig_frames": len(captures),
         "auxiliary_cameras_in_final_model": 0, "seconds": time.time() - started,
     }
     np.savez_compressed(output / "rig_initialization.npz", **result)
     (output / "initialization_report.json").write_text(json.dumps(report, indent=2))
-    print("[DUALFISH] Front-only initialization complete; rear sequence and bridges skipped", flush=True)
+    print(f"[DUALFISH] Drone initialization complete from {ground_camera}; other sequence and bridges skipped", flush=True)
     return result, report
 
 
@@ -279,21 +294,39 @@ def initialize_dataset(
     bridge_captures=8,
     bridge_pose_conditioning=False,
     sequence_order="temporal",
-    initialization_strategy="dual_sequence",
+    initialization_strategy=None,
     initial_rig_path="",
+    profile="panorama",
+    ground_camera="",
 ):
-    if initialization_strategy not in {"dual_sequence", "front_only"}:
+    # Keep the diagnostic scripts' old keyword API without exposing two ways to
+    # choose a profile in the main configuration surface.
+    legacy_front_only = initialization_strategy == "front_only"
+    if initialization_strategy not in {None, "dual_sequence", "front_only"}:
         raise ValueError("initialization_strategy must be dual_sequence or front_only")
-    if (initialization_strategy == "front_only") != bool(initial_rig_path):
+    if profile not in {"panorama", "drone"}:
+        raise ValueError("profile must be panorama or drone")
+    if initialization_strategy is not None and (profile != "panorama" or ground_camera):
+        raise ValueError("Use profile/ground_camera or legacy initialization_strategy, not both")
+    if initialization_strategy is not None and legacy_front_only != bool(initial_rig_path):
         raise ValueError("front_only requires initial_rig_path; dual_sequence must leave it empty")
+    if legacy_front_only:
+        profile, ground_camera = "drone", "camera1"
+    single_lens = profile == "drone"
+    if single_lens and ground_camera not in {"camera1", "camera2"}:
+        raise ValueError("drone profile requires explicit ground_camera=camera1 or camera2; lens ordinals do not identify up/down")
+    if not single_lens and (ground_camera or initial_rig_path):
+        raise ValueError("panorama profile must leave ground_camera and initial_rig_path empty")
+    ground_lens = 0 if ground_camera != "camera2" else 1
+    started = time.time()
     initial_rig, rig_source = _load_initial_rig(initial_rig_path) if initial_rig_path else (None, None)
     if low_size <= 0 or low_size % 14:
         raise ValueError("Pi3X low_size must be a positive multiple of 14")
-    if not 2 <= overlap < subset_size or (initialization_strategy == "dual_sequence" and (bridge_batches < 1 or bridge_captures < 3)):
+    if not 2 <= overlap < subset_size or (not single_lens and (bridge_batches < 1 or bridge_captures < 3)):
         raise ValueError(
             "Require overlap>=2, subset_size>overlap and bridge_captures>=3"
         )
-    if (initialization_strategy == "dual_sequence" and back_view not in VIEW_NAMES) or capture_stride <= 0:
+    if (not single_lens and back_view not in VIEW_NAMES) or capture_stride <= 0:
         raise ValueError("Invalid main view or capture stride")
     if sequence_order not in {"temporal", "appearance"}:
         raise ValueError("sequence_order must be temporal or appearance")
@@ -323,12 +356,26 @@ def initialize_dataset(
         "version": 3,
     }
     config["bridge_pose_conditioning"] = bridge_pose_conditioning
-    if initialization_strategy == "front_only":
+    if single_lens:
         # Preserve the exact legacy dual-sequence cache protocol by adding
         # strategy/file identity only for the new initialization branch.
         for key in ("back_view", "bridge_batches", "bridge_captures", "bridge_pose_conditioning"):
             config.pop(key)
-        config.update(initialization_strategy="front_only", initial_rig_source=rig_source, version=4)
+        if legacy_front_only:
+            config.update(initialization_strategy="front_only", version=4)
+        else:
+            config.update(profile="drone", ground_camera=ground_camera,
+                          initial_rig_mode="explicit" if initial_rig_path else "sift_rotation", version=5)
+            # Refuse a changed profile/projection before spending CPU time on
+            # SIFT. Source identity is compared again after loading the rig.
+            prior_path = output / "initialization_configuration.json"
+            if prior_path.exists():
+                prior = json.loads(prior_path.read_text())["configuration"]
+                if {key: value for key, value in prior.items() if key != "initial_rig_source"} != config:
+                    raise ValueError("Initialization cache differs; use a separate output directory")
+        if initial_rig is None:
+            initial_rig, rig_source = bootstrap_initial_rig(prepared_dir, output / "rig_bootstrap", captures)
+        config["initial_rig_source"] = rig_source
     fingerprint = hashlib.sha256(
         json.dumps(config, sort_keys=True).encode()
     ).hexdigest()
@@ -352,27 +399,27 @@ def initialize_dataset(
     torch.set_num_threads(8)
     torch.manual_seed(42)
     np.random.seed(42)
-    started = time.time()
     lookup = {
         (r["capture_index"], r["lens_index"], r["view_name"]): r
         for r in manifest["images"]
     }
-    main_views = [(0, "center")]
-    if initialization_strategy == "dual_sequence":
+    main_views = [(ground_lens if single_lens else 0, "center")]
+    if not single_lens:
         main_views.append((1, back_view))
     main_records = [[lookup[t, lens, view] for t in captures] for lens, view in main_views]
     K = np.asarray(manifest["work_intrinsics"]) * low_size / manifest["work_size"]
     K[2, 2] = 1
-    front_cache_reused = all((output / "front" / name).is_file() for name in ("merged.npz", "alignment.json"))
+    sequence_output = output / ("ground_camera2" if single_lens and ground_lens == 1 else "front")
+    front_cache_reused = all((sequence_output / name).is_file() for name in ("merged.npz", "alignment.json"))
     model = None
-    if initialization_strategy != "front_only" or not front_cache_reused:
+    if not single_lens or not front_cache_reused:
         from ffba.initialization.feedforward import load_model
 
         model, device = load_model(device=device)
     front, front_report = _lens_sequence(
         prepared_dir,
         main_records[0],
-        output / "front",
+        sequence_output,
         model,
         low_size,
         K,
@@ -382,10 +429,10 @@ def initialize_dataset(
         splitting_type,
         sequence_order,
     )
-    if initialization_strategy == "front_only":
-        result, report = _finish_front_only(
+    if single_lens:
+        result, report = _finish_single_lens(
             manifest, lookup, captures, front, front_report, output, config, fingerprint,
-            initial_rig, rig_source, started, front_cache_reused,
+            initial_rig, rig_source, started, front_cache_reused, ground_lens, legacy_front_only,
         )
         del model
         gc.collect()

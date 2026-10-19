@@ -54,25 +54,8 @@ def run_pipeline(args):
 
     if args.device.startswith("cuda"):
         torch.cuda.empty_cache()
-    initialization_prepared = prepared
-    if (
-        args.dualfish_initialization_projection == "estimated"
-        and calibrations is not None
-    ):
-        initialization_prepared = output / "prepared_initialization"
-        prepare_dataset(
-            dataset,
-            initialization_prepared,
-            args.dualfish_work_size,
-            source_fov=args.dualfish_source_fov,
-            radius_scale=args.dualfish_radius_scale,
-            subsample=args.subsample,
-            num_captures=args.num_images,
-            mask_config=mask_config,
-            source_mask_prepared_dir=prepared,
-        )
     _, initialization_report = initialize_dataset(
-        initialization_prepared,
+        prepared,
         initialization,
         device=args.device,
         low_size=args.dualfish_low_size,
@@ -84,7 +67,8 @@ def run_pipeline(args):
         bridge_batches=args.dualfish_bridge_batches,
         bridge_captures=args.dualfish_bridge_captures,
         bridge_pose_conditioning=args.dualfish_bridge_pose_conditioning,
-        initialization_strategy=args.dualfish_initialization_strategy,
+        profile=args.dualfish_profile,
+        ground_camera=args.dualfish_ground_camera,
         initial_rig_path=args.dualfish_initial_rig_path,
     )
     _, sift_report = match_sift_dataset(
@@ -138,6 +122,7 @@ def run_pipeline(args):
     summary = {
         "input_format": "dualfisheye",
         "input_type": args.dualfish_input_type,
+        "profile": args.dualfish_profile,
         "input": input_report,
         "source_dataset": str(dataset),
         "num_captures": len(manifest["captures"]),
@@ -145,8 +130,6 @@ def run_pipeline(args):
         "auxiliary_cameras_in_final_model": 0,
         "prepared_fingerprint": manifest["fingerprint"],
         "source_calibration": calibration_selection,
-        "initialization_projection": args.dualfish_initialization_projection,
-        "initialization_prepared_dir": str(initialization_prepared.resolve()),
         "initialization": initialization_report,
         "sift": sift_report,
         "loma": loma_report,

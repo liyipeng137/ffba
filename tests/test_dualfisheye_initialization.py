@@ -172,3 +172,154 @@ def test_dual_sequence_reuses_exact_legacy_initialization_protocol(tmp_path):
 def test_initialization_rejects_ambiguous_strategy_and_rig_arguments(tmp_path, strategy, path):
     with pytest.raises(ValueError, match="initialization_strategy|requires initial_rig_path"):
         initialize_dataset(tmp_path, tmp_path, initialization_strategy=strategy, initial_rig_path=path)
+
+
+def test_drone_camera2_uses_canonical_rig_and_preserves_all_ten_views(tmp_path, monkeypatch):
+    from scipy.spatial.transform import Rotation
+
+    prepared, output, manifest, prediction, sequence_report, camera2_poses, rig, rig_path = front_only_fixture(tmp_path)
+    # A non-involutory transform with translation catches wrong composition and
+    # inversion, which a zero-baseline 180-degree test can conceal.
+    rig[:3, :3] = Rotation.from_euler("xyz", [17, 133, -9], degrees=True).as_matrix()
+    rig[:3, 3] = [0.3, -0.1, 0.07]
+    rig_path.write_text(json.dumps({"back_from_rig": rig.tolist(), "evidence": "synthetic rig"}))
+    (output / "front").rename(output / "ground_camera2")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Cached camera2 drone initialization must not load a model, infer, or bootstrap")
+
+    monkeypatch.setitem(sys.modules, "ffba.initialization.feedforward", SimpleNamespace(load_model=forbidden))
+    monkeypatch.setattr(initialization, "bootstrap_initial_rig", forbidden)
+    monkeypatch.setattr(initialization, "_infer", forbidden)
+    result, report = initialize_dataset(prepared, output, low_size=28, profile="drone",
+                                        ground_camera="camera2", initial_rig_path=rig_path)
+    camera1_poses = np.linalg.inv(rig)[None] @ camera2_poses
+    np.testing.assert_allclose(result["rig_from_world"], camera1_poses)
+    np.testing.assert_allclose(result["back_unconstrained"], camera2_poses, atol=1e-14)
+    np.testing.assert_allclose(result["extrinsics"], expand_rig_poses(camera1_poses, rig).reshape(-1, 4, 4))
+    np.testing.assert_array_equal(result["image_ids"], [record["image_id"] for record in manifest["images"]])
+    assert result["back_independently_predicted"] and not result["front_independently_predicted"]
+    assert report["front"]["status"] == "skipped" and report["back"] == sequence_report
+    assert report["ground_camera"] == "camera2" and report["ground_sequence_cache_reused"]
+    assert report["bridges"] == [] and not report["front_sequence_cache_reused"]
+    assert not (output / "back").exists()
+    with pytest.raises(ValueError, match="cache differs"):
+        initialize_dataset(prepared, output, low_size=28, profile="drone",
+                           ground_camera="camera1", initial_rig_path=rig_path)
+
+
+def test_drone_automatic_bootstrap_precedes_model_and_reuses_cached_sequence(tmp_path, monkeypatch):
+    prepared, output, _, _, _, poses, rig, _ = front_only_fixture(tmp_path)
+    calls = []
+
+    def bootstrap(prepared_path, output_path, captures):
+        calls.append((prepared_path, output_path, captures))
+        return rig, {"method": "sift_shared_rotation_zero_translation", "fingerprint": "synthetic-bootstrap"}
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Already cached ground sequence must not load/infer Pi3X")
+
+    monkeypatch.setattr(initialization, "bootstrap_initial_rig", bootstrap)
+    monkeypatch.setitem(sys.modules, "ffba.initialization.feedforward", SimpleNamespace(load_model=forbidden))
+    result, report = initialize_dataset(prepared, output, low_size=28, profile="drone", ground_camera="camera1")
+    assert calls == [(prepared.resolve(), output.resolve() / "rig_bootstrap", [0, 1, 2])]
+    np.testing.assert_array_equal(result["rig_from_world"], poses)
+    assert report["rig_quality"]["method"] == "sift_shared_rotation_zero_translation"
+
+
+@pytest.mark.parametrize("ground_camera", ["camera1", "camera2"])
+@pytest.mark.parametrize("explicit_rig", [False, True])
+def test_drone_selects_only_ground_center_for_fresh_inference(tmp_path, monkeypatch, ground_camera, explicit_rig):
+    prepared, output, _, prediction, sequence_report, _, rig, rig_path = front_only_fixture(tmp_path, cache=False)
+    seen, loads, bootstraps = [], [], []
+
+    def load_model(**kwargs):
+        loads.append(kwargs)
+        assert len(bootstraps) == (0 if explicit_rig else 1)
+        return object(), "cpu"
+
+    monkeypatch.setitem(sys.modules, "ffba.initialization.feedforward", SimpleNamespace(load_model=load_model))
+
+    def bootstrap(*args):
+        assert not explicit_rig, "An explicit rig must bypass SIFT bootstrap entirely"
+        bootstraps.append(args)
+        return rig, {"method": "sift_shared_rotation_zero_translation", "fingerprint": "synthetic-bootstrap"}
+
+    def sequence(_prepared, records, sequence_output, *args):
+        seen.append((records, sequence_output))
+        return prediction, sequence_report
+
+    monkeypatch.setattr(initialization, "_lens_sequence", sequence)
+    monkeypatch.setattr(initialization, "bootstrap_initial_rig", bootstrap)
+    result, report = initialize_dataset(prepared, output, low_size=28, profile="drone", ground_camera=ground_camera,
+                                        initial_rig_path=rig_path if explicit_rig else "")
+    lens = int(ground_camera[-1]) - 1
+    assert len(loads) == len(seen) == 1
+    assert {(r["lens_index"], r["view_name"]) for r in seen[0][0]} == {(lens, "center")}
+    assert seen[0][1] == output / ("front" if lens == 0 else "ground_camera2")
+    assert report["bridges"] == [] and result["extrinsics"].shape == (30, 4, 4)
+    assert len(bootstraps) == (0 if explicit_rig else 1)
+
+
+def test_drone_explicit_rig_content_and_profile_bind_initialization_cache(tmp_path):
+    prepared, output, _, _, _, _, _, rig_path = front_only_fixture(tmp_path)
+    initialize_dataset(prepared, output, low_size=28, profile="drone", ground_camera="camera1", initial_rig_path=rig_path)
+    with pytest.raises(ValueError, match="cache differs"):
+        initialize_dataset(prepared, output, low_size=28, profile="panorama")
+    rig = json.loads(rig_path.read_text())
+    rig["evidence"] = "different calibration content at the same path"
+    rig_path.write_text(json.dumps(rig))
+    with pytest.raises(ValueError, match="cache differs"):
+        initialize_dataset(prepared, output, low_size=28, profile="drone", ground_camera="camera1", initial_rig_path=rig_path)
+
+
+def test_drone_refuses_old_estimated_projection_cache_with_calibrated_preparation(tmp_path):
+    prepared, output, manifest, _, _, _, _, rig_path = front_only_fixture(tmp_path)
+    manifest["fingerprint"] = "legacy-estimated-coarse-projection"
+    (prepared / "prepared_manifest.json").write_text(json.dumps(manifest))
+    initialize_dataset(prepared, output, low_size=28, profile="drone", ground_camera="camera1", initial_rig_path=rig_path)
+    calibrated = tmp_path / "calibrated-prepared"
+    calibrated.mkdir()
+    manifest["fingerprint"] = "native-insv-calibrated-projection"
+    (calibrated / "prepared_manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Initialization cache differs"):
+        initialize_dataset(calibrated, output, low_size=28, profile="drone", ground_camera="camera1", initial_rig_path=rig_path)
+
+
+def test_drone_automatic_rig_protocol_identity_binds_initialization_cache(tmp_path, monkeypatch):
+    prepared, output, _, _, _, _, rig, _ = front_only_fixture(tmp_path)
+    protocol = {"fingerprint": "bootstrap-protocol-a"}
+    monkeypatch.setattr(initialization, "bootstrap_initial_rig", lambda *args: (rig, dict(protocol)))
+    initialize_dataset(prepared, output, low_size=28, profile="drone", ground_camera="camera1")
+    protocol["fingerprint"] = "bootstrap-protocol-b"
+    with pytest.raises(ValueError, match="cache differs"):
+        initialize_dataset(prepared, output, low_size=28, profile="drone", ground_camera="camera1")
+
+
+def test_changed_drone_profile_source_is_rejected_before_automatic_sift(tmp_path, monkeypatch):
+    prepared, output, manifest, _, _, _, rig, _ = front_only_fixture(tmp_path)
+    monkeypatch.setattr(initialization, "bootstrap_initial_rig", lambda *args: (rig, {"fingerprint": "bootstrap-a"}))
+    initialize_dataset(prepared, output, low_size=28, profile="drone", ground_camera="camera1")
+
+    def forbidden(*args):
+        raise AssertionError("An incompatible initialization cache must fail before SIFT bootstrap")
+
+    monkeypatch.setattr(initialization, "bootstrap_initial_rig", forbidden)
+    for changed in ({"ground_camera": "camera2"}, {"prepared_fingerprint": "calibrated-source"}):
+        if "prepared_fingerprint" in changed:
+            manifest["fingerprint"] = changed["prepared_fingerprint"]
+            (prepared / "prepared_manifest.json").write_text(json.dumps(manifest))
+        with pytest.raises(ValueError, match="cache differs"):
+            initialize_dataset(prepared, output, low_size=28, profile="drone", ground_camera=changed.get("ground_camera", "camera1"))
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    ({"profile": "drone"}, "requires explicit ground_camera"),
+    ({"profile": "drone", "ground_camera": "auto"}, "requires explicit ground_camera"),
+    ({"profile": "panorama", "ground_camera": "camera1"}, "must leave"),
+    ({"profile": "panorama", "initial_rig_path": "rig.json"}, "must leave"),
+    ({"profile": "drone", "ground_camera": "camera1", "initialization_strategy": "front_only"}, "not both"),
+])
+def test_profile_rejects_ambiguous_lens_identity_before_reading_files(tmp_path, kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        initialize_dataset(tmp_path, tmp_path, **kwargs)

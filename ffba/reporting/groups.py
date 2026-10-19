@@ -6,8 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
-from ffba import api as ref
-from ffba.refinement import _save_work_images, _write_json
+from ffba.geometry import camera_centers_from_w2c, camera_viewing_axes_from_w2c
+from ffba.matching.projected_overlap import build_projected_overlap_groups
+from ffba.matching.vggsfm_groups import build_vggsfm_groups
+from ffba.reporting.artifacts import _save_work_images, _write_json
 
 
 def _link_or_copy_image(source, destination):
@@ -159,15 +161,15 @@ def export_vggsfm_groups(
 
     extrinsic = np.asarray(coarse_state.extrinsic, dtype=np.float64)
     pairs = np.asarray(coarse_state.pairs, dtype=np.int64)
-    centers = ref.camera_centers_from_w2c(extrinsic)
-    viewing_axes = ref.camera_viewing_axes_from_w2c(extrinsic)
+    centers = camera_centers_from_w2c(extrinsic)
+    viewing_axes = camera_viewing_axes_from_w2c(extrinsic)
     candidate_details = None
     if selection_strategy == "pose":
         group_args = SimpleNamespace(
             neighbors_per_center=int(neighbors_per_center),
             pair_pose_rotation_threshold=float(pair_pose_rotation_threshold),
         )
-        groups, group_stats = ref.build_vggsfm_groups(
+        groups, group_stats = build_vggsfm_groups(
             group_args,
             pairs,
             len(image_names),
@@ -182,7 +184,7 @@ def export_vggsfm_groups(
             raise ValueError(
                 "retrieval_sim_matrix is required for projected-overlap audit"
             )
-        groups, group_stats, candidate_details = ref.build_projected_overlap_groups(
+        groups, group_stats, candidate_details = build_projected_overlap_groups(
             pairs=pairs,
             extrinsic=extrinsic,
             intrinsics=np.asarray(coarse_state.intrinsic_low, dtype=np.float64),

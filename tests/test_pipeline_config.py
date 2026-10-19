@@ -104,7 +104,8 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     assert args.dualfish_work_size == 1024 and args.dualfish_bridge_pose_conditioning
     assert args.dualfish_sequence_order == "temporal"
     assert args.dualfish_input_type == "images"
-    assert args.dualfish_initialization_strategy == "dual_sequence"
+    assert args.dualfish_profile == "panorama"
+    assert not args.dualfish_ground_camera
     assert not args.dualfish_bae_matrix_free_normal
     assert not args.dualfish_initial_rig_path
     assert not args.dualfish_insv_calibration_path
@@ -153,29 +154,35 @@ def test_insv_config_accepts_uncapped_timestamp_sampling(tmp_path):
     assert args.subsample == 1 and args.num_images == -1
 
 
-def test_existing_fisheye_frames_accept_explicit_insv_calibration_and_mapping(tmp_path):
+@pytest.mark.parametrize("mapping", ["", "existing_frames_mapping.json"])
+def test_existing_fisheye_frames_accept_insv_calibration_with_optional_mapping(tmp_path, mapping):
     config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml").read_text())
     config.setdefault("dualfisheye", {}).update({
         "insv_calibration_path": "calibration.insv",
-        "insv_mapping_json": "existing_frames_mapping.json",
+        "insv_mapping_json": mapping,
     })
     path = tmp_path / "images_with_insv.yaml"
     path.write_text(yaml.safe_dump(config))
     args = parse_args(["--dataset", "images", "--output_dir", "out", "--config", str(path)])
     assert args.dualfish_input_type == "images"
     assert args.dualfish_insv_calibration_path == "calibration.insv"
-    assert args.dualfish_insv_mapping_json == "existing_frames_mapping.json"
+    assert args.dualfish_insv_mapping_json == mapping
     assert not args.dualfish_insv_companion_path
 
 
-def test_front_only_initialization_configuration_requires_explicit_shared_rig(tmp_path):
+@pytest.mark.parametrize("ground_camera", ["camera1", "camera2"])
+@pytest.mark.parametrize("rig_path", ["", "rig.json"])
+def test_drone_configuration_selects_ground_lens_with_optional_shared_rig(tmp_path, ground_camera, rig_path):
     config = yaml.safe_load((DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml").read_text())
-    config.setdefault("dualfisheye", {}).update({"initialization_strategy": "front_only", "initial_rig_path": "rig.json"})
-    path = tmp_path / "front_only.yaml"
+    config.setdefault("dualfisheye", {}).update({
+        "profile": "drone", "ground_camera": ground_camera, "initial_rig_path": rig_path,
+    })
+    path = tmp_path / "drone.yaml"
     path.write_text(yaml.safe_dump(config))
     args = parse_args(["--dataset", "images", "--output_dir", "out", "--config", str(path)])
-    assert args.dualfish_initialization_strategy == "front_only"
-    assert args.dualfish_initial_rig_path == "rig.json"
+    assert args.dualfish_profile == "drone"
+    assert args.dualfish_ground_camera == ground_camera
+    assert args.dualfish_initial_rig_path == rig_path
 
 
 def test_insv_cli_preserves_the_sibling_directory_of_a_symlink(tmp_path):
@@ -201,14 +208,17 @@ def test_insv_cli_preserves_the_sibling_directory_of_a_symlink(tmp_path):
     ("dualfisheye:\n  input_type: insv\n  sampling_fps: true\n", "sampling_fps"),
     ("dualfisheye:\n  input_type: insv\n  sampling_fps: .nan\n", "finite float"),
     ("dualfisheye:\n  sampling_fps: 1\n", "sampling_fps requires"),
-    ("dualfisheye:\n  initialization_strategy: front_only\n", "front_only requires initial_rig_path"),
-    ("dualfisheye:\n  initial_rig_path: rig.json\n", "dual_sequence must leave"),
-    ("dualfisheye:\n  initialization_strategy: guess\n", "initialization_strategy must be one of"),
+    ("dualfisheye:\n  profile: drone\n", "requires explicit ground_camera"),
+    ("dualfisheye:\n  ground_camera: camera1\n", "require.*profile=drone"),
+    ("dualfisheye:\n  initial_rig_path: rig.json\n", "require.*profile=drone"),
+    ("dualfisheye:\n  profile: guess\n", "profile must be one of"),
+    ("dualfisheye:\n  profile: drone\n  ground_camera: auto\n", "ground_camera must be one of"),
+    ("dualfisheye:\n  initialization_strategy: front_only\n", "Unknown configuration field"),
+    ("dualfisheye:\n  initialization_projection: estimated\n", "Unknown configuration field"),
     ("dualfisheye:\n  input_type: insv\ninput:\n  subsample: 2\n", "uniform sampling"),
     ("dualfisheye:\n  input_type: insv\ninput:\n  num_images: 50\n", "uniform sampling"),
     ("dualfisheye:\n  insv_companion_path: other.insv\n", "require"),
-    ("dualfisheye:\n  insv_calibration_path: calibration.insv\n", "requires both"),
-    ("dualfisheye:\n  insv_mapping_json: mapping.json\n", "requires both"),
+    ("dualfisheye:\n  insv_mapping_json: mapping.json\n", "requires insv_calibration_path"),
     (("dualfisheye:\n  input_type: insv\n  insv_calibration_path: calibration.insv\n"
       "  insv_mapping_json: mapping.json\n"), "reads calibration from dataset"),
     ("dualfisheye:\n  calibration_source: auto\n", "Unknown configuration field"),

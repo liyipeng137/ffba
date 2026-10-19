@@ -303,3 +303,23 @@ def test_paired_tail_difference_samples_shared_first_and_last_frames(dual_video,
         "frame_000000.png", "frame_000004.png", "frame_000007.png"]
     monkeypatch.setattr(video, "_probe_timestamps", lambda *_: pytest.fail("Cache must preserve shared range"))
     assert video.prepare_insv_input(sources[0], output, 3)[3] == report
+
+
+def test_direct_video_rejects_unknown_pixel_crop_before_decoding(dual_video, tmp_path, monkeypatch):
+    report = vendor_report()
+    report["metadata"]["window_crop_info"]["src_width"] = 99
+    monkeypatch.setattr(video, "extract_insv_calibration", lambda _: report)
+    monkeypatch.setattr(video, "_extract_images", lambda *_: pytest.fail("Unknown crop must be rejected before decoding"))
+    with pytest.raises(ValueError, match="Unknown.*crop"):
+        video.prepare_insv_input(dual_video, tmp_path / "bad", 3)
+    assert not (tmp_path / "bad").exists()
+
+
+def test_direct_video_type3_uses_forward_stream_order_without_resizing(dual_video, tmp_path, monkeypatch):
+    monkeypatch.setattr(video, "extract_insv_calibration", lambda _: vendor_report(3))
+    dataset, cameras, selection, manifest = video.prepare_insv_input(dual_video, tmp_path / "type3", 3)
+    assert [r["lens_index"] for r in selection["transforms"]] == [0, 1]
+    assert [c.focal for c in cameras] == [100, 140]
+    assert manifest["selected_source_frame_indices"] == [0, 4, 9]
+    assert manifest["protocol"]["decode"]["resize"] is False
+    assert all(cv2.imread(str(p)).shape[:2] == (64, 64) for p in dataset.rglob("*.png"))

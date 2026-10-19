@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .calibration_source import calibrations_from_insv
+from .calibration_source import calibrations_from_insv, resolve_lens_mapping
 from .insv import extract_insv_calibration
 
 
@@ -225,38 +225,7 @@ def _probe_timestamps(paths, streams):
 
 
 def _lens_mapping(report, paths, mapping_json, layout):
-    stream_type = report["metadata"].get("stream_type")
-    if mapping_json:
-        mapping_path = Path(mapping_json).expanduser().resolve()
-        mapping = json.loads(mapping_path.read_text())
-        if mapping.get("source_insv") and Path(mapping["source_insv"]).expanduser().resolve() not in paths:
-            raise ValueError("Explicit lens mapping belongs to a different INSV file")
-        for name in ("camera1", "camera2"):
-            if mapping["cameras"][name].get("rotation_degrees", 0) != 0:
-                raise ValueError("Direct INSV decoding requires zero image rotation in mapping_json")
-        return mapping, {"source": "explicit_mapping", "path": str(mapping_path),
-                         "sha256": _sha256(mapping_path), "stream_type": stream_type,
-                         "metadata_or_filename_order_overridden": True}
-    if layout["kind"] == "paired_single_stream_files":
-        if not layout["filename_binding_known"]:
-            raise ValueError("Unknown paired INSV filenames need an explicit lens mapping_json")
-        order, evidence = (0, 1), layout["evidence"]
-        source = "paired_filename_layout"
-    elif stream_type in (3, 4):
-        order = (0, 1) if stream_type == 3 else (1, 0)
-        evidence, source = f"INSV metadata stream_type={stream_type}", "insv_stream_type"
-    else:
-        raise ValueError("Unknown or missing INSV stream_type needs an explicit lens mapping_json")
-    return {
-        "pixel_convention": "continuous_corners",
-        "cameras": {
-            f"camera{index + 1}": {
-                "lens_index": lens, "rotation_degrees": 0,
-                "evidence": f"{evidence}; decoded camera ordinal {index}",
-            } for index, lens in enumerate(order)
-        },
-    }, {"source": source, "stream_type": stream_type,
-         "physical_front_back_identity_verified": False}
+    return resolve_lens_mapping(report, paths, mapping_json, layout)
 
 
 def _extract_images(paths, staging, streams, indices):
