@@ -90,7 +90,13 @@ def test_sift_verification_uses_work_pixel_sampling(tmp_path, monkeypatch):
     _, report = extract_and_match_sift(prepared, output, records, scene,
                                        np.array([[0, 10]]), device="cpu")
     assert len(calls) == 1
-    assert calls[0]["verification_options"].ransac.max_error == pytest.approx(8.0)
+    options = calls[0]["verification_options"]
+    assert options.ransac.max_error == pytest.approx(8.0)
+    assert options.watermark_detection_max_error == pytest.approx(8.0)
+    assert options.stationary_matches_max_error == pytest.approx(8.0)
+    assert options.detect_watermark is True
+    assert options.filter_stationary_matches is False
+    assert options.watermark_border_size == pytest.approx(0.1)
     assert report["verification_max_error_pixels"] == pytest.approx(8.0)
     assert json.loads((output / "sift_configuration.json").read_text())["projection_pixel_scale"] == pytest.approx(
         projection_pixel_scale(manifest))
@@ -146,7 +152,12 @@ def test_loma_serial_and_parallel_geometry_use_supplied_work_pixel_threshold(mon
     seen = []
 
     def estimate(*args):
-        seen.append(args[-1].ransac.max_error)
+        options = args[-1]
+        seen.append((options.ransac.max_error, options.watermark_detection_max_error,
+                     options.stationary_matches_max_error))
+        assert options.detect_watermark is True
+        assert options.filter_stationary_matches is False
+        assert options.watermark_border_size == pytest.approx(0.1)
         return pycolmap.TwoViewGeometry()
 
     class Backend:
@@ -168,8 +179,11 @@ def test_loma_serial_and_parallel_geometry_use_supplied_work_pixel_threshold(mon
         [{"pair": [0, 1], "sift_support": "untried"},
          {"pair": [0, 2], "sift_support": "untried"}], backend=Backend(), device="cpu",
         geometry_workers=workers, geometry_max_error=max_error)
-    assert seen == [max_error, max_error]
-    assert result.stats["geometry_options"]["ransac"]["max_error"] == max_error
+    assert seen == [(max_error, max_error, max_error)] * 2
+    options = result.stats["geometry_options"]
+    assert options["ransac"]["max_error"] == max_error
+    assert options["watermark_detection_max_error"] == max_error
+    assert options["stationary_matches_max_error"] == max_error
 
 
 @pytest.mark.parametrize("max_error", [0, -1, float("nan"), True])
@@ -212,3 +226,28 @@ def test_rig_residual_and_robust_loss_keep_same_units_for_visible_and_behind_cam
     for original, resized in zip(*outputs, strict=True):
         np.testing.assert_allclose(resized, original * 2, rtol=1e-12, atol=1e-12)
     assert outputs[0][0][1].tolist() == [5000.0, 5000.0]
+
+
+def test_real_watermark_detection_requires_translation_tolerance_to_scale():
+    """Keep classification at doubled sampling, where fixed 4 px changes it."""
+    pycolmap = pytest.importorskip("pycolmap")
+    rng = np.random.default_rng(0)
+    count = 300
+    first = np.column_stack((rng.uniform(5, 80, count), rng.uniform(20, 1004, count)))
+    second = first + np.column_stack((np.full(count, 30.), rng.uniform(-7.5, 7.5, count)))
+    matches = np.column_stack((np.arange(count), np.arange(count))).astype(np.uint32)
+    outputs = []
+    for scale, watermark_error in ((.5, 4.), (1., 4.), (1., 8.)):
+        camera = pycolmap.Camera(model="SIMPLE_PINHOLE", width=int(1024 * scale),
+            height=int(1024 * scale), params=[400 * scale, 512 * scale, 512 * scale])
+        options = pycolmap.TwoViewGeometryOptions()
+        options.ransac.max_error = 8 * scale
+        options.ransac.random_seed = 42
+        options.force_H_use = True
+        options.watermark_detection_max_error = watermark_error
+        geometry = pycolmap.estimate_two_view_geometry(
+            camera, first * scale, camera, second * scale, matches, options)
+        outputs.append(geometry)
+    assert int(outputs[0].config) == int(outputs[2].config) == int(pycolmap.TwoViewGeometryConfiguration.WATERMARK)
+    assert int(outputs[1].config) != int(pycolmap.TwoViewGeometryConfiguration.WATERMARK)
+    np.testing.assert_array_equal(outputs[0].inlier_matches, outputs[2].inlier_matches)

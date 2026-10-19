@@ -212,6 +212,7 @@ def extract_and_match_sift(
         "projection_fov_degrees": projection_fov_degrees(manifest),
         "projection_pixel_scale": pixel_scale,
         "verification_max_error_pixels": 4.0 * pixel_scale,
+        "verification_pixel_threshold_policy": "all_work_pixel_tolerances_v2",
         "feature_masks": mask_identity,
         "version": 2,
     }
@@ -309,6 +310,8 @@ def extract_and_match_sift(
     if len(executed_pairs):
         verification = pycolmap.TwoViewGeometryOptions()
         verification.ransac.max_error = 4.0 * pixel_scale
+        verification.watermark_detection_max_error *= pixel_scale
+        verification.stationary_matches_max_error *= pixel_scale
         pycolmap.match_image_pairs(
             database_path=database_path, matching_options=matching, pairing_options=pairing,
             verification_options=verification,
@@ -323,6 +326,7 @@ def extract_and_match_sift(
         "feature_masks": mask_identity,
         "projection_pixel_scale": pixel_scale,
         "verification_max_error_pixels": 4.0 * pixel_scale,
+        "verification_pixel_threshold_policy": "all_work_pixel_tolerances_v2",
         "keypoint_counts": counts,
         "num_keypoints": sum(counts),
         "mask_rejections": sum(rejected),
@@ -415,6 +419,7 @@ def run_loma_and_merge(
         "projection_fov_degrees": projection_fov_degrees(manifest),
         "projection_pixel_scale": pixel_scale,
         "verification_max_error_pixels": 4.0 * pixel_scale,
+        "verification_pixel_threshold_policy": "all_work_pixel_tolerances_v2",
         "feature_masks": mask_identity,
         "image_ids": [r["source_image_id"] for r in records],
         "dino_candidates": dino_candidates,
@@ -593,6 +598,7 @@ def run_loma_and_merge(
         "feature_masks": mask_identity,
         "projection_pixel_scale": pixel_scale,
         "verification_max_error_pixels": 4.0 * pixel_scale,
+        "verification_pixel_threshold_policy": "all_work_pixel_tolerances_v2",
         "empty_mask_image_ids": [record["image_id"] for record, valid in zip(records, nonempty, strict=True) if not valid],
     }
     report_path.write_text(json.dumps(report, indent=2, default=str))

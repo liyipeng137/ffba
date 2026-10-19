@@ -840,7 +840,10 @@ def _verify_pair(pair, points0, points1, matches, intrinsic0, intrinsic1, size, 
         if len(matches):
             options = pycolmap.TwoViewGeometryOptions()
             options.ransac.num_threads = 1
+            pixel_scale = max_error / options.ransac.max_error
             options.ransac.max_error = max_error
+            options.watermark_detection_max_error *= pixel_scale
+            options.stationary_matches_max_error *= pixel_scale
             geometry = pycolmap.estimate_two_view_geometry(
                 _camera(pycolmap, intrinsic0, size),
                 points0,
@@ -968,7 +971,10 @@ def _run_loma_prior(
     timing.update(matching=0.0, geometric_verification=0.0, schema_version=2)
     options = pycolmap.TwoViewGeometryOptions()
     options.ransac.num_threads = 1
+    pixel_scale = geometry_max_error / options.ransac.max_error
     options.ransac.max_error = geometry_max_error
+    options.watermark_detection_max_error *= pixel_scale
+    options.stationary_matches_max_error *= pixel_scale
     geometries = {}
     records = [dict(record) for record in pair_records]
     # Reject invalid/duplicate input before dispatch; restoration assumes one job per pair.
