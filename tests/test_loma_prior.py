@@ -718,6 +718,7 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
         _save_work_images=lambda *_args, **_kwargs: (tmp_path, names),
         _write_json=__import__("ffba.reporting.artifacts", fromlist=["_write_json"])._write_json,
         export_prediction_depth_maps=lambda *_args, **_kwargs: {"test_export": True},
+        _prepare_matching_masks=lambda *_args: (None, None, None),
         torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
     )
     _load_definitions(

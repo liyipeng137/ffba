@@ -7,12 +7,12 @@ from collections import Counter
 from copy import deepcopy
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 from .bae import bundle_adjust_rig
 from .export import export_downstream_dataset
 from .geometry import view_rotations
+from .matching import resolve_feature_masks
 from .scene import audit_rig, build_rig_reconstruction
 
 
@@ -51,6 +51,20 @@ def observation_errors(reconstruction):
             str(k): int(frame_support[k]) for k in sorted(reconstruction.frames)
         },
     }
+
+
+def observation_mask_violations(reconstruction, records, mask_paths):
+    """Audit exactly the frozen pixel masks used for feature extraction."""
+    from ffba.masks import load_feature_mask, points_valid
+
+    violations = 0
+    for record, path in zip(records, mask_paths, strict=True):
+        image = reconstruction.images[record["image_id"]]
+        camera = reconstruction.cameras[image.camera_id]
+        mask = load_feature_mask(path, (camera.height, camera.width))
+        points = np.asarray([point.xy for point in image.points2D if point.has_point3D()]).reshape(-1, 2)
+        violations += int((~points_valid(points, mask)).sum())
+    return violations
 
 
 def prune_duplicate_observations(reconstruction, min_capture_times=2):
@@ -275,6 +289,8 @@ def refine_rig_database(
     filter_error_threshold=1.0,
     matrix_free_normal=False,
     export_downstream=True,
+    feature_masks=None,
+    feature_mask_fingerprint=None,
 ):
     import pycolmap
 
@@ -299,6 +315,9 @@ def refine_rig_database(
     records = json.loads((matching_dir / "active_images.json").read_text())
     initial = np.load(matching_dir / "active_initialization.npz")
     manifest = json.loads((prepared_dir / "prepared_manifest.json").read_text())
+    mask_paths, _, mask_identity = resolve_feature_masks(
+        prepared_dir, manifest, records, feature_masks, feature_mask_fingerprint
+    )
     config = {
         "initialization_sha256": hashlib.sha256(
             (matching_dir / "active_initialization.npz").read_bytes()
@@ -324,6 +343,12 @@ def refine_rig_database(
     # Preserve the fingerprint of existing explicit-normal reconstructions.
     if matrix_free_normal:
         config["matrix_free_normal"] = True
+    if (matching_dir / "sift_configuration.json").exists():
+        sift_config = json.loads((matching_dir / "sift_configuration.json").read_text())
+        if "feature_masks" in sift_config and sift_config["feature_masks"] != mask_identity:
+            raise ValueError("Refinement feature masks disagree with the masks used for SIFT")
+    if feature_masks is not None:
+        config["feature_masks"] = mask_identity
     config_path = output / "refinement_configuration.json"
     if config_path.exists() and json.loads(config_path.read_text()) != config:
         raise ValueError(
@@ -371,6 +396,13 @@ def refine_rig_database(
         "optimize_extrinsics": optimize_extrinsics,
         "matrix_free_normal": matrix_free_normal,
     }
+    if feature_masks is not None:
+        report["feature_masks"] = mask_identity
+    report["zero_feature_captures"] = [
+        int(capture) for capture in initial["capture_indices"]
+        if not any(len(keypoints[index]) for index, record in enumerate(records)
+                   if record["capture_index"] == capture)
+    ]
     for outer in range(outer_iterations):
         options = pycolmap.IncrementalPipelineOptions()
         options.num_threads = 16
@@ -482,22 +514,7 @@ def refine_rig_database(
     report["final_rig"] = audit_rig(pycolmap.Reconstruction(str(final_dir)))
     # Color extraction and serialization do not alter geometric observations.
     report["final_observations"] = report["iterations"][-1]["observations"]
-    mask_violations = 0
-    for record in records:
-        mask = cv2.imread(str(prepared_dir / record["mask_path"]), cv2.IMREAD_GRAYSCALE)
-        if mask is None:
-            raise ValueError(f"Missing final observation mask: {record['mask_path']}")
-        image = reconstruction.images[record["image_id"]]
-        xy = np.asarray([p.xy for p in image.points2D if p.has_point3D()]).reshape(
-            -1, 2
-        )
-        ij = np.floor(xy).astype(int)
-        inside = (
-            (ij >= 0).all(-1) & (ij[:, 0] < mask.shape[1]) & (ij[:, 1] < mask.shape[0])
-        )
-        mask_violations += int((~inside).sum())
-        valid = ij[inside]
-        mask_violations += int((mask[valid[:, 1], valid[:, 0]] == 0).sum())
+    mask_violations = observation_mask_violations(reconstruction, records, mask_paths)
     report["mask_violations"] = mask_violations
     if mask_violations:
         raise ValueError(f"Final tracks include {mask_violations} masked observations")

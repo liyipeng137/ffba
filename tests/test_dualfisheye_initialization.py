@@ -80,8 +80,11 @@ def front_only_fixture(tmp_path, cache=True):
     return prepared, output, manifest, front, front_report, poses, rig, rig_path
 
 
-def test_front_only_cached_sequence_skips_models_rear_bridges_and_recovers_ten_views(tmp_path, monkeypatch):
+@pytest.mark.parametrize("person_masks", [False, True])
+def test_front_only_cached_sequence_skips_models_rear_bridges_and_recovers_ten_views(tmp_path, monkeypatch, person_masks):
     prepared, output, manifest, _front, _front_report, poses, rig, rig_path = front_only_fixture(tmp_path)
+    manifest["person_masks_enabled"] = person_masks
+    (prepared / "prepared_manifest.json").write_text(json.dumps(manifest))
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("Cached front-only initialization must not infer, load images/models, or align rear/bridge predictions")
@@ -177,7 +180,7 @@ def test_initialization_rejects_ambiguous_strategy_and_rig_arguments(tmp_path, s
 def test_drone_camera2_uses_canonical_rig_and_preserves_all_ten_views(tmp_path, monkeypatch):
     from scipy.spatial.transform import Rotation
 
-    prepared, output, manifest, prediction, sequence_report, camera2_poses, rig, rig_path = front_only_fixture(tmp_path)
+    prepared, output, manifest, _prediction, sequence_report, camera2_poses, rig, rig_path = front_only_fixture(tmp_path)
     # A non-involutory transform with translation catches wrong composition and
     # inversion, which a zero-baseline 180-degree test can conceal.
     rig[:3, :3] = Rotation.from_euler("xyz", [17, 133, -9], degrees=True).as_matrix()

@@ -149,7 +149,7 @@ python run.py --config configs/dualfisheye_drone.yaml \
 无人机使用已有图片时，把同一配置的 `input_type` 改成 `images`，`--dataset` 指向双鱼眼目录；
 有原始视频再填写 `insv_calibration_path`，没有则使用粗估标定。
 
-圆外、投影无效区和人物 mask 在特征选点及匹配时排除。人物检测使用 YOLO 与
+圆外和投影无效区始终排除；双鱼眼示例配置同时启用可选人物 mask。人物检测使用 YOLO 与
 `ZhengPeng7/BiRefNet-portrait`，覆盖检测到的全部人物，并通过源鱼眼像素保持各视图 mask 一致。
 中心/侧向的 SIFT 上限为 4096/2048，LoMa 为 1024/512，可在配置中调整。
 新增依赖见 [requirements-dualfisheye.txt](requirements-dualfisheye.txt)；需先配置好 Pi3X、LoMa 和 BAE 的 CUDA 环境。
@@ -214,9 +214,14 @@ python /kiri/CloudInstaProcess/training/thirdparty/FastGS-Pano/run_pipeline.py \
 MoGe 使用转换后的稀疏点和 tracks 将深度对齐到本次重建的场景尺度，不能沿用另一套 SfM 的已对齐深度。
 FastGS 会按需从 `points3D.bin` 生成自己的 `points3D.ply`。
 
-天空分割已接入正式 `run.py`，双鱼眼与普通 pinhole 共用可选开关，默认关闭：
+人物和天空分割均接入正式 `run.py`，普通 pinhole 与双鱼眼共用两个独立开关。
+仓库默认均关闭；`configs/dualfisheye*.yaml` 显式开启人物分割，保持原有双鱼眼行为。
+修改所用 YAML 即可控制：
 
 ```yaml
+person:
+  enabled: true
+  detector: yolov8n.pt
 sky:
   enabled: true
   model_dir: /data/models/depth-anything/DA3NESTED-GIANT-LARGE-1.1
@@ -225,6 +230,9 @@ sky:
   threshold: 0.5
   erp_width: 2048    # 仅双鱼眼：临时全景图宽度
 ```
+
+人物分割依赖见 [requirements-dualfisheye.txt](requirements-dualfisheye.txt)，普通图片开启时也需要这些依赖；
+关闭人物分割时不会导入 YOLO、Transformers 或加载人物模型。
 
 推理实现位于 `ffba/sky.py`，使用 DA3 Nested 模型的 metric sky head，与原 CloudInstaProcess
 采用同一模型、预处理及阈值规则；不再导入 CloudInstaProcess 的脚本。
@@ -243,15 +251,30 @@ python run.py --config configs/dualfisheye_insv_sky.yaml \
 CUDA，关闭时不要求安装 DA3 或提供其权重。其他双鱼眼、无人机及普通 pinhole 配置同样可添加
 `sky.enabled: true`，重建命令不变。
 
-双鱼眼在最终 BAE 后使用精确源标定及拟合的共享镜头旋转拼接临时 ERP，执行天空检测；
+双鱼眼在初始化后、SIFT/LoMa 前，使用源标定及初始共享镜头旋转拼接临时 ERP，执行天空检测；
 需要时按天空方向旋转 ERP 再做第二次检测，最后恢复原坐标并映射回源鱼眼与十张透视图。
 每个时刻仅检测一张全景，不逐张重复检测十视图。
 输出为 `sky/source_skymasks/`、`sky/skymasks/`，随最终模型复制到
 `reconstruction/downstream/skymasks/`，上述 FastGS 转换脚本会自动携带并改名。
-普通 pinhole 直接检测最终保留的工作图片，输出为 `skymasks/`；不会把透视图当 ERP 旋转。
+普通 pinhole 在工作图片完成 resize/crop 后、匹配前检测，天空输出为 `skymasks/`，
+人物语义输出为 `person_masks/`。过滤低观测图片后沿用原文件名和已生成的 mask，不重复分割。
 缓存绑定输入身份、投影、模型和检测配置；完整命中时不加载模型。双鱼眼统计与预览见
 `sky/sky_report.json` 和 `sky/sky_preview.jpg`；普通图片统计见 `skymasks/sky_manifest.json`。
 源投影或天空配置变化时应使用新的输出目录，避免混用已有缓存或下游数据。
+
+统一的 `feature_masks/` 白色表示允许匹配，黑色表示排除；它合并投影有效区、可选人物和可选天空。
+SIFT 使用 COLMAP mask 并校验选点；LoMa 在 top-K 前限制有效区并过滤细化坐标；VGGSfM
+在有效区采 ALIKED query，并在映射回工作图后检查中心与邻帧的每个观测。CNN 仍可能处理整张图片，
+mask 面积与加速比例不成正比。Pi3X 初始化和无人机初始外参估计先于天空分割。
+
+有效区全空时跳过特征提取；某一后端零特征时只跳过该后端相关匹配，其他后端仍可补充观测。
+普通图片最终按合并后的观测数筛选；双鱼眼某张投影视图零特征仍保留该时刻的完整十视图、rig slot
+和派生 pose。`prepared/masks/` 与导出的 `masks/` 继续表示投影/人物有效区，天空仅合并到
+匹配用 `feature_masks/`，不改变下游 RGB 训练 mask；`skymasks/` 保持白色表示天空。
+
+mask 缓存及双鱼眼 SIFT、LoMa、检索和优化缓存绑定有效 mask 内容与配置；关闭/开启分割、换模型、
+修改图片或 mask 后会明确拒绝不兼容缓存，需换输出目录。完整缓存命中不加载分割模型。
+旧配置的 `dualfisheye.detector` 迁移到 `person.detector`。单独关闭某类分割时不会加载其模型。
 
 已有转换后数据仍可用独立脚本补天空 mask，调用同一套 FFBA 原生实现：
 
@@ -392,6 +415,7 @@ ffba/
   reconstruction/           # 数据库、三角化、SelectTrack、过滤、BAE
   reporting/                # 统计、深度导出、group 可视化
   sky.py                    # 可选 DA3 天空推理与普通图片缓存
+  masks.py                  # 可选人物分割、统一 feature_masks 及内容缓存
 ```
 
 双鱼眼正式链路由 `ffba/dualfisheye/pipeline.py` 串联：
@@ -438,5 +462,11 @@ python -m pytest -q tests
 新增原生天空能力后，**423 项回归测试全部通过**。真实 04 的一对 3840×3840 源图成功生成两张源
 天空 mask 与十张 1024×1024 透视天空 mask，两张源 mask 与此前 CloudInstaProcess 适配版同一对结果
 逐像素一致；另验证了普通透视图分割和完整缓存复用。该验证未重跑全序列天空分割或 MoGe / FastGS。
+
+统一 `feature_masks` 后 **473 项回归测试全部通过**，覆盖两个开关的四种组合、零有效区/零检测点、缓存失效、工作图坐标转换、
+双鱼眼完整十视图与最终观测审计。真实 04 小样本的 SIFT 半图 mask 测试得到 1752/1714/0 个点和
+849 个匹配；LoMa 得到 256/256/0 个点、1 个通过几何验证的 pair，保留点全部位于有效区。
+另完成实际人物分割与缓存复用、ALIKED 有效区采点、VGGSfM 跟踪调度，以及真实天空 mask 与十视图合成。
+这些检查验证了接线和排除区域的约束，未新增全序列重建质量 A/B 或 MoGe / FastGS 训练。
 
 较早的普通 pinhole 整理版曾通过远程 **106 项测试**及 **5 次 8 图 GPU 全流程验证**，覆盖先验/前馈、两种 prior、有序/乱序、深度 fallback 与多子集对齐。详细产物与结论边界见整理方案；尚未完成 789 图质量 A/B。

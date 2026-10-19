@@ -134,9 +134,11 @@ def prepare_sift_database_for_refine(
     pairs,
     camera_model,
     intrinsics_mapping,
+    feature_masks=None,
 ):
     from gluemap.utils.colmap import prepare_sift_database  # noqa: PLC0415
 
+    mask_arguments = {"feature_masks": feature_masks} if feature_masks is not None else {}
     prepare_sift_database(
         str(output_dir),
         str(artifact_dir / "images"),
@@ -147,6 +149,7 @@ def prepare_sift_database_for_refine(
         camera_model=camera_model,
         skip_matching=False,
         remove_existing=True,
+        **mask_arguments,
     )
     database_path = output_dir / "database_sift.db"
     features = load_database_keypoint_features(database_path, image_names)
@@ -156,6 +159,7 @@ def prepare_sift_database_for_refine(
         "database": str(database_path),
         "num_keypoints": keypoint_counts,
         "num_keypoints_total": int(sum(keypoint_counts)),
+        "zero_feature_indices": [index for index, count in enumerate(keypoint_counts) if count == 0],
         **match_stats,
     }
 

@@ -332,10 +332,6 @@ def initialize_dataset(
         raise ValueError("sequence_order must be temporal or appearance")
     prepared_dir, output = Path(prepared_dir).resolve(), Path(output_dir).resolve()
     manifest = json.loads((prepared_dir / "prepared_manifest.json").read_text())
-    if not manifest["person_masks_enabled"]:
-        raise ValueError(
-            "Reconstruction requires person masks; unmasked preparation is diagnostic only"
-        )
     captures = list(range(len(manifest["captures"])))[::capture_stride]
     if num_captures > 0:
         captures = captures[:num_captures]

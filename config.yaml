@@ -22,7 +22,6 @@ dualfisheye:
   source_fov: 200.0 # 未标定的等距投影初值，不是相机测量值。
   radius_scale: 1.0416666666666667
   initial_rig_path: "" # Drone only: optional calibrated back_from_rig JSON; otherwise bootstrap shared rotation with SIFT.
-  detector: yolov8n.pt
   low_size: 280
   sequence_order: temporal
   back_view: center
@@ -36,8 +35,11 @@ dualfisheye:
   loma_side_budget: 512
   optimize_extrinsics: true
   bae_matrix_free_normal: false # Avoid materializing J^T J; preserves all observations and FP64.
+person:
+  enabled: false # Exclude people from feature extraction/matching for either input format.
+  detector: yolov8n.pt
 sky:
-  enabled: false # Export semantic sky masks for downstream depth processing.
+  enabled: false # Exclude sky from matching and export semantic masks for downstream depth.
   model_dir: /data/models/depth-anything/DA3NESTED-GIANT-LARGE-1.1
   source_dir: "" # Optional DA3 src directory; empty uses the installed depth-anything-3 package.
   process_res: 960

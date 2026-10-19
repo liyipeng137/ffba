@@ -104,6 +104,8 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
             pass
         def mask_views(self, views):
             return [np.zeros(view.shape[:2], dtype=np.uint8) for view in views]
+        def close(self):
+            pass
 
     # The real preparation consumes the selected source/calibration. Expensive
     # neural prediction and matching are replaced so this is a routing test.

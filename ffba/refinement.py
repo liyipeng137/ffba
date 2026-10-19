@@ -47,6 +47,56 @@ def _format_cuda_memory_snapshot(snapshot):
     )
 
 
+def _prepare_matching_masks(config, images_dir, image_names, output_dir):
+    """Segment work pixels once; semantic masks and matching masks stay separate."""
+    output_dir = Path(output_dir)
+    person_report = sky_report = feature_report = None
+    if not config.person_enabled and not config.sky_enabled:
+        if (output_dir / "feature_masks").exists():
+            raise ValueError("Feature-mask configuration differs; use another output directory")
+        return person_report, sky_report, feature_report
+    from ffba.masks import combine_feature_masks, generate_person_masks
+
+    if config.person_enabled:
+        person_report = generate_person_masks(
+            images_dir, image_names, output_dir / "person_masks",
+            device=config.device, detector=config.person_detector,
+        )
+    if config.sky_enabled:
+        from ffba.sky import generate_image_sky_masks
+
+        sky_report = generate_image_sky_masks(
+            images_dir, image_names, output_dir / "skymasks",
+            model_dir=config.sky_model_dir, source_dir=config.sky_source_dir,
+            device=config.device, process_res=config.sky_process_res,
+            threshold=config.sky_threshold,
+        )
+    feature_report = combine_feature_masks(
+        images_dir, image_names, output_dir / "feature_masks",
+        person_masks=person_report["mask_paths"] if person_report else None,
+        sky_masks=[str(Path(sky_report["mask_dir"]) / Path(name).with_suffix(".png"))
+                   for name in image_names] if sky_report else None,
+        source_fingerprints={"person": person_report["fingerprint"] if person_report else None,
+                             "sky": sky_report["fingerprint"] if sky_report else None},
+    )
+    return person_report, sky_report, feature_report
+
+
+def _audit_feature_masks(reconstruction, masks_by_name, image_size_hw):
+    from ffba.masks import load_feature_mask, points_valid
+
+    observations = invalid = 0
+    for image in reconstruction.images.values():
+        mask = load_feature_mask(masks_by_name[image.name], image_size_hw)
+        xy = np.asarray([p.xy for p in image.points2D if p.has_point3D()], dtype=np.float64).reshape(-1, 2)
+        observations += len(xy)
+        invalid += int((~points_valid(xy, mask)).sum())
+    report = {"observations": observations, "invalid_observations": invalid}
+    if invalid:
+        raise RuntimeError(f"Final reconstruction contains {invalid} observations outside feature_masks")
+    return report
+
+
 def run_gluemap_spv_refinement(coarse_state, output_dir, config):
     ref._ensure_gluemap_imports()
     pycolmap = ref._lazy_import_pycolmap()
@@ -59,6 +109,13 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
         coarse_state.high_images, output_dir, num_workers=config.work_image_workers
     )
     save_work_images_seconds = time.time() - t0
+    t0 = time.time()
+    person_report, sky_report, feature_report = _prepare_matching_masks(
+        config, images_dir, image_names, output_dir
+    )
+    masking_seconds = time.time() - t0
+    mask_kwargs = {"feature_masks": feature_report["mask_paths"]} if feature_report else {}
+    masks_by_name = dict(zip(image_names, feature_report["mask_paths"], strict=True)) if feature_report else None
     image_size_hw = tuple(coarse_state.high_image_size_hw)
     depth_image_size_hw = (
         tuple(coarse_state.low_image_size_hw)
@@ -129,7 +186,10 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
         "bae_robust_loss": config.bae_robust_loss,
         "bae_huber_delta": config.bae_huber_delta,
         "final_bae_huber_delta": config.final_bae_huber_delta,
-        "timing": {"save_work_images": save_work_images_seconds},
+        "person": person_report,
+        "sky": sky_report,
+        "feature_masks": feature_report,
+        "timing": {"save_work_images": save_work_images_seconds, "feature_masks": masking_seconds},
         "work_images": {
             "images_dir": str(images_dir),
             "image_names": image_names,
@@ -180,6 +240,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
         pairs,
         CAMERA_MODEL,
         prefilter_intrinsics_mapping,
+        **mask_kwargs,
     )
     stats["timing"]["prepare_sift_database_prefilter"] = time.time() - t0
     t0 = time.time()
@@ -283,6 +344,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
             preprocess_workers=args.loma_preprocess_workers,
             geometry_workers=args.loma_geometry_workers,
             feature_cache=args.loma_feature_cache,
+            **mask_kwargs,
         )
         stats["loma"] = loma_result.stats
         stats["loma"]["pair_selection"] = selection_stats
@@ -447,6 +509,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
             image_names,
             groups=tracking_groups,
             group_stats=tracking_group_stats,
+            **mask_kwargs,
         )
         stats["timing"]["vggsfm_prior_tracks"] = time.time() - t0
         stats["vggsfm"] = prior_stats
@@ -716,6 +779,8 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
     )
     stats["timing"]["augmented_refinement"] = time.time() - t0
     stats["augmented_refinement"] = augmented_stats
+    if masks_by_name is not None:
+        stats["feature_mask_audit"] = _audit_feature_masks(reconstruction, masks_by_name, image_size_hw)
     if is_loma:
         from ffba.matching.loma import summarize_final_tracks
 

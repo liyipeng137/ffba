@@ -1,7 +1,11 @@
 """Check exact person-mask preparation without neural models or a GPU."""
 
+import hashlib
+import json
+
 import cv2
 import numpy as np
+import pytest
 
 from ffba.dualfisheye import preparation
 from ffba.dualfisheye.geometry import (
@@ -113,3 +117,65 @@ def test_preparation_time_includes_projection_map_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(preparation.time, "time", lambda: clock[0])
     manifest = preparation.prepare_dataset(source, tmp_path / "prepared", size=32)
     assert manifest["preparation_seconds"] == 15.0
+
+
+def test_person_weight_download_finalizes_prepared_identity_and_reuses_without_load(tmp_path):
+    source = source_dataset(tmp_path, captures=1)
+    weight = tmp_path / "detector.pt"
+
+    class DownloadingMasker:
+        calls = 0
+
+        @property
+        def configuration(self):
+            return {"backend": "fake", "detector_sha256": hashlib.sha256(weight.read_bytes()).hexdigest() if weight.exists() else None}
+
+        def mask_views(self, views):
+            self.calls += 1
+            weight.write_bytes(b"detector weights")
+            return [np.zeros(view.shape[:2], np.uint8) for view in views]
+
+    output = tmp_path / "prepared"
+    first_masker = DownloadingMasker()
+    first = preparation.prepare_dataset(source, output, size=32, masker=first_masker, mask_config={"enabled": True})
+    assert first_masker.calls == 2
+    assert first["configuration"]["mask"]["backend"]["detector_sha256"] == hashlib.sha256(weight.read_bytes()).hexdigest()
+    pending = json.loads((output / "preparation_configuration.json").read_text())
+    assert pending["fingerprint"] == first["fingerprint"]
+    second_masker = DownloadingMasker()
+    second = preparation.prepare_dataset(source, output, size=32, masker=second_masker, mask_config={"enabled": True})
+    assert second["fingerprint"] == first["fingerprint"] and second_masker.calls == 0
+    weight.write_bytes(b"changed weights")
+    with pytest.raises(ValueError, match="configuration differs"):
+        preparation.prepare_dataset(source, output, size=32, masker=DownloadingMasker(), mask_config={"enabled": True})
+
+
+def test_crash_while_downloading_detector_can_resume_only_before_masks_exist(tmp_path):
+    source = source_dataset(tmp_path, captures=1)
+    weight = tmp_path / "detector.pt"
+
+    class InterruptedMasker:
+        crash = True
+
+        @property
+        def configuration(self):
+            return {"backend": "fake", "detector_sha256": hashlib.sha256(weight.read_bytes()).hexdigest() if weight.exists() else None}
+
+        def mask_views(self, views):
+            weight.write_bytes(b"detector weights")
+            if self.crash:
+                raise RuntimeError("download completed, inference interrupted")
+            return [np.zeros(view.shape[:2], np.uint8) for view in views]
+
+    output = tmp_path / "prepared"
+    with pytest.raises(RuntimeError, match="inference interrupted"):
+        preparation.prepare_dataset(source, output, size=32, masker=InterruptedMasker())
+    saved = (output / "preparation_configuration.json").read_bytes()
+    successful = InterruptedMasker()
+    successful.crash = False
+    preparation.prepare_dataset(source, output, size=32, masker=successful)
+    # Recreate the exact pending first-load configuration with an existing mask.
+    (output / "prepared_manifest.json").unlink()
+    (output / "preparation_configuration.json").write_bytes(saved)
+    with pytest.raises(ValueError, match="Partial preparation configuration differs"):
+        preparation.prepare_dataset(source, output, size=32, masker=successful)

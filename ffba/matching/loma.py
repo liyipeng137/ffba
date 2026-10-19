@@ -12,8 +12,11 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
+
+from ffba.masks import load_feature_mask
 
 
 def _pairs(values, num_images):
@@ -333,6 +336,8 @@ def filter_feature_by_mask(feature, valid_mask):
 class LoMaBackend:
     """Native LoMa inference with optional batching and CPU/CUDA feature cache."""
 
+    applies_feature_masks = True
+
     def __init__(self, device, feature_cache="cpu"):
         import torch
 
@@ -504,14 +509,12 @@ class LoMaBackend:
             if self.mask_paths is not None:
                 from PIL import Image
 
-                with Image.open(self.mask_paths[i]) as source:
-                    mask = source.convert("L")
-                    if mask.size != (data["image_size_hw"][1], data["image_size_hw"][0]):
-                        raise ValueError("LoMa mask must match the working image")
-                    data["work_valid_mask"] = np.asarray(mask) > 0
-                    detector_hw = data["detector"].shape[-2:]
-                    data["valid_mask"] = np.asarray(mask.resize(
-                        (detector_hw[1], detector_hw[0]), Image.Resampling.NEAREST)) > 0
+                valid = (load_feature_mask(self.mask_paths[i], data["image_size_hw"])
+                         if self.mask_paths[i] is not None else np.ones(data["image_size_hw"], bool))
+                data["work_valid_mask"] = valid
+                detector_hw = data["detector"].shape[-2:]
+                data["valid_mask"] = np.asarray(Image.fromarray(valid.astype(np.uint8) * 255).resize(
+                    (detector_hw[1], detector_hw[0]), Image.Resampling.NEAREST)) > 0
             return data
 
         iterator = prefetch_batches(batches, prepare_one, workers, stats)
@@ -747,6 +750,7 @@ def run_loma_prior(
     preprocess_workers=0,
     geometry_workers=1,
     feature_cache="cpu",
+    feature_masks=None,
     mask_paths=None,
     keypoint_limits=None,
 ):
@@ -761,24 +765,32 @@ def run_loma_prior(
         feature_cache,
     )
     start = time.perf_counter()
-    if mask_paths is not None and len(mask_paths) != len(image_paths):
+    if feature_masks is not None and mask_paths is not None:
+        raise ValueError("Pass feature_masks or its compatibility alias mask_paths, not both")
+    feature_masks = feature_masks if feature_masks is not None else mask_paths
+    if feature_masks is not None and len(feature_masks) != len(image_paths):
         raise ValueError("LoMa mask/image count mismatch")
     if keypoint_limits is not None and (len(keypoint_limits) != len(image_paths) or min(keypoint_limits) < 1):
         raise ValueError("LoMa keypoint limits must be positive and match images")
+    empty_masks = ([i for i, path in enumerate(feature_masks)
+                    if path is not None and not load_feature_mask(path, image_size_hw).any()]
+                   if feature_masks is not None else None)
     owned = backend is None
     # Injected backends are caller-owned test/experiment runtimes. Production
     # owns the model and scopes CPU threads before its construction/imports.
     with _loma_cpu_threads() if owned else nullcontext({}) as thread_settings:
         if owned:
             try:
-                backend = LoMaBackend(device, feature_cache=feature_cache)
+                backend = (_EmptyLoMaBackend() if empty_masks is not None and len(empty_masks) == len(image_paths)
+                           else LoMaBackend(device, feature_cache=feature_cache))
             except Exception as exc:
                 raise RuntimeError(
                     f"LoMa model loading failed on {device}, cache={feature_cache}: {exc}"
                 ) from exc
         try:
-            if mask_paths is not None:
-                backend.mask_paths = list(mask_paths)
+            if feature_masks is not None:
+                backend.mask_paths = list(feature_masks)
+                backend.empty_feature_mask_indices = set(empty_masks)
             if keypoint_limits is not None:
                 backend.keypoint_limits = list(keypoint_limits)
             result = _run_loma_prior(
@@ -799,6 +811,20 @@ def run_loma_prior(
         finally:
             if owned:
                 backend.close()
+
+
+class _EmptyLoMaBackend:
+    """CPU-only identity-preserving result when every valid region is empty."""
+
+    mask_paths = None
+    keypoint_limits = None
+    metadata: ClassVar[dict] = {"architecture": "LoMa-B", "loaded": False, "skip_reason": "all_valid_regions_empty"}
+
+    def synchronize(self):
+        pass
+
+    def close(self):
+        pass
 
 
 def _verify_pair(pair, points0, points1, matches, intrinsic0, intrinsic1, size):
@@ -860,13 +886,50 @@ def _run_loma_prior(
     cache = [None] * len(image_paths)
     if len(intrinsics) != len(cache):
         raise ValueError("LoMa intrinsics/image count mismatch")
-    extraction = (
-        backend.extract_batched(image_paths, extract_batch_size, preprocess_workers)
-        if extract_batch_size > 1 or preprocess_workers > 0
-        or getattr(backend, "mask_paths", None) is not None
-        or getattr(backend, "keypoint_limits", None) is not None
-        else ((i, backend.extract(path)) for i, path in enumerate(image_paths))
-    )
+    empty_mask_indices = []
+
+    def extraction_iterator():
+        masks = getattr(backend, "mask_paths", None)
+        limits = getattr(backend, "keypoint_limits", None)
+        active = list(range(len(image_paths)))
+        if masks is not None:
+            import torch
+
+            active = []
+            for i, path in enumerate(masks):
+                known_empty = getattr(backend, "empty_feature_mask_indices", None)
+                if (i in known_empty if known_empty is not None else
+                        path is not None and not load_feature_mask(path, image_size_hw).any()):
+                    empty_mask_indices.append(i)
+                    yield i, {"keypoints": np.empty((0, 2), np.float32),
+                              "normalized": torch.empty((1, 0, 2)), "descriptors": torch.empty((1, 0, 0)),
+                              "image_size_hw": tuple(image_size_hw)}
+                else:
+                    active.append(i)
+            backend.mask_paths = [masks[i] for i in active]
+            if limits is not None:
+                backend.keypoint_limits = [limits[i] for i in active]
+        iterator = None
+        try:
+            if active:
+                paths = [image_paths[i] for i in active]
+                iterator = (backend.extract_batched(paths, extract_batch_size, preprocess_workers)
+                            if extract_batch_size > 1 or preprocess_workers > 0 or masks is not None or limits is not None
+                            else ((i, backend.extract(path)) for i, path in enumerate(paths)))
+                for local, feature in iterator:
+                    identity = active[local]
+                    if masks is not None and masks[identity] is not None and not getattr(backend, "applies_feature_masks", False):
+                        feature = filter_feature_by_mask(feature, load_feature_mask(masks[identity], image_size_hw))
+                    yield identity, feature
+        finally:
+            if iterator is not None:
+                iterator.close()
+            if masks is not None:
+                backend.mask_paths = masks
+            if limits is not None:
+                backend.keypoint_limits = limits
+
+    extraction = extraction_iterator()
     try:
         for position, (i, feature) in enumerate(extraction, start=1):
             if not 0 <= i < len(cache) or cache[i] is not None:
@@ -933,14 +996,24 @@ def _run_loma_prior(
             for i in pair
         )
 
+    active_pairs = []
+    zero_feature_indices = [i for i, feature in enumerate(cache) if len(feature["keypoints"]) == 0]
+    for position, record in enumerate(records):
+        empty = [i for i in record["pair"] if i in zero_feature_indices]
+        if empty:
+            record.update(executed=False, raw_matches=0, inlier_matches=0, geometry_config=0,
+                          skip_reason="empty_valid_region" if any(i in empty_mask_indices for i in empty) else "no_detected_features",
+                          empty_image_indices=empty)
+        else:
+            active_pairs.append(position)
     batches = (
-        bucket_batches(range(len(records)), shape_key, match_batch_size)
+        bucket_batches(active_pairs, shape_key, match_batch_size)
         if match_batch_size > 1
-        else ([i] for i in range(len(records)))
+        else ([i] for i in active_pairs)
     )
     batch_histogram = Counter()
     bucket_stats = {}
-    completed = 0
+    completed = len(records) - len(active_pairs)
     match_start = time.perf_counter()
     with GeometryQueue(
         geometry_workers, max(2 * match_batch_size, geometry_workers), consume
@@ -1030,6 +1103,10 @@ def _run_loma_prior(
         "num_verified_pairs": len(geometries),
         "verified_graph": _graph_stats(geometries, len(cache)),
         "num_keypoints": [len(feature["keypoints"]) for feature in cache],
+        "feature_masks": {"enabled": getattr(backend, "mask_paths", None) is not None,
+                          "empty_valid_region_indices": empty_mask_indices,
+                          "zero_feature_indices": zero_feature_indices,
+                          "skipped_pair_count": len(records) - len(active_pairs)},
         "timing": timing,
         "execution": {
             "match_batch_size": match_batch_size,
@@ -1050,6 +1127,10 @@ def _run_loma_prior(
         [feature["keypoints"] for feature in cache], geometries, records, stats
     )
     stats["observations_per_image"] = result.observation_counts().tolist()
+    stats["feature_masks"]["image_statuses"] = [
+        "empty_valid_region" if i in empty_mask_indices else "no_detected_features" if i in zero_feature_indices
+        else "no_verified_observations" if count == 0 else "matched"
+        for i, count in enumerate(stats["observations_per_image"])]
     stats["unique_matched_observations"] = sum(stats["observations_per_image"])
     stats["by_sift_support"] = {}
     for support in ("sufficient", "insufficient", "untried"):

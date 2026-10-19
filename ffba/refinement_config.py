@@ -12,6 +12,13 @@ TRACKER_INPUT = "1024"
 
 @dataclass
 class GluemapSpvRefineConfig:
+    person_enabled: bool = field(default_factory=lambda: default_values()["person_enabled"])
+    person_detector: str = field(default_factory=lambda: default_values()["person_detector"])
+    sky_enabled: bool = field(default_factory=lambda: default_values()["sky_enabled"])
+    sky_model_dir: str = field(default_factory=lambda: default_values()["sky_model_dir"])
+    sky_source_dir: str = field(default_factory=lambda: default_values()["sky_source_dir"])
+    sky_process_res: int = field(default_factory=lambda: default_values()["sky_process_res"])
+    sky_threshold: float = field(default_factory=lambda: default_values()["sky_threshold"])
     path_tracker: str = field(default_factory=lambda: default_values()["path_tracker"])
     device: str = field(default_factory=lambda: default_values()["device"])
     neighbors_per_center: int = field(

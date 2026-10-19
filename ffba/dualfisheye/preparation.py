@@ -54,6 +54,23 @@ def _write_image(path, image, params=None):
         raise OSError(f"Cannot write image: {path}")
 
 
+def _fingerprint_configuration(configuration):
+    return hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
+
+
+def _finished_detector_download(previous, current):
+    """The only permitted identity transition while the first model loads."""
+    previous, current = json.loads(json.dumps(previous)), json.loads(json.dumps(current))
+    before = (previous.get("mask") or {}).get("backend")
+    after = (current.get("mask") or {}).get("backend")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    if before.get("detector_sha256") is not None or not after.get("detector_sha256"):
+        return False
+    before["detector_sha256"] = after["detector_sha256"]
+    return previous == current
+
+
 def prepare_dataset(
     root,
     output,
@@ -125,6 +142,9 @@ def prepare_dataset(
             "files": mask_files,
         }
     person_masks_enabled = masker is not None or source_mask_prepared_dir is not None
+    backend = getattr(masker, "configuration", None)
+    if backend is not None:
+        mask_config = {**(mask_config or {}), "backend": backend}
     config = {
         "root": str(Path(root).resolve()),
         "size": size,
@@ -145,9 +165,7 @@ def prepare_dataset(
     }
     if mask_source_identity is not None:
         config["cached_source_masks"] = mask_source_identity
-    fingerprint = hashlib.sha256(
-        json.dumps(config, sort_keys=True).encode()
-    ).hexdigest()
+    fingerprint = _fingerprint_configuration(config)
     manifest_path = output / "prepared_manifest.json"
     if manifest_path.exists():
         previous = json.loads(manifest_path.read_text())
@@ -164,13 +182,18 @@ def prepare_dataset(
             return previous
     output.mkdir(parents=True, exist_ok=True)
     configuration_path = output / "preparation_configuration.json"
-    if (
-        configuration_path.exists()
-        and json.loads(configuration_path.read_text())["fingerprint"] != fingerprint
-    ):
-        raise ValueError(
-            "Partial preparation configuration differs; use another output directory"
-        )
+    if configuration_path.exists():
+        previous_config = json.loads(configuration_path.read_text())
+        if previous_config["fingerprint"] != fingerprint:
+            # A crash inside the first lazy model load can leave the pending
+            # config behind after YOLO has already downloaded its weights. No
+            # masks may exist yet: all completed captures must remain immutable.
+            output_exists = any((output / directory).exists() and any((output / directory).rglob("*"))
+                                for directory in ("capture_cache", "source_person_masks", "images", "masks"))
+            if output_exists or not _finished_detector_download(previous_config["configuration"], config):
+                raise ValueError(
+                    "Partial preparation configuration differs; use another output directory"
+                )
     configuration_path.write_text(
         json.dumps({"fingerprint": fingerprint, "configuration": config}, indent=2)
     )
@@ -198,6 +221,7 @@ def prepare_dataset(
     inverse_maps = [None] * len(calibrations)
     K = pinhole_intrinsics(size, fov)
     records, capture_records = [], []
+    mask_backend_checked = False
     for capture_index, (capture_name, *paths) in enumerate(pairs):
         capture_records.append(
             {
@@ -248,6 +272,20 @@ def prepare_dataset(
                     raise ValueError(f"Cached source mask dimensions differ: {path}")
             if masker is not None:
                 view_masks = masker.mask_views(views)
+                if backend is not None:
+                    actual_backend = masker.configuration
+                    if actual_backend != backend:
+                        updated_config = {**config, "mask": {**config["mask"], "backend": actual_backend}}
+                        if mask_backend_checked or not _finished_detector_download(config, updated_config):
+                            raise ValueError("Person backend identity changed during preparation")
+                        # Persist the real detector weight hash before writing
+                        # the first source mask, working image or capture cache.
+                        config, backend = updated_config, actual_backend
+                        fingerprint = _fingerprint_configuration(config)
+                        configuration_path.write_text(json.dumps(
+                            {"fingerprint": fingerprint, "configuration": config}, indent=2
+                        ))
+                    mask_backend_checked = True
                 for name, person in zip(VIEW_NAMES, view_masks, strict=True):
                     if not np.any(person):
                         continue

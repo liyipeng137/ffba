@@ -1,13 +1,66 @@
 """Capture-aware candidates and fixed-K, masked feature databases."""
 
+import hashlib
 import json
+import shutil
 import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from ffba.masks import load_feature_mask, points_valid
+
 from .scene import active_records, build_rig_reconstruction, write_database_identities
+
+
+def resolve_feature_masks(prepared_dir, manifest, records, feature_masks=None, feature_mask_fingerprint=None):
+    """Map immutable full-manifest masks to active (possibly renumbered) images."""
+    if feature_mask_fingerprint is not None and feature_masks is None:
+        raise ValueError("feature_mask_fingerprint requires feature_masks")
+    sources = manifest["images"]
+    if feature_masks is not None and len(feature_masks) != len(sources):
+        raise ValueError("feature_masks must follow the complete prepared manifest image order")
+    bindings = {
+        record["image_id"]: (record["image_name"], Path(path).resolve())
+        for record, path in zip(sources, feature_masks if feature_masks is not None else
+                                [Path(prepared_dir) / record["mask_path"] for record in sources], strict=True)
+    }
+    paths, nonempty, identities = [], [], []
+    shape = (manifest["work_size"],) * 2
+    for record in records:
+        source_id = record.get("source_image_id", record["image_id"])
+        name, path = bindings[source_id]
+        if name != record["image_name"]:
+            raise ValueError("Feature mask source identity disagrees with the active image")
+        mask = load_feature_mask(path, shape)
+        paths.append(path)
+        nonempty.append(bool(mask.any()))
+        identities.append([source_id, hashlib.sha256(path.read_bytes()).hexdigest()])
+    return paths, np.asarray(nonempty), {
+        "fingerprint": feature_mask_fingerprint, "image_masks_sha256": identities,
+    }
+
+
+def _colmap_mask_directory(output, records, paths):
+    """Use native COLMAP append-.png names even for arbitrary supplied paths."""
+    relative = [Path(record["image_name"] + ".png") for record in records]
+    if any(name.is_absolute() or ".." in name.parts for name in relative):
+        raise ValueError("Feature-mask image names must be safe relative paths")
+    roots = [path.parents[len(name.parts) - 1] if len(path.parents) >= len(name.parts) else None
+             for name, path in zip(relative, paths, strict=True)]
+    if roots and roots[0] is not None and all(root == roots[0] for root in roots) and all(
+        root / name == path for root, name, path in zip(roots, relative, paths, strict=True)
+    ):
+        return roots[0]
+    root = output / "sift_masks"
+    for name, source in zip(relative, paths, strict=True):
+        if name.is_absolute() or ".." in name.parts:
+            raise ValueError("Feature-mask image names must be safe relative paths")
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    return root
 
 
 def match_sift_dataset(
@@ -21,6 +74,8 @@ def match_sift_dataset(
     centre_budget=4096,
     side_budget=2048,
     device="cuda",
+    feature_masks=None,
+    feature_mask_fingerprint=None,
 ):
     if capture_stride <= 0:
         raise ValueError("capture_stride must be positive")
@@ -68,6 +123,8 @@ def match_sift_dataset(
         centre_budget,
         side_budget,
         device,
+        feature_masks=feature_masks,
+        feature_mask_fingerprint=feature_mask_fingerprint,
     )
 
 
@@ -121,6 +178,8 @@ def extract_and_match_sift(
     centre_budget=4096,
     side_budget=2048,
     device="cuda",
+    feature_masks=None,
+    feature_mask_fingerprint=None,
 ):
     import pycolmap
 
@@ -128,13 +187,18 @@ def extract_and_match_sift(
     output.mkdir(parents=True, exist_ok=True)
     database_path = output / "database_sift.db"
     report_path = output / "sift_report.json"
+    manifest = json.loads((prepared_dir / "prepared_manifest.json").read_text())
+    mask_paths, nonempty, mask_identity = resolve_feature_masks(
+        prepared_dir, manifest, records, feature_masks, feature_mask_fingerprint
+    )
     config = {
         "image_ids": [r["source_image_id"] for r in records],
         "centre_budget": centre_budget,
         "side_budget": side_budget,
         "pairs": pairs.tolist(),
         "prepared_dir": str(prepared_dir.resolve()),
-        "version": 1,
+        "feature_masks": mask_identity,
+        "version": 2,
     }
     config_path = output / "sift_configuration.json"
     if config_path.exists() and json.loads(config_path.read_text()) != config:
@@ -144,12 +208,17 @@ def extract_and_match_sift(
         return database_path, json.loads(report_path.read_text())
     started = time.time()
     raw_database_path = output / "database_sift_raw.db"
+    raw_config_path = output / "sift_raw_configuration.json"
+    if raw_database_path.exists() and (not raw_config_path.exists()
+            or json.loads(raw_config_path.read_text()) != config):
+        raise ValueError("Raw SIFT feature-mask identity differs or is missing; use another output directory")
     if not raw_database_path.exists():
         database = pycolmap.Database.open(str(raw_database_path))
         write_database_identities(database, reconstruction)
         database.close()
+        raw_config_path.write_text(json.dumps(config, indent=2))
     reader = pycolmap.ImageReaderOptions(
-        camera_model="SIMPLE_PINHOLE", mask_path=prepared_dir / "masks"
+        camera_model="SIMPLE_PINHOLE", mask_path=_colmap_mask_directory(output, records, mask_paths)
     )
     options = pycolmap.FeatureExtractionOptions(
         num_threads=16,
@@ -159,13 +228,15 @@ def extract_and_match_sift(
     options.max_image_size = reconstruction.cameras[1].width
     # Oversample detection before masking and selecting the smaller working budget.
     options.sift.max_num_features = max(4096, centre_budget, side_budget)
-    pycolmap.extract_features(
-        raw_database_path,
-        prepared_dir / "images",
-        [r["image_name"] for r in records],
-        reader_options=reader,
-        extraction_options=options,
-    )
+    extraction_names = [record["image_name"] for record, valid in zip(records, nonempty, strict=True) if valid]
+    if extraction_names:
+        pycolmap.extract_features(
+            raw_database_path,
+            prepared_dir / "images",
+            extraction_names,
+            reader_options=reader,
+            extraction_options=options,
+        )
     extraction_seconds = time.time() - started
     raw = pycolmap.Database.open(str(raw_database_path))
     if database_path.exists():
@@ -174,25 +245,15 @@ def extract_and_match_sift(
     counts, rejected = [], []
     try:
         write_database_identities(database, reconstruction)
-        for record in records:
+        for record, mask_path, has_valid in zip(records, mask_paths, nonempty, strict=True):
             image_id = record["image_id"]
             source = raw.read_image_with_name(record["image_name"])
-            points = np.asarray(raw.read_keypoints(source.image_id))
-            descriptors = raw.read_descriptors(source.image_id)
-            mask = cv2.imread(
-                str(prepared_dir / record["mask_path"]), cv2.IMREAD_GRAYSCALE
-            )
-            if mask is None:
-                raise ValueError(f"Missing SIFT mask: {record['image_name']}")
-            xy = np.floor(points[:, :2]).astype(int)
-            valid = (
-                (xy[:, 0] >= 0)
-                & (xy[:, 0] < mask.shape[1])
-                & (xy[:, 1] >= 0)
-                & (xy[:, 1] < mask.shape[0])
-            )
-            valid_ids = np.flatnonzero(valid)
-            valid[valid_ids] &= mask[xy[valid_ids, 1], xy[valid_ids, 0]] > 0
+            points = (np.asarray(raw.read_keypoints(source.image_id)) if has_valid
+                      and raw.exists_keypoints(source.image_id) else np.empty((0, 6), np.float32))
+            descriptors = (raw.read_descriptors(source.image_id) if has_valid
+                           and raw.exists_descriptors(source.image_id) else pycolmap.FeatureDescriptors(
+                               type=pycolmap.FeatureExtractorType.SIFT, data=np.empty((0, 128), np.uint8)))
+            valid = points_valid(points[:, :2], load_feature_mask(mask_path, (manifest["work_size"],) * 2))
             ids = np.flatnonzero(valid)
             budget = centre_budget if record["view_name"] == "center" else side_budget
             if len(ids) > budget:
@@ -218,9 +279,10 @@ def extract_and_match_sift(
         raw.close()
         database.close()
     pair_path = output / "sift_pairs.txt"
+    executed_pairs = np.asarray([pair for pair in pairs if counts[pair[0]] and counts[pair[1]]], dtype=np.int64).reshape(-1, 2)
     pair_path.write_text(
         "".join(
-            f"{records[i]['image_name']} {records[j]['image_name']}\n" for i, j in pairs
+            f"{records[i]['image_name']} {records[j]['image_name']}\n" for i, j in executed_pairs
         )
     )
     pairing = pycolmap.ImportedPairingOptions(match_list_path=pair_path)
@@ -229,12 +291,18 @@ def extract_and_match_sift(
         use_gpu=str(device).startswith("cuda"),
         gpu_index=device.split(":")[1] if ":" in device else "0",
     )
-    pycolmap.match_image_pairs(
-        database_path=database_path, matching_options=matching, pairing_options=pairing
-    )
+    if len(executed_pairs):
+        pycolmap.match_image_pairs(
+            database_path=database_path, matching_options=matching, pairing_options=pairing
+        )
     report = {
         "num_images": len(records),
         "num_candidate_pairs": len(pairs),
+        "num_executed_pairs": len(executed_pairs),
+        "executed_pairs": executed_pairs.tolist(),
+        "empty_mask_image_ids": [record["image_id"] for record, valid in zip(records, nonempty, strict=True) if not valid],
+        "zero_keypoint_image_ids": [record["image_id"] for record, count in zip(records, counts, strict=True) if not count],
+        "feature_masks": mask_identity,
         "keypoint_counts": counts,
         "num_keypoints": sum(counts),
         "mask_rejections": sum(rejected),
@@ -291,6 +359,8 @@ def run_loma_and_merge(
     min_inliers_per_cell=2,
     min_pair_inliers=128,
     min_grid_coverage=0.2,
+    feature_masks=None,
+    feature_mask_fingerprint=None,
 ):
     from ffba.runtime import _ensure_gluemap_imports
 
@@ -313,11 +383,15 @@ def run_loma_and_merge(
     manifest = json.loads((prepared_dir / "prepared_manifest.json").read_text())
     records = json.loads((matching_dir / "active_images.json").read_text())
     initial = np.load(matching_dir / "active_initialization.npz")
+    mask_paths, nonempty, mask_identity = resolve_feature_masks(
+        prepared_dir, manifest, records, feature_masks, feature_mask_fingerprint
+    )
     report_path = matching_dir / "loma_report.json"
     merged_path = matching_dir / "database_merged.db"
     config = {
         "version": 2,
         "prepared_fingerprint": manifest["fingerprint"],
+        "feature_masks": mask_identity,
         "image_ids": [r["source_image_id"] for r in records],
         "dino_candidates": dino_candidates,
         "centre_budget": centre_budget,
@@ -334,6 +408,8 @@ def run_loma_and_merge(
             (matching_dir / "sift_configuration.json").read_text()
         ),
     }
+    if config["sift_configuration"].get("feature_masks") != mask_identity:
+        raise ValueError("LoMa feature masks disagree with the masks used for SIFT")
     config_path = matching_dir / "loma_configuration.json"
     if config_path.exists() and json.loads(config_path.read_text()) != config:
         raise ValueError("LoMa configuration differs; use another output directory")
@@ -346,15 +422,21 @@ def run_loma_and_merge(
     names = [r["image_name"] for r in records]
     size = manifest["work_size"]
     retrieval_path = matching_dir / "retrieval.npy"
+    retrieval_config = {"prepared_fingerprint": manifest["fingerprint"],
+                        "image_ids": config["image_ids"], "feature_masks": mask_identity}
+    retrieval_config_path = matching_dir / "retrieval_configuration.json"
     if retrieval_path.exists():
+        if (not retrieval_config_path.exists()
+                or json.loads(retrieval_config_path.read_text()) != retrieval_config):
+            raise ValueError("Retrieval feature-mask identity differs or is missing; use another output directory")
         retrieval = np.load(retrieval_path)
     else:
         images = []
-        for record in records:
+        valid_ids = np.flatnonzero(nonempty)
+        for index in valid_ids:
+            record = records[index]
             image = cv2.imread(str(prepared_dir / record["path"]))
-            mask = cv2.imread(
-                str(prepared_dir / record["mask_path"]), cv2.IMREAD_GRAYSCALE
-            )
+            mask = load_feature_mask(mask_paths[index], (size, size)).astype(np.uint8)
             rgb = (
                 cv2.cvtColor(
                     cv2.resize(image, (224, 224), interpolation=cv2.INTER_AREA),
@@ -365,17 +447,19 @@ def run_loma_and_merge(
             valid = cv2.resize(mask, (224, 224), interpolation=cv2.INTER_NEAREST) > 0
             rgb[~valid] = [0.485, 0.456, 0.406]
             images.append(rgb)
-        tensor = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2)
-        retrieval = (
-            get_sim_matrix(tensor, device=device, subset_size=16, alpha=0.7)
-            .detach()
-            .cpu()
-            .numpy()
-        )
+        retrieval = np.full((len(records), len(records)), -np.inf, np.float32)
+        if images:
+            tensor = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2)
+            retrieval[np.ix_(valid_ids, valid_ids)] = (
+                get_sim_matrix(tensor, device=device, subset_size=16, alpha=0.7)
+                .detach().cpu().numpy()
+            )
+            del tensor
         np.save(retrieval_path, retrieval)
-        del tensor, images
+        retrieval_config_path.write_text(json.dumps(retrieval_config, indent=2))
+        del images
         torch.cuda.empty_cache()
-    pairs = initial["pairs"]
+    pairs = np.asarray([pair for pair in initial["pairs"] if nonempty[pair[0]] and nonempty[pair[1]]], dtype=np.int64).reshape(-1, 2)
     temporal = {tuple(map(int, p)) for p in initial["temporal_pairs"]}
     pool = {
         tuple(map(int, pair)): {"pose"}
@@ -385,9 +469,11 @@ def run_loma_and_merge(
     axes = initial["extrinsics"][:, 2, :3]
     min_dot = np.cos(2 * np.arctan(np.sqrt(2) * np.tan(np.deg2rad(55))) + np.deg2rad(5))
     for i in range(len(records)):
+        if not nonempty[i]:
+            continue
         count = 0
         for j in np.argsort(-retrieval[i]):
-            if i == j or (
+            if not nonempty[j] or i == j or (
                 records[i]["capture_index"] == records[j]["capture_index"]
                 and records[i]["lens_index"] == records[j]["lens_index"]
             ):
@@ -399,10 +485,12 @@ def run_loma_and_merge(
             count += 1
             if count >= dino_candidates:
                 break
+    sift_report = json.loads((matching_dir / "sift_report.json").read_text())
+    sift_pairs = np.asarray(sift_report.get("executed_pairs", pairs), dtype=np.int64).reshape(-1, 2)
     schedule = analyze_sift_schedule_graph(
         matching_dir / "database_sift.db",
         names,
-        pairs,
+        sift_pairs,
         (size, size),
         legacy_pose_pairs=pairs,
         temporal_pairs=np.asarray(sorted(temporal)).reshape(-1, 2),
@@ -415,7 +503,7 @@ def run_loma_and_merge(
         {"pair": list(pair), "sources": sorted(sources)}
         for pair, sources in sorted(pool.items())
     ]
-    pair_records = annotate_loma_pairs_with_sift(pair_records, pairs, schedule)
+    pair_records = annotate_loma_pairs_with_sift(pair_records, sift_pairs, schedule)
     capture_order = {
         t: i for i, t in enumerate(dict.fromkeys(r["capture_index"] for r in records))
     }
@@ -445,7 +533,7 @@ def run_loma_and_merge(
         preprocess_workers=preprocess_workers,
         geometry_workers=geometry_workers,
         feature_cache=feature_cache,
-        mask_paths=[prepared_dir / r["mask_path"] for r in records],
+        feature_masks=mask_paths,
         keypoint_limits=[
             centre_budget if r["view_name"] == "center" else side_budget
             for r in records
@@ -477,6 +565,8 @@ def run_loma_and_merge(
         "centre_budget": centre_budget,
         "side_budget": side_budget,
         "masks_applied_before_detector_topk": True,
+        "feature_masks": mask_identity,
+        "empty_mask_image_ids": [record["image_id"] for record, valid in zip(records, nonempty, strict=True) if not valid],
     }
     report_path.write_text(json.dumps(report, indent=2, default=str))
     (matching_dir / "loma_pairs.json").write_text(

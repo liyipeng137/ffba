@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from ffba.config import save_resolved_config
+from ffba.masks import combine_feature_masks
 
 from .initialization import initialize_dataset
 from .inputs import resolve_input, validate_output_location
@@ -35,32 +36,37 @@ def run_pipeline(args):
         json.dumps(calibration_selection, indent=2)
     )
     mask_config = {
-        "detector": args.dualfish_detector,
+        "enabled": args.person_enabled,
+        "detector": args.person_detector,
         "detector_confidence": 0.25,
         "model": "ZhengPeng7/BiRefNet-portrait",
         "revision": PORTRAIT_REVISION,
         "dilation_work_pixels": 10,
         "threshold": 0.5,
     }
-    masker = PortraitMasker(device=args.device, detector=args.dualfish_detector)
-    manifest = prepare_dataset(
-        dataset,
-        prepared,
-        args.dualfish_work_size,
-        source_fov=args.dualfish_source_fov,
-        radius_scale=args.dualfish_radius_scale,
-        calibrations=calibrations,
-        subsample=args.subsample,
-        num_captures=args.num_images,
-        masker=masker,
-        mask_config=mask_config,
-    )
+    masker = PortraitMasker(device=args.device, detector=args.person_detector) if args.person_enabled else None
+    try:
+        manifest = prepare_dataset(
+            dataset,
+            prepared,
+            args.dualfish_work_size,
+            source_fov=args.dualfish_source_fov,
+            radius_scale=args.dualfish_radius_scale,
+            calibrations=calibrations,
+            subsample=args.subsample,
+            num_captures=args.num_images,
+            masker=masker,
+            mask_config=mask_config,
+        )
+    finally:
+        if masker is not None:
+            masker.close()
     del masker
     import torch
 
     if args.device.startswith("cuda"):
         torch.cuda.empty_cache()
-    _, initialization_report = initialize_dataset(
+    initial, initialization_report = initialize_dataset(
         prepared,
         initialization,
         device=args.device,
@@ -77,6 +83,38 @@ def run_pipeline(args):
         ground_camera=args.dualfish_ground_camera,
         initial_rig_path=args.dualfish_initial_rig_path,
     )
+    sky_report = None
+    sky_paths = None
+    if args.sky_enabled:
+        from .sky import generate_prepared_sky_masks
+
+        sky_report = generate_prepared_sky_masks(
+            prepared,
+            output / "sky",
+            np.asarray(initial["back_from_rig"])[:3, :3],
+            model_dir=args.sky_model_dir,
+            da3_source_dir=args.sky_source_dir,
+            device=args.device,
+            eq_width=args.sky_erp_width,
+            process_res=args.sky_process_res,
+            threshold=args.sky_threshold,
+            # Feature-mask paths cover the complete prepared manifest, even
+            # when an initialization caller selects only part of the sequence.
+            capture_indices=sorted({r["capture_index"] for r in manifest["images"]}),
+        )
+        sky_report["rotation_source"] = "initial_rig"
+        sky_paths = [str(Path(sky_report["view_masks"]) / Path(r["image_name"]).with_suffix(".png"))
+                     for r in manifest["images"]]
+    feature_report = combine_feature_masks(
+        prepared / "images", [r["image_name"] for r in manifest["images"]],
+        output / "feature_masks",
+        base_masks=[str(prepared / r["mask_path"]) for r in manifest["images"]],
+        sky_masks=sky_paths,
+        source_fingerprints={"prepared": manifest["fingerprint"],
+                             "sky": sky_report["fingerprint"] if sky_report else None},
+    )
+    matching_masks = {"feature_masks": feature_report["mask_paths"],
+                      "feature_mask_fingerprint": feature_report["fingerprint"]}
     _, sift_report = match_sift_dataset(
         prepared,
         initialization,
@@ -86,6 +124,7 @@ def run_pipeline(args):
         centre_budget=args.dualfish_sift_center_budget,
         side_budget=args.dualfish_sift_side_budget,
         device=args.device,
+        **matching_masks,
     )
     database, loma_report = run_loma_and_merge(
         prepared,
@@ -107,6 +146,7 @@ def run_pipeline(args):
         min_inliers_per_cell=args.sift_schedule_min_inliers_per_cell,
         min_pair_inliers=args.sift_schedule_min_pair_inliers,
         min_grid_coverage=args.sift_schedule_min_grid_coverage,
+        **matching_masks,
     )
     reconstruction, refinement_report = refine_rig_database(
         matching,
@@ -125,24 +165,10 @@ def run_pipeline(args):
         filter_error_type=args.filter_reproj_error_type,
         filter_error_threshold=args.filter_reproj_error_threshold,
         export_downstream=not args.sky_enabled,
+        **matching_masks,
     )
-    sky_report = None
     if args.sky_enabled:
         from .export import export_downstream_dataset
-        from .sky import generate_prepared_sky_masks
-
-        sky_report = generate_prepared_sky_masks(
-            prepared,
-            output / "sky",
-            np.asarray(refinement_report["final_rig"]["back_from_rig"])[:3, :3],
-            model_dir=args.sky_model_dir,
-            da3_source_dir=args.sky_source_dir,
-            device=args.device,
-            eq_width=args.sky_erp_width,
-            process_res=args.sky_process_res,
-            threshold=args.sky_threshold,
-            capture_indices=sorted({image.frame_id - 1 for image in reconstruction.images.values()}),
-        )
         refinement_report["downstream_dataset"] = export_downstream_dataset(
             reconstruction, prepared, output / "reconstruction" / "downstream",
             sky_dir=sky_report["view_masks"], sky_fingerprint=sky_report["fingerprint"],
@@ -165,6 +191,8 @@ def run_pipeline(args):
         "sift": sift_report,
         "loma": loma_report,
         "refinement": refinement_report,
+        "person": {"enabled": args.person_enabled, "configuration": mask_config},
+        "feature_masks": feature_report,
         "sky": sky_report,
         "seconds": time.time() - started,
     }

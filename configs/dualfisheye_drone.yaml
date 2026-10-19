@@ -10,6 +10,8 @@ dualfisheye:
   max_frame_pairs: 200
   initial_rig_path: "" # Optional measured transform; otherwise estimate shared rotation with SIFT.
   bae_matrix_free_normal: true
+person:
+  enabled: true # Preserve person exclusion; set false to disable segmentation.
 bae:
   optimize_intrinsics: false
   huber_delta: 2.0

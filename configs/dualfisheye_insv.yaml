@@ -10,6 +10,8 @@ dualfisheye:
   sampling_fps: 0.0 # For full-duration 1 fps: sampling_fps: 1.0 and max_frame_pairs: -1.
   insv_companion_path: ""
   insv_mapping_json: ""
+person:
+  enabled: true # Preserve person exclusion; set false to disable segmentation.
 bae:
   optimize_intrinsics: false
   huber_delta: 2.0

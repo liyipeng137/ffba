@@ -201,6 +201,8 @@ def validate(config):
         raise ValueError(
             "LoMa lite has no observation cap; set bae.max_observations to 0"
         )
+    if values["person_enabled"] and not values["person_detector"].strip():
+        raise ValueError("person.detector must name a YOLO detector")
     if values["sky_enabled"]:
         if not values["device"].startswith("cuda"):
             raise ValueError("sky.enabled requires a CUDA runtime.device")
@@ -361,6 +363,8 @@ FIELD_MAP = {
     "input.stage1_downscale_n": "stage1_downscale_n",
     "input.stage1_multiple": "stage1_multiple",
     "input.stage2_scale_factor": "stage2_scale_factor",
+    "person.enabled": "person_enabled",
+    "person.detector": "person_detector",
     "sky.enabled": "sky_enabled",
     "sky.model_dir": "sky_model_dir",
     "sky.source_dir": "sky_source_dir",
@@ -445,6 +449,8 @@ FIELD_TYPES = {
     "input.stage1_downscale_n": "int",
     "input.stage1_multiple": "int",
     "input.stage2_scale_factor": "int",
+    "person.enabled": "bool",
+    "person.detector": "str",
     "sky.enabled": "bool",
     "sky.model_dir": "str",
     "sky.source_dir": "str",
@@ -518,7 +524,7 @@ for _key, _kind in {
     "profile": "str", "ground_camera": "str",
     "insv_companion_path": "str", "insv_calibration_path": "str", "insv_mapping_json": "str",
     "work_size": "int", "source_fov": "float", "radius_scale": "float",
-    "detector": "str", "low_size": "int", "back_view": "str",
+    "low_size": "int", "back_view": "str",
     "sequence_order": "str",
     "initial_rig_path": "str",
     "bridge_batches": "int", "bridge_captures": "int", "bridge_pose_conditioning": "bool",
