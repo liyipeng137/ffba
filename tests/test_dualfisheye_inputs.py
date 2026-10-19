@@ -68,6 +68,8 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     original = tmp_path / "recording.insv" if kind == "insv" else dataset
     output = tmp_path / "output"
     args = arguments(original, output, input_type)
+    # Input routing is independent of optional sky inference and local presets.
+    args.sky_enabled = False
     args.dualfish_work_size = 32
     args.dualfish_profile = profile
     args.bae_matrix_free_normal = profile == "drone"

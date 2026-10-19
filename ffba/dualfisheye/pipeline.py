@@ -164,6 +164,7 @@ def run_pipeline(args):
         final_huber_delta=args.final_bae_huber_delta or args.bae_huber_delta,
         filter_error_type=args.filter_reproj_error_type,
         filter_error_threshold=args.filter_reproj_error_threshold,
+        debug_print=args.debug_print,
         export_downstream=not args.sky_enabled,
         **matching_masks,
     )

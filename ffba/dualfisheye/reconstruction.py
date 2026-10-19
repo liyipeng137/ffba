@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -291,6 +292,7 @@ def refine_rig_database(
     export_downstream=True,
     feature_masks=None,
     feature_mask_fingerprint=None,
+    debug_print=True,
 ):
     import pycolmap
 
@@ -301,7 +303,11 @@ def refine_rig_database(
         run_reprojection_filter_with_stats,
         run_select_tracks,
     )
-    from ffba.reporting.tracks import summarize_reconstruction
+    from ffba.reporting.tracks import (
+        log_angular_errors_by_track_source,
+        summarize_angular_errors_by_track_source,
+        summarize_reconstruction,
+    )
 
     matching_dir, prepared_dir, output = (
         Path(matching_dir),
@@ -464,6 +470,22 @@ def refine_rig_database(
             raise ValueError(
                 f"Insufficient static rig tracks after triangulation: {len(reconstruction.points3D)}"
             )
+        if filter_error_type == "angular":
+            angular_errors = summarize_angular_errors_by_track_source(
+                reconstruction, features, filter_error_threshold
+            )
+        else:
+            angular_errors = {
+                "enabled": False,
+                "reason": "only computed when filter_reproj_error_type=angular",
+            }
+        angular_errors["stage"] = "after_select_before_ba"
+        log_angular_errors_by_track_source(
+            SimpleNamespace(debug_print=debug_print), outer + 1, angular_errors,
+            prefix="[DUALFISH]",
+            labels={"s_only": "SIFT-only", "p_only": "LoMa-only"},
+            stage=angular_errors["stage"],
+        )
         reconstruction, bae = bundle_adjust_rig(
             reconstruction,
             iterations=bae_iterations,
@@ -493,6 +515,7 @@ def refine_rig_database(
             "capture_pose_recovery": recovery,
             "deduplication": dedup,
             "selection": selection,
+            "angular_errors_by_track_source": angular_errors,
             "bae": bae,
             "filtering": filtering,
             "post_filter_deduplication": post_filter_dedup,

@@ -354,11 +354,15 @@ def select_tracks_from_merged(
     reconstruction: pycolmap.Reconstruction,
     sift_count: dict[int, int],
     min_num_support_abs: int = 512,
+    *,
+    log_native_classification: bool = True,
 ) -> dict[int, int]:
     """
     Selectively prune non-SIFT tracks from a merged reconstruction.
     Returns the image-pair coverage map {canonical_pair_key: count}.
     The canonical key encodes (img_low, img_high) as (img_low << 32) | img_high.
+    Disable native classification logging when ``sift_count`` describes a
+    protection policy rather than the actual feature sources.
     """
     point3d_ids, track_img_ids, track_pt2d_idxs, track_lengths = (
         _extract_track_csr(reconstruction)
@@ -367,14 +371,20 @@ def select_tracks_from_merged(
     points_before = len(reconstruction.points3D)
     observations_before = int(track_lengths.sum()) if len(track_lengths) else 0
 
-    ids_to_delete, pair_count = pygluemap.compute_tracks_to_delete(
-        point3d_ids,
-        track_img_ids,
-        track_pt2d_idxs,
-        track_lengths,
-        sc,
-        min_num_support_abs,
+    native_logging = (
+        contextlib.nullcontext()
+        if log_native_classification
+        else _suppress_native_stdio()
     )
+    with native_logging:
+        ids_to_delete, pair_count = pygluemap.compute_tracks_to_delete(
+            point3d_ids,
+            track_img_ids,
+            track_pt2d_idxs,
+            track_lengths,
+            sc,
+            min_num_support_abs,
+        )
     _apply_deletions(reconstruction, ids_to_delete)
     observations_after = sum(
         len(list(point.track.elements))

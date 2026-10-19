@@ -398,6 +398,16 @@ group 保留两种选择：
 - LoMa 内部 PyTorch CPU 线程固定 8，退出 prior 阶段时恢复原值。CPU/CUDA cache 均为进程内缓存，在进入 BAE 前释放。
 - LoMa pair 池为 pose ∪ DINO top-30 ∪ temporal（仅有序）；保留 temporal，每图对其余 sufficient/insufficient/untried 候选最多选 3/5/5，任一方向选中即执行。
 
+SelectTrack 日志中的 `scope=all_sources` 表示两类来源共同参与筛选；`SIFT-only`、`prior-only`、
+`mixed` 显示真实来源的轨迹数量。旧版底层输出的 `0 SIFT` 指没有直接保护的 SIFT 轨迹，
+并不表示 SIFT 特征未合入重建。
+
+使用 angular 误差筛选时，双鱼眼每轮在 SelectTrack 后、BAE 前输出按 SIFT/LoMa 来源分组的角误差均值、中位数、P90 和
+低于配置阈值的比例，统计写入 `reconstruction/refinement_report.json` 的
+`iterations[].angular_errors_by_track_source`。`stage=after_select_before_ba` 标明统计时点，
+阈值使用配置名义值，默认 1°；通过率按有限观测计算，非有限误差单列。`runtime.debug_print: false`
+关闭这部分终端输出，报告仍保留统计。诊断参数不参与缓存身份；配置身份匹配的完整缓存仍复用原报告，不会自动回填缺失统计。
+
 ## 输出
 
 - `resolved_config.yaml`：本次最终配置、顺序语义、实际 group fallback、代码版本与 dirty 状态；用于审计，包含运行元数据，不作为输入覆盖文件。
