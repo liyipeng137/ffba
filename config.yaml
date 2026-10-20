@@ -136,7 +136,7 @@ depth_postprocess:
     max_median_rel: 0.03
     max_p90_rel: 0.10
   tsdf:
-    voxel_length: 0.01
+    voxel_length: 0.1
     sdf_trunc: 0.04
   projection:
     sparsify_stride: 1
