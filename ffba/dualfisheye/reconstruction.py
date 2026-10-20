@@ -14,6 +14,7 @@ from .bae import bundle_adjust_rig
 from .export import export_downstream_dataset
 from .geometry import view_rotations
 from .matching import resolve_feature_masks
+from .point_filter import filter_final_points
 from .resolution import projection_fov_degrees, projection_pixel_scale
 from .scene import audit_rig, build_rig_reconstruction
 
@@ -296,6 +297,8 @@ def refine_rig_database(
     feature_masks=None,
     feature_mask_fingerprint=None,
     debug_print=True,
+    final_min_tri_angle=1.0,
+    max_point_distance_ratio=10.0,
 ):
     import pycolmap
 
@@ -355,7 +358,9 @@ def refine_rig_database(
         "filter_error_threshold": filter_error_threshold,
         "projection_pixel_scale": pixel_scale,
         "projection_fov_degrees": projection_fov_degrees(manifest),
-        "version": 4,
+        "final_min_tri_angle": final_min_tri_angle,
+        "max_point_distance_ratio": max_point_distance_ratio,
+        "version": 5,
     }
     # Preserve the fingerprint of existing explicit-normal reconstructions.
     if matrix_free_normal:
@@ -532,6 +537,29 @@ def refine_rig_database(
             else None
         )
         post_filter_dedup = prune_duplicate_observations(reconstruction)
+        final_point_filter = None
+        if outer == outer_iterations - 1:
+            final_point_filter = filter_final_points(
+                reconstruction, min_tri_angle=final_min_tri_angle,
+                max_distance_ratio=max_point_distance_ratio,
+            )
+            report["final_point_filter"] = final_point_filter
+            (output / "final_point_filter.json").write_text(
+                json.dumps(final_point_filter, indent=2)
+            )
+            if debug_print:
+                angle = final_point_filter["triangulation_angle"]
+                distance = final_point_filter["distance"]
+                print(
+                    f"[DUALFISH] Final point filtering: "
+                    f"angle<{final_min_tri_angle:g}deg removed {angle['removed_points']} points / "
+                    f"{angle['removed_observations']} observations; "
+                    f"distance removed {distance['removed_points']} points / "
+                    f"{distance['removed_observations']} observations "
+                    f"(D={distance['trajectory_diameter90']}, ratio={max_point_distance_ratio:g}, "
+                    f"reason={distance['reason']})",
+                    flush=True,
+                )
         stats = {
             "outer_iteration": outer + 1,
             "triangulation": before,
@@ -545,6 +573,7 @@ def refine_rig_database(
             "filtering": filtering,
             "post_filter_deduplication": post_filter_dedup,
             "final_pixel_filter": pixel_filter,
+            "final_point_filter": final_point_filter,
             "observations": observation_errors(reconstruction),
         }
         report["iterations"].append(stats)

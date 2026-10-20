@@ -19,7 +19,7 @@ dualfisheye:
   insv_calibration_path: "" # Images only: read source lens calibration from this INSV without extracting frames.
   insv_mapping_json: "" # Optional explicit lens/pixel mapping when metadata/file layout is insufficient.
   source_max_side: 0 # Optional source sampling budget; 0 uses native resolution, never stretch or resize source files.
-  pinhole_size: 0 # 0 derives one size from the two native source models; positive sets an exact output size.
+  pinhole_size: 1024 # Exact size for all ten output views; 0 explicitly enables automatic sizing from source models.
   pinhole_max_size: 2048 # Maximum output side; 0 removes the limit, manual sizes above a positive limit are rejected.
   pinhole_fov: 110.0 # Horizontal and vertical FOV for each of the ten square views, in degrees.
   source_fov: 200.0 # 未标定的等距投影初值，不是相机测量值。
@@ -37,6 +37,8 @@ dualfisheye:
   loma_center_budget: 1024
   loma_side_budget: 512
   optimize_extrinsics: true
+  final_min_tri_angle: 1.0 # Final output only: minimum triangulation angle in degrees [0, 90]; 0 disables this check.
+  max_point_distance_ratio: 10.0 # Final output only: nearest physical center distance <= ratio * 2*P90(trajectory radius); 0 disables cropping.
 person:
   enabled: false # Exclude people from feature extraction/matching for either input format.
   detector: yolov8n.pt

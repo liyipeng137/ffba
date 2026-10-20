@@ -178,6 +178,8 @@ def run_pipeline(args):
         filter_error_type=args.filter_reproj_error_type,
         filter_error_threshold=args.filter_reproj_error_threshold,
         debug_print=args.debug_print,
+        final_min_tri_angle=args.dualfish_final_min_tri_angle,
+        max_point_distance_ratio=args.dualfish_max_point_distance_ratio,
         export_downstream=not args.sky_enabled,
         **matching_masks,
     )

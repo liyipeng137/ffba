@@ -101,7 +101,7 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     args = parse_args(["--dataset", "images", "--output_dir", "out", "--config",
                        str(DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml")])
     assert args.input_format == "dualfisheye" and args.mode == "lite"
-    assert args.dualfish_pinhole_size == 0 and args.dualfish_bridge_pose_conditioning
+    assert args.dualfish_pinhole_size == 1024 and args.dualfish_bridge_pose_conditioning
     assert args.dualfish_source_max_side == 0
     assert args.dualfish_pinhole_max_size == 2048 and args.dualfish_pinhole_fov == 110
     assert not hasattr(args, "dualfish_work_size")
@@ -156,8 +156,9 @@ def test_dualfisheye_projection_controls_are_explicit_and_strict(tmp_path):
     assert args.dualfish_source_max_side == 1920
     assert args.dualfish_pinhole_size == args.dualfish_pinhole_max_size == 1536
     assert args.dualfish_pinhole_fov == 90.0
-    config["dualfisheye"].update({"pinhole_max_size": 0, "source_max_side": 0})
+    config["dualfisheye"].update({"pinhole_size": 0, "pinhole_max_size": 0, "source_max_side": 0})
     path.write_text(yaml.safe_dump(config))
+    assert flatten(load_config(path))["dualfish_pinhole_size"] == 0
     assert flatten(load_config(path))["dualfish_pinhole_max_size"] == 0
 
 

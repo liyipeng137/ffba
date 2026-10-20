@@ -214,6 +214,10 @@ def validate(config):
             raise ValueError("sky.threshold must be between 0 and 1")
         if values["sky_erp_width"] < 16 or values["sky_erp_width"] % 2:
             raise ValueError("sky.erp_width must be even and at least 16")
+    if not 0 <= values["dualfish_final_min_tri_angle"] <= 90:
+        raise ValueError("dualfisheye.final_min_tri_angle must be between 0 and 90 degrees (0 disables)")
+    if values["dualfish_max_point_distance_ratio"] < 0:
+        raise ValueError("dualfisheye.max_point_distance_ratio must be nonnegative (0 disables)")
     if values["input_format"] == "dualfisheye":
         if values["dualfish_profile"] == "drone":
             if not values["dualfish_ground_camera"]:
@@ -543,6 +547,7 @@ for _key, _kind in {
     "bridge_batches": "int", "bridge_captures": "int", "bridge_pose_conditioning": "bool",
     "pose_neighbors": "int", "sift_center_budget": "int", "sift_side_budget": "int",
     "loma_center_budget": "int", "loma_side_budget": "int", "optimize_extrinsics": "bool",
+    "final_min_tri_angle": "float", "max_point_distance_ratio": "float",
 }.items():
     FIELD_MAP[f"dualfisheye.{_key}"] = f"dualfish_{_key}"
     FIELD_TYPES[f"dualfisheye.{_key}"] = _kind
