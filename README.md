@@ -668,10 +668,16 @@ group 保留两种选择：
 - 三角化固定 `ignore_two_view_tracks=True`，不保证后续过滤后的所有 track 均有至少 3 个观测。
 - SIFT 和 prior 全部参与 SelectTrack，支持阈值默认 512；“共同筛选”不是保留全部 tracks。
 - 默认三轮 refinement，每轮 BAE 优化 20 次；仅最终轮执行原有逐级 post-BA filter。
+- 普通图片可设置 `refinement.drop_zero_observation_frames: true`（默认 `false`）：每轮三角化、SelectTrack、观测过滤和 BAE 完成后，永久移除零 3D 观测的单图 frame/image，再将剩余模型用于下一轮三角化。仍有至少一个 3D 观测的帧保留；原 image/frame ID、共享相机和保留几何不重编号。共享多图 frame 遇到此删除会报错，避免连带删除 rig 成员；双鱼眼流程不使用此开关。
+- 每轮删除名单和注册帧数量写入 `refine_stats.json` 的 `augmented_refinement.iterations[].zero_observation_frame_filter`，同级汇总记录删除发生的轮次。最终 1°/10D 点过滤仍在全部 refinement 之后执行，可能再次产生零观测帧；该开关不在最终点过滤之后额外删帧。没有注册帧剩余时明确报错。
 - 默认优化内参，Huber delta 为 1，最终轮为 2；前置 angular filter 为 1°。
 - 轻量模式不设置 observation cap，`bae.max_observations` 必须 ≤0；标准模式默认也关闭预算，可按需要配置。
 - LoMa 内部 PyTorch CPU 线程固定 8，退出 prior 阶段时恢复原值。CPU/CUDA cache 均为进程内缓存，在进入 BAE 前释放。
 - LoMa pair 池为 pose ∪ DINO top-30 ∪ temporal（仅有序）；保留 temporal，每图对其余 sufficient/insufficient/untried 候选最多选 3/5/5，任一方向选中即执行。
+
+529 张 SIFT+LoMa 固定初始化／匹配的三组对照中，逐轮删除零观测帧未显示整体质量下降，
+也未证明稳定提升；被删除帧之一在重复基线仅恢复2条观测。指标、求解波动和局部变化见
+[零观测帧对照记录](docs/zero_observation_frames_529_2026-10-20.md)。开关继续默认关闭。
 
 SelectTrack 日志中的 `scope=all_sources` 表示两类来源共同参与筛选；`SIFT-only`、`prior-only`、
 `mixed` 显示真实来源的轨迹数量。旧版底层输出的 `0 SIFT` 指没有直接保护的 SIFT 轨迹，
@@ -753,6 +759,9 @@ python -m pytest -q tests
 depth 测试覆盖尺度校正、真实错层检测、名称与不连续编号映射、像素网格转换、实际 Open3D
 平面融合与 camera-Z 回投、LingBot 批处理、依赖延迟加载、完整输出及缓存失效。
 allocator 测试通过独立新进程验证实际入口的导入时序、外部设置保留／别名兼容、CPU／prior 旁路及运行元数据。
+新增逐轮零观测帧清理后，完整 `python -m pytest -q tests` 为 **736 passed**，5条已知依赖警告。
+覆盖0／1观测边界、非连续ID、共享相机、rig安全拒绝、真实PyCOLMAP保存重读和连续三角化不恢复删帧、
+BA→删帧→下一轮seed的顺序、关闭时保留恢复机会，以及最终点过滤后不额外删帧。
 depth 采样测试另覆盖阶跃深度的低／高网格一致性及边界像素；真实 TSDF CLI 测试覆盖两种排除参数拼写，
 乱序非连续 ID 下的名称排除和原始调用记录。
 另已用67张真实普通图片完成 GPU 全流程及独立产物验收，详见[验证记录](docs/pinhole_depth_postprocess_2026-10-20.md)。

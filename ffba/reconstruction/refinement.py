@@ -55,6 +55,14 @@ def run_merg3r_augmented_refinement_loop(
     final_bae_huber_delta = getattr(args, "final_bae_huber_delta", None)
     if final_bae_huber_delta is not None and final_bae_huber_delta <= 0:
         raise ValueError("final_bae_huber_delta must be positive")
+    drop_zero_observation_frames = bool(
+        getattr(args, "drop_zero_observation_frames", False)
+    )
+    frame_filter_summary = {
+        "enabled": drop_zero_observation_frames,
+        "num_dropped": 0,
+        "dropped": [],
+    }
     num_images = len(image_names)
     image_shapes = [tuple(image_size_hw) for _ in range(num_images)]
     rotations, centers = global_pose_dicts_from_w2c(extrinsic)
@@ -71,6 +79,7 @@ def run_merg3r_augmented_refinement_loop(
         else None,
         "setup": {},
         "iterations": [],
+        "zero_observation_frame_filter": frame_filter_summary,
     }
     t0 = time.time()
     keypoints_per_image = load_database_keypoints_per_image(database_path, image_names)
@@ -228,7 +237,6 @@ def run_merg3r_augmented_refinement_loop(
             negative_depth_observations_1indexed,
             options=ba_options,
         )
-        seed_reconstruction = reconstruction
         iter_stats["bundle_adjustment"] = {
             "seconds": time.time() - t0,
             "post_ba_filter_ran": ba_options.run_post_ba_filter,
@@ -240,6 +248,32 @@ def run_merg3r_augmented_refinement_loop(
             "backend": "bae",
             "summary": summarize_ba_solver_result(ba_options.last_ba_summary),
         }
+        if drop_zero_observation_frames:
+            from ffba.reconstruction.frame_filter import prune_zero_observation_frames
+
+            t0 = time.time()
+            frame_filter = prune_zero_observation_frames(reconstruction)
+            frame_filter.update({"enabled": True, "seconds": time.time() - t0})
+            iter_stats["zero_observation_frame_filter"] = frame_filter
+            frame_filter_summary["num_dropped"] += frame_filter["num_dropped"]
+            frame_filter_summary["dropped"].extend(
+                {**row, "iteration": outer_iter + 1}
+                for row in frame_filter["dropped"]
+            )
+            debug(
+                args,
+                f"Post-BA zero-observation frames: iteration={outer_iter + 1}, "
+                f"dropped={frame_filter['num_dropped']}, "
+                f"remaining={frame_filter['after']['registered_images']}",
+            )
+            if not frame_filter["after"]["registered_images"]:
+                raise RuntimeError(
+                    "No registered images remain after post-BA zero-observation "
+                    f"frame pruning in refinement iteration {outer_iter + 1}"
+                )
+        else:
+            iter_stats["zero_observation_frame_filter"] = {"enabled": False}
+        seed_reconstruction = reconstruction
         iter_stats["seconds"] = time.time() - t_iter
         stats["iterations"].append(iter_stats)
     if reconstruction is not None:

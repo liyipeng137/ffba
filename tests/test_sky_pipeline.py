@@ -13,11 +13,13 @@ from ffba.config import DEFAULT_CONFIG, parse_args
 
 
 @pytest.mark.parametrize('enabled', [False, True])
-def test_pinhole_pipeline_reuses_masks_from_refinement(tmp_path, monkeypatch, enabled):
+@pytest.mark.parametrize('post_ba_drops', [0, 1])
+def test_pinhole_pipeline_reuses_masks_from_refinement(tmp_path, monkeypatch, enabled, post_ba_drops):
     from ffba import pipeline
 
     args = parse_args(['--dataset', 'frames', '--output_dir', str(tmp_path)])
     args.sky_enabled = enabled
+    args.drop_zero_observation_frames = bool(post_ba_drops)
     events = []
     monkeypatch.setattr(pipeline, 'torch', SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True)))
     state = SimpleNamespace(
@@ -35,6 +37,9 @@ def test_pinhole_pipeline_reuses_masks_from_refinement(tmp_path, monkeypatch, en
         return SimpleNamespace(image_names=['frame_000000.png', 'frame_000002.png'],
                                refined_dir=tmp_path / 'model', virtual_refined_dir=None,
                                stats={'frame_filtering': {'dropped_indices': [1]},
+                                      'augmented_refinement': {'zero_observation_frame_filter': {
+                                          'enabled': bool(post_ba_drops), 'num_dropped': post_ba_drops}},
+                                      'output': {'num_registered_images': 2 - post_ba_drops},
                                       'sky': sky, 'timing': {'total': 0}})
 
     monkeypatch.setattr(pipeline, 'run_gluemap_spv_refinement', refine)
@@ -46,7 +51,9 @@ def test_pinhole_pipeline_reuses_masks_from_refinement(tmp_path, monkeypatch, en
     summary = json.loads((tmp_path / 'pipeline_run_summary.json').read_text())
     assert events == (['preflight', 'refinement'] if enabled else ['refinement'])
     assert summary['sky'] == sky
-    assert summary['num_output_images'] == 2
+    assert summary['num_output_images'] == 2 - post_ba_drops
+    assert summary['num_dropped_images'] == 1 + post_ba_drops
+    assert summary['num_post_ba_dropped_images'] == post_ba_drops
 
 
 @pytest.mark.parametrize('person', [False, True])

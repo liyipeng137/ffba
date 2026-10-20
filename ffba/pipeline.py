@@ -123,6 +123,9 @@ def run_pipeline(args):
     save_resolved_config(
         args, output_dir, group_resolution=refine_result.stats.get("group_resolution")
     )
+    num_post_ba_dropped_images = refine_result.stats.get(
+        "augmented_refinement", {}
+    ).get("zero_observation_frame_filter", {}).get("num_dropped", 0)
     pipeline_summary = {
         "input_order": args.input_order,
         "mode": args.mode,
@@ -138,10 +141,13 @@ def run_pipeline(args):
         else None,
         "vggsfm_schedule_mode": None if is_loma else args.vggsfm_schedule_mode,
         "num_input_images": int(state.extrinsic.shape[0]),
-        "num_output_images": int(len(refine_result.image_names)),
+        "num_output_images": int(refine_result.stats.get("output", {}).get(
+            "num_registered_images", len(refine_result.image_names)
+        )),
         "num_dropped_images": int(
             len(refine_result.stats["frame_filtering"]["dropped_indices"])
-        ),
+        ) + int(num_post_ba_dropped_images),
+        "num_post_ba_dropped_images": int(num_post_ba_dropped_images),
         "selected_centers": None
         if is_loma
         else refine_result.stats.get("vggsfm_schedule", {}).get(

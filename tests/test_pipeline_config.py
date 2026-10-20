@@ -72,6 +72,7 @@ def test_overrides_do_not_mutate_defaults_and_cli_wins(tmp_path):
         "prior:\n  vggsfm:\n    group_strategy: pose\n",
         "sift:\n  temporal_window: true\n",
         'bae:\n  optimize_intrinsics: "false"\n',
+        'refinement:\n  drop_zero_observation_frames: "true"\n',
         "bae:\n  huber_delta: .nan\n",
         "pipeline:\n  mode: lite\nbae:\n  max_observations: 100\n",
         "pipeline:\n  mode: lite\n  mode: standard\n",
@@ -82,6 +83,18 @@ def test_invalid_config_fails_early(tmp_path, text):
     path.write_text(text)
     with pytest.raises(ValueError):
         load_config(path)
+
+
+def test_zero_observation_frame_switch_reaches_refinement(tmp_path):
+    from ffba.refinement_config import GluemapSpvRefineConfig, _make_refine_args
+
+    assert not flatten(load_config())["drop_zero_observation_frames"]
+    path = tmp_path / "drop_zero.yaml"
+    path.write_text("refinement:\n  drop_zero_observation_frames: true\n")
+    args = parse_args(["--dataset", "images", "--output_dir", "out", "--config", str(path)])
+    config = GluemapSpvRefineConfig.from_namespace(args)
+    assert config.drop_zero_observation_frames
+    assert _make_refine_args(config).drop_zero_observation_frames
 
 
 def test_nullable_final_delta_and_unknown_repository_field(tmp_path, monkeypatch):

@@ -807,6 +807,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
         "database_merged": str(output_dir / "database_merged.db"),
         "refined_dir": str(refined_dir),
         "virtual_refined_dir": str(virtual_dir) if virtual_dir is not None else None,
+        "num_registered_images": int(reconstruction.num_reg_images()),
     }
     _write_json(output_dir / "refine_stats.json", stats)
     final_sources = augmented_stats["final"]["real_by_source"]

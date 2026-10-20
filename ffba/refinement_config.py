@@ -121,6 +121,9 @@ class GluemapSpvRefineConfig:
     num_refinement_iterations: int = field(
         default_factory=lambda: default_values()["num_refinement_iterations"]
     )
+    drop_zero_observation_frames: bool = field(
+        default_factory=lambda: default_values()["drop_zero_observation_frames"]
+    )
     augmented_ba_max_filter_iterations: int = field(
         default_factory=lambda: default_values()["augmented_ba_max_filter_iterations"]
     )
@@ -303,6 +306,7 @@ def _make_refine_args(config: GluemapSpvRefineConfig):
         bae_huber_delta=config.bae_huber_delta,
         final_bae_huber_delta=config.final_bae_huber_delta,
         num_refinement_iterations=config.num_refinement_iterations,
+        drop_zero_observation_frames=config.drop_zero_observation_frames,
         augmented_ba_max_filter_iterations=config.augmented_ba_max_filter_iterations,
         augmented_ba_normalized_reproj_threshold=config.augmented_ba_normalized_reproj_threshold,
         tri_min_angle=config.tri_min_angle,

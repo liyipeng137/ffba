@@ -98,6 +98,7 @@ prior:
 refinement:
   min_frame_observations: 10
   iterations: 3
+  drop_zero_observation_frames: false # Pinhole: permanently remove unsupported frames after each round's BAE/filtering.
   post_ba_filter_iterations: 3
   post_ba_normalized_reproj_threshold: 0.01
   tri_min_angle: 1.0
