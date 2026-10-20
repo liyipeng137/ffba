@@ -22,6 +22,11 @@ PIPELINE_MODEL = "pi3x"
 
 def run_pipeline(args):
     pipeline_t_start = time.time()
+    depth_postprocess = None
+    if getattr(args, "depth_postprocess_enabled", False):
+        from ffba.depth.pipeline import validate_depth_postprocess_runtime
+
+        validate_depth_postprocess_runtime(args)
     if args.sky_enabled:
         from ffba.sky import validate_sky_runtime
 
@@ -111,6 +116,10 @@ def run_pipeline(args):
     )
     refine_config = GluemapSpvRefineConfig.from_namespace(args)
     refine_result = run_gluemap_spv_refinement(state, output_dir, refine_config)
+    if getattr(args, "depth_postprocess_enabled", False):
+        from ffba.depth.pipeline import run_pipeline_depth_postprocess
+
+        depth_postprocess = run_pipeline_depth_postprocess(args, state, refine_result, output_dir)
     save_resolved_config(
         args, output_dir, group_resolution=refine_result.stats.get("group_resolution")
     )
@@ -152,6 +161,8 @@ def run_pipeline(args):
         "person": refine_result.stats.get("person"),
         "sky": refine_result.stats.get("sky"),
         "feature_masks": refine_result.stats.get("feature_masks"),
+        "final_point_filter": refine_result.stats.get("augmented_refinement", {}).get("final_point_filter"),
+        "depth_postprocess": depth_postprocess,
     }
     with open(output_dir / "pipeline_run_summary.json", "w") as f:
         json.dump(pipeline_summary, f, indent=2)

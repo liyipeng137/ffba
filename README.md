@@ -21,6 +21,183 @@ DINO 内部调度顺序只用于 center / owner 选择，不改变图片身份�
 输入图片需满足当前公共尺寸要求。前馈模式保留 low/high 图片金字塔；先验 pose 模式保留原图工作分辨率。
 先验 pose 是优化初值，BAE 后相机仍会更新；`bae.optimize_intrinsics` 控制内参优化。
 
+CUDA 前馈入口默认在导入 torch／GPU 管道之前设置
+`PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:1024`，减少 Pi3X 的显存碎片问题，无需手动 export。
+普通图片和双鱼眼均适用；CPU、已有 pose 输入不注入此默认值。
+外部显式设置 `PYTORCH_CUDA_ALLOC_CONF` 或 `PYTORCH_ALLOC_CONF` 时保留原值（包括空串），
+不会覆盖已有 allocator 配置。仅提供通用名时会将同一完整字符串映射到 CUDA 名，以兼容当前 PyTorch 2.8。
+环境配置写入日志及 `resolved_config.yaml` 的
+`run.pi3x_cuda_allocator`，不是算法配置项。
+这是进程级设置，DINO、Pi3X 和后续同进程阶段共同使用；不在模型加载前后临时切换。
+直接通过 Python 编排时，应在导入 torch 前调用 `ffba.runtime.configure_pi3x_cuda_allocator(args)`，
+或者在启动新 Python 进程前设置该环境变量。
+`max_split_size_mb` 用于 native allocator，不减少图片数、分辨率或模型精度，也不保证消除所有 OOM；
+若仍不足，可调大 `input.stage1_downscale_n`。参数说明见 [PyTorch 2.8 CUDA 内存管理](https://docs.pytorch.org/docs/2.8/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)。
+已在 RTX 4090 上用181张普通图片验证：`n=4`、120+66帧分批，自动设置1024后 Pi3X 前馈通过；
+公开 allocator 统计确认设置生效，峰值 allocated 22.23 GiB、reserved 22.98 GiB。
+
+### 普通图片的最终点过滤与 depth 后处理
+
+普通图片在最后一轮 BA 和观测清理之后，增加一次最终三角化角复检，再做可关闭的距离裁切。
+两项分别配置，设为0可独立关闭：
+
+```yaml
+refinement:
+  final_min_tri_angle: 1.0
+  max_point_distance_ratio: 10.0
+```
+
+角度检查使用剩余观测射线对的最大有效锐角；距离为点到最近注册相机光心的距离。
+`D = 2 * P90(norm(C - coordinatewise_median(C)))`，大于 `10D` 的点整条删除。
+普通图片使用各注册图片的真实光心，双鱼眼继续按物理镜头去重。
+过滤不优化相机或保留点坐标；报告为 `final_point_filter.json`，最终模型仍位于
+`refined_gluemap_aba/`。`tri_min_angle` 继续约束三角化阶段，与此最终复检分别生效。
+距离裁切是场景范围限制，真实的远景点也可能被裁掉；需要保留远景时将距离项设为0。
+最终点过滤同时适用于前馈与已有 pose 输入，独立于下面的 depth 开关。
+
+前馈 depth 的尺度不会随 BA 自动更新。可开启以下后处理，沿用原来的尺度校正和错层检测算法：
+
+```yaml
+depth_postprocess:
+  enabled: true
+  mode: scalar # 也支持 affine / inv_affine
+  fusion_admission:
+    enabled: true
+    min_anchors: 50
+    min_shared_anchors: 50
+    min_track_views: 3
+    grid_size: 8
+    min_grid_coverage: 0.125
+    max_median_rel: 0.03
+    max_p90_rel: 0.10
+```
+
+```bash
+python run.py --config configs/pinhole_depth.yaml \
+  --dataset /path/to/images --output_dir /path/to/new_run
+```
+
+流程为：最终稀疏模型 → 校正前馈 depth、运行原错层检测 → 独立检查粗 mesh 融合准入 →
+仅融合准入帧做 TSDF → 将粗 mesh 投回被排除帧的最终位姿 → LingBot-Depth 修复这些帧 →
+合并全体保留图片的最终 depth。准入帧使用尺度校正结果，被排除帧使用 LingBot 结果；
+没有被排除帧时跳过 TSDF、回投和模型加载。
+后处理不继续修改 BA 位姿、内参或稀疏点。
+
+`depth_postprocess.enabled` 默认仍为 `false`；开启后处理时，`fusion_admission.enabled`
+默认 `true`。准入检查不再拟合尺度，直接比较校正后 camera-Z depth 与最终稀疏点的相机 Z，
+相对残差为 `abs(depth_corrected - Z_final) / Z_final`。有效锚点按不同稀疏点计数，
+要求观测关联双向一致，且 depth 与 Z 均在同一 `depth_min/max` 范围内。
+默认要求至少50个锚点、8×8全图网格中至少8格有锚点（8/64，即0.125），以及残差 median ≤3%、P90 ≤10%。
+共享支持另要求至少50个锚点分别在至少3个未被原错层检测排除的帧中有效可见（含本帧）。
+该计数在原 peer 排除名单固定后重新计算，不使用旧检测记录中可能过时的 `observed`；
+它不随本次新增的准入排除结果递归重算。
+
+每帧记录三种状态：`trusted` 为全部准入条件通过；`rejected` 为原 peer 检出错层或残差超限；
+`unknown` 为没有明确拒绝项、但缺少 depth、锚点、共享支持或网格覆盖。
+后两种都不能参与粗 mesh 融合，也都进入后续修复名单。准入没有排除比例上限，
+不会为了保留一定比例而放行；若没有任何准入帧，管道会报错并保留准入报告。
+原 peer 检测的算法、阈值及比例上限保持独立。将 `fusion_admission.enabled: false`
+可恢复仅按原 peer 名单融合和修复的行为。
+这些指标衡量对最终稀疏几何的自一致性，不是独立真值；锚点覆盖不到的区域仍可能分层，
+`unknown` 也不等同于已经证实 depth 错误。
+
+输入使用 `pred_depth/` 中已作置信度过滤的原始前馈 depth，并用初始 low/high 内参映射到工作
+RGB 的像素网格，包含 resize/crop 的偏移，避免只按尺寸拉伸。图像身份按 COLMAP 名称关联，
+保留被低观测过滤后不连续的帧编号；若启用了人物／天空有效 mask，也用于排除 dense 几何中的
+这些像素。TSDF、回投和 LingBot 使用最终 BA 的相机位姿及内参。
+
+输出位于 `<output_dir>/depth_postprocess/`：
+
+```text
+input_depth/depth_npy/            # 映射到工作图网格的输入
+correction/depth_scaled/          # 初步校正的全部 depth
+correction/layering_frames.txt    # 仅原 peer 错层名单，不含新增准入排除帧
+admission/exclude_frames.txt      # 准入开启时最终融合排除及修复名单
+admission/trusted_frames.txt      # 可以参与粗 mesh 融合的帧
+admission/rejected_frames.txt     # 明确拒绝项对应帧
+admission/unknown_frames.txt      # 支持不足等尚不能判定的帧
+admission/per_frame_admission.csv # 锚点数、覆盖、残差、状态及原因
+admission/summary.json            # 准入阈值、逐帧记录及汇总
+geometry/mesh.ply                 # 有被排除帧时生成的准入帧 TSDF mesh
+projected_depth/                  # 仅被排除帧的几何回投
+lingbot_depth/                    # 仅被排除帧的 LingBot 结果
+final_depth/depth_npy/            # 完整最终 depth，float32，为后续使用的主输出
+final_depth/depth_u16/            # 兼容 PNG：scene depth * 1000，uint16 会截断大值
+final_depth/depth_vis/            # 预览
+frame_mapping.json / provenance.json # 名称、像素网格及逐帧输出来源
+summary.json / manifest.json     # 分阶段结果、配置和输入／输出校验
+```
+
+关闭准入时不生成 `admission/`，最终排除及修复名单使用 `correction/layering_frames.txt`。
+顶层 `summary.json` 的 `outputs.fusion_exclude_frames` 记录实际使用的名单。
+
+depth 表示相机坐标的 Z，尺度跟随最终稀疏模型；没有外部尺度约束时不是绝对米制。
+TSDF 优先融合 float32 NPY，避免 uint16 在65.535场景单位以上饱和。`depth_min/max`、
+`tsdf.voxel_length/sdf_trunc` 均使用该场景单位，可在根配置的 `depth_postprocess` 下调整；
+`detector` 保留原自适应检测阈值和坏帧比例上限，`lingbot.model` 可指定模型名、本地 checkpoint 文件
+或包含 `model.pt` 的目录。
+额外需要 Open3D（`python -m pip install -r requirements-depth.txt`）和已安装依赖的
+`third_party/lingbot-depth`；首次需要修复坏帧时会加载配置的模型权重。
+关闭后处理时不加载这些依赖。`prior_transforms_json` 模式没有前馈 depth，开启此项会提前报错；
+双鱼眼暂不接入此后处理。
+
+缓存绑定最终模型、输入 depth/RGB、有效 mask、初始网格映射、配置、实现文件及本地已解析的
+LingBot 权重；完整命中会复用，不联网检查远端模型是否更新，切换远端版本时应使用明确的新模型标识／目录。
+改变输入／配置或留下未完成输出时，应使用新目录。缺失 depth、空几何、坏帧无回投支撑或缺失
+修复结果会报错，不会悄悄退回旧 depth 并标记完成。错层检测与修复仍需结合实际数据检查，
+单靠输出完整性不能证明重建质量提高。
+
+已有工作图网格上的 depth 可用统一入口单独运行：
+
+```bash
+python scripts/postprocess_depth.py --refined /run/refined_gluemap_aba \
+  --coarse /run/coarse --depth /path/to/aligned_depth \
+  --image /run/images --output /path/to/new_depth_postprocess
+```
+
+输入可包含 `depth_npy/` 或 `depth_u16/`，也可直接指定放置 NPY／PNG 的目录；NPY 始终优先。
+若仍是低分辨率 depth，需通过 `--source_geometry`
+提供按图像名索引的初始 `low_intrinsic/high_intrinsic` JSON；正式管道会自动传递这些信息，并保存
+到后处理目录的 `source_geometry.json`。旧 `correct_and_flag_depth.py`、`tsdf_colmap.py` 和
+`reproject_bad_frames_lingbot_depth.py` 保留为薄 CLI，主要逻辑统一放在 `ffba/depth/`，不再互相导入脚本。
+
+已有校正 depth 时，可先单独生成准入名单，再交给 TSDF；以下深度范围仅作示例，
+应与尺度校正及后续融合使用的范围一致：
+
+```bash
+python scripts/select_depth_fusion_frames.py --refined /run/refined_gluemap_aba \
+  --depth /run/correction/depth_scaled \
+  --exclude_frames /run/correction/layering_frames.txt \
+  --output /run/new_admission --depth_min 0.1 --depth_max 20
+
+python scripts/tsdf_colmap.py --colmap /run/refined_gluemap_aba \
+  --depth /run/correction/depth_scaled --image /run/images \
+  --exclude_frames /run/new_admission/exclude_frames.txt \
+  --output /run/new_mesh.ply --depth_min 0.1 --depth_max 20
+```
+
+准入 CLI 的各阈值与上面的配置同名，例如 `--min_anchors 50 --max_p90_rel 0.10`；
+输出必须使用空目录或新目录。`correction/layering_frames.txt` 是准入的输入，
+新的 `admission/exclude_frames.txt` 才是启用准入后的融合／修复名单，不能混用。
+
+181已完成同输入、同TSDF参数的粗mesh对照：原peer名单融合168帧／排除7帧；
+历史16格准入融合134帧／排除41帧，12格版为137／38，最终采用的8格版为140／35。
+仅覆盖门槛变化，原26帧拒绝名单及其他准入条件保持不变。用户预览8格版反馈未见原先分层，
+据此选择 `min_grid_coverage: 0.125` 为默认；该反馈不是GT或未采样区域的质量保证。
+8格默认调整后全套717项测试通过；本轮粗mesh对照未执行新增排除帧的LingBot修复。产物及限制见
+[181准入验证记录](docs/depth_fusion_admission_2026-10-20.md)。
+
+单独运行 TSDF 时，`--exclude_frames /path/to/admission/exclude_frames.txt` 与兼容写法 `--exclude_frame`
+均按 COLMAP 图片名解析排除列表，不将帧名中的数字当作 image ID。终端会打印解析条数及实际融合／排除数；
+输出 mesh 旁的 `.fusion.json` 保留 `excluded_frames`、`integrated_frames`，以及 `cli_invocation` 中的
+原始参数和绝对输入路径。应核对这些记录，避免把此前未排除帧生成的 mesh 当作新结果。
+低分辨率 depth 的锚点采样使用 COLMAP 像素中心约定，与对应高分辨率最近邻网格保持一致；
+尺度校正和错层检测仍不能保证识别全部错误帧，评分支持不足的未标记帧也可能保留残余分层。
+
+此前未加入融合准入的真实 KiriEngine 普通图片抽样验证覆盖67张输入、58张注册图片，包含4帧自然检出的错层帧，
+已完整运行 TSDF、回投和真实 LingBot。整体稀疏锚点一致性改善，但存在未标记帧的残余误差及
+部分修复帧的尾部退化；后处理默认关闭。配置、指标和证据路径见[验证记录](docs/pinhole_depth_postprocess_2026-10-20.md)。
+
 ### 双鱼眼输入
 
 双鱼眼使用 `lite + ordered`。输入来源和采集类型分别配置：
@@ -529,6 +706,7 @@ ffba/
   matching/                 # SIFT、center 调度、group、VGGSfM、LoMa
   reconstruction/           # 数据库、三角化、SelectTrack、过滤、BAE
   reporting/                # 统计、深度导出、group 可视化
+  depth/                    # 可选 BA 后 depth 校正、错层检测、TSDF、回投与 LingBot
   sky.py                    # 可选 DA3 天空推理与普通图片缓存
   masks.py                  # 可选人物分割、统一 feature_masks 及内容缓存
 ```
@@ -547,8 +725,8 @@ export.py / fastgs.py / sky.py  # 下游输出与脚本使用的转换能力
 ```
 
 已删除无引用的旧 MERG3R 入口、重复 BAE 实现及旧 `algos` 算法。正式入口统一为 `run.py`；
-`run.sh` 仅转发其参数。`algos/lingbot_depth_refine.py`、少量 `utils` 转发以及实验标定模块
-仍由现有 `scripts/` 使用，暂时保留；本次未整理 `scripts/`。
+`run.sh` 仅转发其参数。Depth 后处理归入 `ffba/depth/`，原相关脚本和
+`algos/lingbot_depth_refine.py` 只保留兼容入口；少量 `utils` 转发和实验标定模块仍保留。
 `calibration.py`、`source_refinement.py`、`evaluation.py` 供历史实验脚本使用，
 不参与上述正式链路。旧 YAML 的 `initialization_strategy: front_only` 改用
 `profile: drone` 加 `ground_camera`；`initialization_projection` 试验字段已移除，
@@ -569,9 +747,15 @@ python -m pytest -q tests
 
 `--help` 不加载 torch 或模型。完整测试需要 torch、pycolmap 与 pygluemap；CPU 主机可运行配置及匹配数据逻辑测试，不能替代 GPU 端到端验收。
 
-最终点过滤改造后，完整 `python -m pytest -q tests` 为 **597 passed**，5 条已知依赖警告。
-新增测试覆盖 BA 后观测丢失导致的视差退化、共光心虚拟视图、锐角语义、物理光心尺度、
+普通图片最终点过滤、可选depth后处理、Pi3X allocator默认值、depth像素采样及8格融合准入默认值的完整测试为 **717 passed**，5条已知依赖警告。
+测试覆盖 BA 后观测丢失导致的视差退化、共光心虚拟视图、锐角语义、普通逐图／双鱼眼物理光心尺度、
 距离开关与边界、退化轨迹、保留几何和观测索引不变，以及最终统计与导出的流程位置。
+depth 测试覆盖尺度校正、真实错层检测、名称与不连续编号映射、像素网格转换、实际 Open3D
+平面融合与 camera-Z 回投、LingBot 批处理、依赖延迟加载、完整输出及缓存失效。
+allocator 测试通过独立新进程验证实际入口的导入时序、外部设置保留／别名兼容、CPU／prior 旁路及运行元数据。
+depth 采样测试另覆盖阶跃深度的低／高网格一致性及边界像素；真实 TSDF CLI 测试覆盖两种排除参数拼写，
+乱序非连续 ID 下的名称排除和原始调用记录。
+另已用67张真实普通图片完成 GPU 全流程及独立产物验收，详见[验证记录](docs/pinhole_depth_postprocess_2026-10-20.md)。
 
 双鱼眼输入整理阶段通过 **370 项回归测试**（含 CUDA rig BAE），并用真实 03、04 数据验证输入标定；
 03 的自动镜头绑定与旧显式 mapping 数值一致。新增无人机 SIFT 初始化在 04 的已有投影图上

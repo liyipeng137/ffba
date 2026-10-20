@@ -127,6 +127,7 @@ def validate(config):
             "original_threshold",
         },
         "refinement.filter_reproj_error_type": {"angular", "pixel", "normalized"},
+        "depth_postprocess.mode": {"scalar", "affine", "inv_affine"},
         "bae.fix_gauge": {"none", "two_cams", "three_points", "two_cams_full"},
         "bae.robust_loss": {"none", "huber"},
     }
@@ -218,6 +219,47 @@ def validate(config):
         raise ValueError("dualfisheye.final_min_tri_angle must be between 0 and 90 degrees (0 disables)")
     if values["dualfish_max_point_distance_ratio"] < 0:
         raise ValueError("dualfisheye.max_point_distance_ratio must be nonnegative (0 disables)")
+    if not 0 <= values["final_min_tri_angle"] <= 90:
+        raise ValueError("refinement.final_min_tri_angle must be between 0 and 90 degrees (0 disables)")
+    if values["max_point_distance_ratio"] < 0:
+        raise ValueError("refinement.max_point_distance_ratio must be nonnegative (0 disables)")
+    for name in ("min_anchors", "detector_min_obs", "detector_min_observed",
+                 "detector_max_rounds", "projection_sparsify_stride"):
+        if values[f"depth_postprocess_{name}"] < 1:
+            raise ValueError(f"depth_postprocess.{name} must be positive")
+    for name in ("ratio_clip", "clamp"):
+        if values[f"depth_postprocess_{name}"] < 1:
+            raise ValueError(f"depth_postprocess.{name} must be at least 1")
+    for name in ("depth_min", "depth_max", "tsdf_voxel_length", "tsdf_sdf_trunc",
+                 "detector_outlier_rel", "detector_sep_ratio"):
+        if values[f"depth_postprocess_{name}"] <= 0:
+            raise ValueError(f"depth_postprocess.{name} must be positive")
+    for name in ("min_depth_span", "detector_k_sigma", "detector_per_round_cap"):
+        if values[f"depth_postprocess_{name}"] < 0:
+            raise ValueError(f"depth_postprocess.{name} must be nonnegative")
+    for name in ("detector_abs_floor", "detector_max_frac"):
+        if not 0 <= values[f"depth_postprocess_{name}"] <= 1:
+            raise ValueError(f"depth_postprocess.{name} must be between 0 and 1")
+    if values["depth_postprocess_depth_max"] <= values["depth_postprocess_depth_min"]:
+        raise ValueError("depth_postprocess.depth_max must exceed depth_min")
+    if values["depth_postprocess_detector_min_obs"] < 2:
+        raise ValueError("depth_postprocess.detector.min_obs must be at least 2")
+    if values["depth_postprocess_detector_sep_ratio"] < 1:
+        raise ValueError("depth_postprocess.detector.sep_ratio must be at least 1")
+    for name in ("min_anchors", "min_shared_anchors", "grid_size"):
+        if values[f"depth_postprocess_fusion_admission_{name}"] < 1:
+            raise ValueError(f"depth_postprocess.fusion_admission.{name} must be positive")
+    if values["depth_postprocess_fusion_admission_min_track_views"] < 2:
+        raise ValueError("depth_postprocess.fusion_admission.min_track_views must be at least 2")
+    if not 0 <= values["depth_postprocess_fusion_admission_min_grid_coverage"] <= 1:
+        raise ValueError("depth_postprocess.fusion_admission.min_grid_coverage must be between 0 and 1")
+    if not 0 <= values["depth_postprocess_fusion_admission_max_median_rel"] <= values["depth_postprocess_fusion_admission_max_p90_rel"]:
+        raise ValueError("depth_postprocess.fusion_admission requires 0 <= max_median_rel <= max_p90_rel")
+    if values["depth_postprocess_enabled"]:
+        if values["input_format"] != "pinhole":
+            raise ValueError("depth_postprocess.enabled is supported for pinhole input only")
+        if not values["depth_postprocess_lingbot_model"].strip():
+            raise ValueError("depth_postprocess.lingbot.model must name a model or local directory")
     if values["input_format"] == "dualfisheye":
         if values["dualfish_profile"] == "drone":
             if not values["dualfish_ground_camera"]:
@@ -310,6 +352,8 @@ def parse_args(argv=None):
         config = load_config(cli.config, mode=cli.mode, input_order=cli.input_order)
         if config["input"]["format"] == "dualfisheye" and cli.prior_transforms_json:
             raise ValueError("Dual-fisheye prior_transforms_json is not supported")
+        if config["depth_postprocess"]["enabled"] and cli.prior_transforms_json:
+            raise ValueError("depth_postprocess requires feedforward depth; prior_transforms_json does not provide it")
     except (ValueError, OSError, yaml.YAMLError) as exc:
         parser.error(str(exc))
     values = flatten(config)
@@ -345,6 +389,7 @@ def save_resolved_config(args, output_dir, *, group_resolution=None, projection_
         "ignore_two_view_tracks": True,
         "selection_scope": "all_sources",
         "loma_torch_threads": 8,
+        "pi3x_cuda_allocator": getattr(args, "pi3x_cuda_allocator", None),
     }
     config["run"]["group_resolution"] = group_resolution
     if projection_resolution is not None:
@@ -433,6 +478,8 @@ FIELD_MAP = {
     "refinement.select_track_min_support": "select_track_min_support",
     "refinement.filter_reproj_error_type": "filter_reproj_error_type",
     "refinement.filter_reproj_error_threshold": "filter_reproj_error_threshold",
+    "refinement.final_min_tri_angle": "final_min_tri_angle",
+    "refinement.max_point_distance_ratio": "max_point_distance_ratio",
     "bae.matrix_free_normal": "bae_matrix_free_normal",
     "bae.max_iterations": "bae_max_num_iterations",
     "bae.max_observations": "bae_max_observations",
@@ -520,6 +567,8 @@ FIELD_TYPES = {
     "refinement.select_track_min_support": "int",
     "refinement.filter_reproj_error_type": "str",
     "refinement.filter_reproj_error_threshold": "float",
+    "refinement.final_min_tri_angle": "float",
+    "refinement.max_point_distance_ratio": "float",
     "bae.matrix_free_normal": "bool",
     "bae.max_iterations": "int",
     "bae.max_observations": "int",
@@ -534,6 +583,22 @@ FIELD_TYPES = {
     "pipeline.mode": "str",
     "pipeline.input_order": "str",
 }
+
+for _key, _kind in {
+    "enabled": "bool", "mode": "str", "min_anchors": "int", "ratio_clip": "float",
+    "clamp": "float", "min_depth_span": "float", "depth_min": "float", "depth_max": "float",
+    "detector.min_obs": "int", "detector.outlier_rel": "float", "detector.sep_ratio": "float",
+    "detector.min_observed": "int", "detector.k_sigma": "float", "detector.abs_floor": "float",
+    "detector.max_frac": "float", "detector.per_round_cap": "int", "detector.max_rounds": "int",
+    "fusion_admission.enabled": "bool", "fusion_admission.min_anchors": "int",
+    "fusion_admission.min_shared_anchors": "int", "fusion_admission.min_track_views": "int",
+    "fusion_admission.grid_size": "int", "fusion_admission.min_grid_coverage": "float",
+    "fusion_admission.max_median_rel": "float", "fusion_admission.max_p90_rel": "float",
+    "tsdf.voxel_length": "float", "tsdf.sdf_trunc": "float", "projection.sparsify_stride": "int",
+    "lingbot.model": "str", "lingbot.use_fp16": "bool", "lingbot.enable_depth_mask": "bool",
+}.items():
+    FIELD_MAP[f"depth_postprocess.{_key}"] = f"depth_postprocess_{_key.replace('.', '_')}"
+    FIELD_TYPES[f"depth_postprocess.{_key}"] = _kind
 
 for _key, _kind in {
     "input_type": "str", "max_frame_pairs": "int", "sampling_fps": "float",

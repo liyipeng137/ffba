@@ -105,6 +105,45 @@ refinement:
   select_track_min_support: 512
   filter_reproj_error_type: angular
   filter_reproj_error_threshold: 1.0
+  final_min_tri_angle: 1.0 # Pinhole final output: recheck after BA/observation filtering; 0 disables.
+  max_point_distance_ratio: 10.0 # Pinhole final output: nearest camera distance <= ratio * trajectory D; 0 disables.
+depth_postprocess:
+  enabled: false # Pinhole only: correct FF depth, flag layering, TSDF, reproject and refine bad frames.
+  mode: scalar # scalar | affine | inv_affine
+  min_anchors: 8
+  ratio_clip: 4.0
+  clamp: 1.5
+  min_depth_span: 0.30
+  depth_min: 0.05 # All distances are in the refined reconstruction's scene units.
+  depth_max: 50.0
+  detector:
+    min_obs: 3
+    outlier_rel: 0.03
+    sep_ratio: 2.0
+    min_observed: 50
+    k_sigma: 3.0
+    abs_floor: 0.07
+    max_frac: 0.15
+    per_round_cap: 10
+    max_rounds: 20
+  fusion_admission:
+    enabled: true # Applied only when depth_postprocess.enabled; unknown frames cannot seed the mesh.
+    min_anchors: 50
+    min_shared_anchors: 50
+    min_track_views: 3
+    grid_size: 8
+    min_grid_coverage: 0.125 # At least 8 of the 8x8 cells; selected from the 181 comparison.
+    max_median_rel: 0.03
+    max_p90_rel: 0.10
+  tsdf:
+    voxel_length: 0.01
+    sdf_trunc: 0.04
+  projection:
+    sparsify_stride: 1
+  lingbot:
+    model: robbyant/lingbot-depth-pretrain-vitl-14-v0.5
+    use_fp16: true
+    enable_depth_mask: true
 bae:
   matrix_free_normal: false # Shared by pinhole/dual-fisheye: avoid materializing J^T J; retain observations and FP64.
   max_iterations: 20

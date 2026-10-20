@@ -212,5 +212,10 @@ gtsam-develop/
 LoGeR/
 logs/
 .todelete/
+
+# Generated files from manual depth/TSDF experiments; keep outputs outside the repository.
+/scripts/1/
+/scripts/mesh*.ply
+/scripts/mesh*.fusion.json
 tapnet/
 *log

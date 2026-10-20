@@ -135,6 +135,12 @@ class GluemapSpvRefineConfig:
     tri_create_max_angle_error: float = field(
         default_factory=lambda: default_values()["tri_create_max_angle_error"]
     )
+    final_min_tri_angle: float = field(
+        default_factory=lambda: default_values()["final_min_tri_angle"]
+    )
+    max_point_distance_ratio: float = field(
+        default_factory=lambda: default_values()["max_point_distance_ratio"]
+    )
     select_track_min_support: int = field(
         default_factory=lambda: default_values()["select_track_min_support"]
     )
@@ -301,6 +307,8 @@ def _make_refine_args(config: GluemapSpvRefineConfig):
         augmented_ba_normalized_reproj_threshold=config.augmented_ba_normalized_reproj_threshold,
         tri_min_angle=config.tri_min_angle,
         tri_create_max_angle_error=config.tri_create_max_angle_error,
+        final_min_tri_angle=config.final_min_tri_angle,
+        max_point_distance_ratio=config.max_point_distance_ratio,
         enable_select_tracks=True,
         select_track_min_support=config.select_track_min_support,
         enable_reprojection_filter=True,

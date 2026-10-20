@@ -30,6 +30,7 @@ def run_merg3r_augmented_refinement_loop(
         prune_reconstruction_for_bae_observation_budget,
     )
     from ffba.reconstruction.database import load_database_keypoints_per_image
+    from ffba.reconstruction.point_filter import filter_final_points
     from ffba.reconstruction.tracks import (
         run_reprojection_filter_with_stats,
         run_select_tracks,
@@ -241,6 +242,21 @@ def run_merg3r_augmented_refinement_loop(
         }
         iter_stats["seconds"] = time.time() - t_iter
         stats["iterations"].append(iter_stats)
+    if reconstruction is not None:
+        import json
+        from pathlib import Path
+
+        t0 = time.time()
+        final_point_filter = filter_final_points(
+            reconstruction,
+            min_tri_angle=getattr(args, "final_min_tri_angle", 1.0),
+            max_distance_ratio=getattr(args, "max_point_distance_ratio", 10.0),
+        )
+        final_point_filter["seconds"] = time.time() - t0
+        stats["final_point_filter"] = final_point_filter
+        report_path = Path(output_dir) / "final_point_filter.json"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(final_point_filter, indent=2))
     if reconstruction is None:
         final_real_by_source = {"total": 0, "s_only": 0, "p_only": 0, "mixed": 0}
         final_angular_errors = {"enabled": False, "reason": "missing reconstruction"}

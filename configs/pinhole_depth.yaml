@@ -1,0 +1,6 @@
+# Partial config: use normal pinhole reconstruction and then repair FF depth.
+input:
+  format: pinhole
+depth_postprocess:
+  enabled: true
+  mode: scalar
