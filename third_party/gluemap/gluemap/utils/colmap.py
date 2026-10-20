@@ -615,6 +615,7 @@ def prepare_sift_database(
     camera_model: str = "SIMPLE_RADIAL",
     skip_matching: bool = False,
     remove_existing: bool = True,
+    feature_masks=None,
 ) -> bool:
     """Extract SIFT features and match the given pairs into a COLMAP database.
 
@@ -636,6 +637,8 @@ def prepare_sift_database(
         skip_matching: If set, return immediately after feature extraction.
         remove_existing: If set, delete any existing database at the target
             path before writing.
+        feature_masks: Optional white-is-valid paths aligned with images_list.
+            Empty masks skip extraction and retain database image identities.
 
     Returns:
         ``True`` on success.
@@ -654,6 +657,8 @@ def prepare_sift_database(
         raise ValueError(f"Unsupported device: {device!r}")
 
     datbase_dir = dir_write + "/database_sift.db"
+    if feature_masks is not None and len(feature_masks) != len(images_list):
+        raise ValueError("SIFT feature mask/image count mismatch")
     if os.path.exists(datbase_dir) and remove_existing:
         os.remove(datbase_dir)
 
@@ -671,25 +676,99 @@ def prepare_sift_database(
     )
     feature_extraction_opts.max_image_size = 1024
     feature_extraction_opts.sift.max_num_features = 4096
-    pycolmap.extract_features(
-        datbase_dir,
-        images_path,
-        images_list,
-        camera_mode,
-        reader_opts,
-        # extraction_options=pycolmap.FeatureExtractionOptions(
-        #     num_threads=16, gpu_index=gpu_index, use_gpu=use_gpu
-        # ),
-        extraction_options=feature_extraction_opts
-    )  # use the same camera model for all images
+    feature_counts = None
+    if feature_masks is None:
+        pycolmap.extract_features(
+            datbase_dir, images_path, images_list, camera_mode, reader_opts,
+            extraction_options=feature_extraction_opts,
+        )
+    else:
+        from contextlib import nullcontext
+        from tempfile import TemporaryDirectory
+
+        from ffba.masks import load_feature_mask
+        from PIL import Image
+
+        # Import every identity before extracting only the eligible subset.
+        pycolmap.Database.open(datbase_dir).close()
+        pycolmap.import_images(
+            datbase_dir, images_path, camera_mode=camera_mode,
+            image_names=images_list, options=reader_opts,
+        )
+        direct_root = None
+        if images_list and all(path is not None for path in feature_masks):
+            first = Path(feature_masks[0]).resolve()
+            depth = len(Path(images_list[0]).parts) - 1
+            candidate = first.parents[depth]
+            if all(
+                (candidate / (name + ".png")).resolve() == Path(path).resolve()
+                for name, path in zip(images_list, feature_masks, strict=True)
+            ):
+                direct_root = candidate
+        directory = (
+            nullcontext(str(direct_root)) if direct_root is not None else
+            TemporaryDirectory(prefix="sift_feature_masks_", dir=dir_write)
+        )
+        with directory as temporary:
+            active_names = []
+            for name, mask_path in zip(images_list, feature_masks, strict=True):
+                relative = Path(name)
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise ValueError(
+                        "SIFT image names must be relative without traversal"
+                    )
+                with Image.open(Path(images_path) / relative) as image:
+                    shape = (image.height, image.width)
+                valid = (
+                    load_feature_mask(mask_path, shape)
+                    if mask_path is not None else np.ones(shape, bool)
+                )
+                if not valid.any():
+                    continue
+                # COLMAP appends .png to the entire original filename.
+                if direct_root is None:
+                    target = Path(temporary) / (str(relative) + ".png")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    Image.fromarray(valid.astype(np.uint8) * 255).save(target)
+                active_names.append(name)
+            reader_opts.mask_path = temporary
+            if active_names:
+                pycolmap.extract_features(
+                    datbase_dir, images_path, active_names,
+                    camera_mode, reader_opts,
+                    extraction_options=feature_extraction_opts,
+                )
 
     database = pycolmap.Database.open(datbase_dir)
-    remap_cameras_to_intrinsics(database, images_list, intrinsics_mapping)
+    try:
+        if feature_masks is not None:
+            feature_counts = []
+            for name in images_list:
+                image_id = database.read_image_with_name(name).image_id
+                if not database.exists_keypoints(image_id):
+                    database.write_keypoints(
+                        image_id, np.empty((0, 6), np.float32)
+                    )
+                if not database.exists_descriptors(image_id):
+                    descriptors = pycolmap.FeatureDescriptors(
+                        type=pycolmap.FeatureExtractorType.SIFT,
+                        data=np.empty((0, 128), np.uint8),
+                    )
+                    database.write_descriptors(image_id, descriptors)
+                feature_counts.append(len(database.read_keypoints(image_id)))
+        remap_cameras_to_intrinsics(database, images_list, intrinsics_mapping)
+    finally:
+        database.close()
 
     if skip_matching:
         return True
 
     matched_pairs = list({(int(i), int(j)) for i, j in pairs.tolist()})
+    if feature_counts is not None:
+        matched_pairs = [
+            pair for pair in matched_pairs
+            if all(feature_counts[i] > 0 for i in pair)
+        ]
 
     # Write the match pair to a file
     with open(dir_write + "/pairs.txt", "w") as f:
@@ -702,11 +781,12 @@ def prepare_sift_database(
     matching_options.use_gpu = use_gpu
     pairing_options = pycolmap.ImportedPairingOptions()
     pairing_options.match_list_path = pairs_path
-    pycolmap.match_image_pairs(
-        database_path=datbase_dir,
-        matching_options=matching_options,
-        pairing_options=pairing_options,
-    )
+    if matched_pairs or feature_masks is None:
+        pycolmap.match_image_pairs(
+            database_path=datbase_dir,
+            matching_options=matching_options,
+            pairing_options=pairing_options,
+        )
 
     return True
 

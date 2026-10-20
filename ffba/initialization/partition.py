@@ -1,9 +1,14 @@
-from abc import ABC, abstractmethod
 import math
+from abc import ABC, abstractmethod
+
 import numpy as np
 import torch
+
+from ffba.initialization.geometry import (
+    convert_to_homogeneous_matrix,
+    remove_homogeneous_row,
+)
 from ffba.initialization.retrieval import get_sim_matrix
-from utils.geometry import convert_to_homogeneous_matrix, remove_homogeneous_row
 from ffba.initialization.shortest_path import most_similar_path
 
 

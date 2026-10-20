@@ -1,0 +1,7 @@
+# Optional DA3 SDK only; the base FFBA runtime remains usable without it.
+# Install into the already configured torch/torchvision/xformers/pycolmap runtime:
+#   python -m pip install --no-deps -r requirements-sky.txt
+# Do not let this SDK's broad upstream requirements replace the validated CUDA stack.
+# SDK code: Apache-2.0. The selected local checkpoint has its own model license;
+# DA3NESTED-GIANT-LARGE-1.1 currently declares CC BY-NC 4.0.
+depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4

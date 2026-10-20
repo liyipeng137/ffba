@@ -1,0 +1,17 @@
+pipeline:
+  mode: lite
+  input_order: ordered
+input:
+  format: dualfisheye
+dualfisheye:
+  input_type: insv # For extracted frames: images, optionally with insv_calibration_path.
+  profile: drone
+  ground_camera: camera1 # Set after inspecting this capture; camera1 is not universally down.
+  max_frame_pairs: 200
+  initial_rig_path: "" # Optional measured transform; otherwise estimate shared rotation with SIFT.
+person:
+  enabled: true # Preserve person exclusion; set false to disable segmentation.
+bae:
+  matrix_free_normal: true
+  optimize_intrinsics: false
+  huber_delta: 2.0

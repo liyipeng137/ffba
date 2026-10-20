@@ -1,0 +1,14 @@
+pipeline:
+  mode: lite
+  input_order: ordered
+input:
+  format: dualfisheye
+dualfisheye:
+  input_type: images
+  profile: panorama
+# Image pairs use the provisional equidistant source_fov/radius_scale calibration.
+person:
+  enabled: true # Preserve person exclusion; set false to disable segmentation.
+bae:
+  optimize_intrinsics: false
+  huber_delta: 2.0

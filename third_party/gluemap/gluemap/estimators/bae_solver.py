@@ -970,6 +970,7 @@ def bundle_adjustment_bae(
     fix_gauge: str = "two_cams",
     robust_loss: str = "none",
     huber_delta: float = 1.0,
+    matrix_free_normal: bool = False,
 ):
     robust_loss = (robust_loss or "none").lower()
     if robust_loss not in {"none", "huber"}:
@@ -1000,6 +1001,7 @@ def bundle_adjustment_bae(
         f"optimize_intrinsics={optimize_intrinsics}, "
         f"real_only={real_only}, "
         f"fix_gauge={fix_gauge}, "
+        f"matrix_free_normal={matrix_free_normal}, "
         f"robust_loss={robust_loss}, "
         f"huber_delta={huber_delta if robust_loss == 'huber' else None}"
     )
@@ -1065,7 +1067,17 @@ def bundle_adjustment_bae(
     )
     strategy = runtime.pp.optim.strategy.TrustRegion(up=2.0, down=0.5**4)
     solver = runtime.PCG(tol=1e-4, maxiter=250)
-    optimizer = runtime.LM(model, strategy=strategy, solver=solver, reject=30)
+    if matrix_free_normal:
+        from ffba.reconstruction.bae_normal import _MatrixFreePCG
+
+        solver = _MatrixFreePCG(solver)
+    optimizer = runtime.LM(
+        model, strategy=strategy, solver=solver, reject=30,
+        **({"matrix_free_normal": True} if matrix_free_normal else {}),
+    )
+    if matrix_free_normal:
+        solver.clamp_min = optimizer.param_groups[0]["min"]
+        solver.clamp_max = optimizer.param_groups[0]["max"]
 
     initial_loss = _loss_value(model, input_dict)
     initial_robust_stats = model.robust_debug_stats(input_dict)
@@ -1148,6 +1160,20 @@ def bundle_adjustment_bae(
         "last_optimizer_loss": float(last_loss),
         "ending_loss": float(ending_loss),
         "seconds": float(seconds),
+        "normal_equations": {
+            "mode": "matrix_free" if matrix_free_normal else "explicit",
+            "pcg_tolerance": 1e-4,
+            "pcg_max_iterations": 250,
+            "dtype": "float64",
+            "observation_subsampling": False,
+            "diagonal_clamp_correction": (
+                "clamped_diagonal_minus_raw_diagonal"
+                if matrix_free_normal else None
+            ),
+            "linearizations": (
+                solver.correction_history if matrix_free_normal else []
+            ),
+        },
         "optimize_intrinsics": bool(optimize_intrinsics),
         "real_only": bool(real_only),
         "intrinsics_initial": intrinsics_initial,
@@ -1208,7 +1234,8 @@ def bundle_adjustment_bae(
     # external-buffer allocation even when its problem is no larger than an
     # earlier round that succeeded. del + gc breaks the optimizer<->model
     # reference cycle so empty_cache can actually return the blocks to CUDA.
-    del optimizer, model, input_dict, camera_params, points_3d, intrinsics
+    del optimizer, solver, model, input_dict
+    del camera_params, points_3d, intrinsics
     gc.collect()
     if torch_device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()

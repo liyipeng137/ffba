@@ -125,23 +125,33 @@ def summarize_angular_errors_by_track_source(
     return result
 
 
-def log_angular_errors_by_track_source(args, iteration, stats):
+def log_angular_errors_by_track_source(
+    args, iteration, stats, *, prefix=None, labels=None, stage=None
+):
     from ffba.runtime import debug
 
+    def emit(message):
+        if prefix is None:
+            debug(args, message)
+        elif args.debug_print:
+            print(f"{prefix} {message}", flush=True)
+
     if not stats.get("enabled"):
-        debug(
-            args,
+        emit(
             "Angular errors by track source skipped: "
             f"{stats.get('reason', 'unknown reason')}",
         )
         return
 
     threshold = stats["error_threshold"]
-    labels = {
+    source_labels = {
         "s_only": "S-only",
         "p_only": "P-only",
         "mixed": "mixed",
     }
+    if labels is not None:
+        source_labels.update(labels)
+    stage_text = f"stage={stage}, " if stage is not None else ""
     for source in ("s_only", "p_only", "mixed"):
         bucket = stats["buckets"][source]
         if bucket["finite_error_count"] > 0:
@@ -158,10 +168,9 @@ def log_angular_errors_by_track_source(args, iteration, stats):
                 f"mean=n/a, median=n/a, p90=n/a, max=n/a, <{threshold:g}deg=n/a"
             )
 
-        debug(
-            args,
+        emit(
             "Angular errors by track source "
-            f"iter={iteration}, bucket={labels[source]}: "
+            f"iter={iteration}, {stage_text}bucket={source_labels[source]}: "
             f"tracks={bucket['track_count']}, "
             f"track_obs={bucket['track_observation_count']}, "
             f"error_obs={bucket['error_observation_count']}, "

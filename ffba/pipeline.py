@@ -22,6 +22,10 @@ PIPELINE_MODEL = "pi3x"
 
 def run_pipeline(args):
     pipeline_t_start = time.time()
+    if args.sky_enabled:
+        from ffba.sky import validate_sky_runtime
+
+        validate_sky_runtime(args.sky_model_dir, args.sky_source_dir, args.device)
     if args.device.startswith("cuda") and (not torch.cuda.is_available()):
         raise RuntimeError("CUDA is required unless --device cpu is used.")
     prior_pose_mode = args.prior_transforms_json is not None
@@ -145,6 +149,9 @@ def run_pipeline(args):
             if refine_result.virtual_refined_dir is not None
             else None,
         },
+        "person": refine_result.stats.get("person"),
+        "sky": refine_result.stats.get("sky"),
+        "feature_masks": refine_result.stats.get("feature_masks"),
     }
     with open(output_dir / "pipeline_run_summary.json", "w") as f:
         json.dump(pipeline_summary, f, indent=2)

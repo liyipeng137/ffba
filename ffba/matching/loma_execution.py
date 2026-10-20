@@ -1,8 +1,8 @@
 """CPU-only scheduling and preprocessing for the LoMa inference adapter."""
 
+import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-import time
 
 import numpy as np
 from PIL import Image
@@ -54,8 +54,17 @@ def image_shape(path, resize=1024, keep_aspect_ratio=True):
         return detector_size(image.size, resize, keep_aspect_ratio)
 
 
+def _rgb_to_chw_float32(image):
+    # RGB pixels are uint8: float32 division gives the exact same float32
+    # values as native float64 division followed by conversion, for all 256
+    # intensities. Convert in HWC order to preserve the native CHW strides.
+    pixels = np.asarray(image).astype(np.float32)
+    pixels /= np.float32(255)
+    return pixels.transpose(2, 0, 1)
+
+
 def prepare_image(path, resize=1024, keep_aspect_ratio=True):
-    """Match native PIL path APIs including float64 division before float32."""
+    """Match native PIL path pixels and layouts without float64 temporaries."""
     start = time.perf_counter()
     try:
         with Image.open(path) as source:
@@ -66,12 +75,8 @@ def prepare_image(path, resize=1024, keep_aspect_ratio=True):
             detector = rgb.resize(detector_size(rgb.size, resize, keep_aspect_ratio))
             descriptor = rgb.resize((784, 784))
             return {
-                "detector": (np.asarray(detector) / 255.0)
-                .transpose(2, 0, 1)
-                .astype(np.float32),
-                "descriptor": (np.asarray(descriptor) / 255.0)
-                .transpose(2, 0, 1)
-                .astype(np.float32),
+                "detector": _rgb_to_chw_float32(detector),
+                "descriptor": _rgb_to_chw_float32(descriptor),
                 "image_size_hw": (h, w),
                 "seconds": time.perf_counter() - start,
             }

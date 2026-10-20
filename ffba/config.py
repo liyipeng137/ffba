@@ -1,10 +1,10 @@
 """One configuration source for the formal pipeline, without GPU imports."""
 
 import argparse
-from copy import deepcopy
-from pathlib import Path
 import math
+from copy import deepcopy
 from functools import lru_cache
+from pathlib import Path
 from types import SimpleNamespace
 
 import yaml
@@ -108,6 +108,12 @@ def validate(config):
         if not valid or (type(value) is float and not math.isfinite(value)):
             raise ValueError(f"Invalid value/type for {path}: expected finite {kind}")
     choices = {
+        "input.format": {"pinhole", "dualfisheye"},
+        "dualfisheye.input_type": {"images", "insv"},
+        "dualfisheye.profile": {"panorama", "drone"},
+        "dualfisheye.ground_camera": {"", "camera1", "camera2"},
+        "dualfisheye.back_view": {"center", "left", "right", "up", "down"},
+        "dualfisheye.sequence_order": {"temporal", "appearance"},
         "pipeline.mode": {"standard", "lite"},
         "pipeline.input_order": {"ordered", "unordered"},
         "prior.vggsfm.group_strategy": {"projected_overlap", "sift_pose_dino"},
@@ -195,6 +201,81 @@ def validate(config):
         raise ValueError(
             "LoMa lite has no observation cap; set bae.max_observations to 0"
         )
+    if values["person_enabled"] and not values["person_detector"].strip():
+        raise ValueError("person.detector must name a YOLO detector")
+    if values["sky_enabled"]:
+        if not values["device"].startswith("cuda"):
+            raise ValueError("sky.enabled requires a CUDA runtime.device")
+        if not values["sky_model_dir"].strip():
+            raise ValueError("sky.model_dir must name a local DA3 model directory")
+        if values["sky_process_res"] <= 0:
+            raise ValueError("sky.process_res must be positive")
+        if not 0 <= values["sky_threshold"] <= 1:
+            raise ValueError("sky.threshold must be between 0 and 1")
+        if values["sky_erp_width"] < 16 or values["sky_erp_width"] % 2:
+            raise ValueError("sky.erp_width must be even and at least 16")
+    if not 0 <= values["dualfish_final_min_tri_angle"] <= 90:
+        raise ValueError("dualfisheye.final_min_tri_angle must be between 0 and 90 degrees (0 disables)")
+    if values["dualfish_max_point_distance_ratio"] < 0:
+        raise ValueError("dualfisheye.max_point_distance_ratio must be nonnegative (0 disables)")
+    if values["input_format"] == "dualfisheye":
+        if values["dualfish_profile"] == "drone":
+            if not values["dualfish_ground_camera"]:
+                raise ValueError("dualfisheye.profile=drone requires explicit ground_camera: camera1 or camera2")
+        elif values["dualfish_ground_camera"] or values["dualfish_initial_rig_path"]:
+            raise ValueError("ground_camera and initial_rig_path require dualfisheye.profile=drone")
+        if values["dualfish_sampling_fps"] < 0:
+            raise ValueError("dualfisheye.sampling_fps must be nonnegative")
+        maximum = values["dualfish_max_frame_pairs"]
+        if values["dualfish_input_type"] == "insv" and (
+            maximum < 3 and not (maximum == -1 and values["dualfish_sampling_fps"] > 0)
+        ):
+            raise ValueError(
+                "dualfisheye.max_frame_pairs must be at least 3, "
+                "or -1 with positive dualfisheye.sampling_fps"
+            )
+        if values["dualfish_input_type"] == "insv" and (
+            values["subsample"] != 1 or values["num_images"] != -1
+        ):
+            raise ValueError(
+                "INSV uses dualfisheye.max_frame_pairs / sampling_fps for uniform sampling or timestamp sampling; "
+                "leave input.subsample=1 and input.num_images=-1"
+            )
+        if values["dualfish_input_type"] == "images":
+            if values["dualfish_sampling_fps"]:
+                raise ValueError("dualfisheye.sampling_fps requires dualfisheye.input_type=insv")
+            if values["dualfish_insv_companion_path"]:
+                raise ValueError("INSV companion requires dualfisheye.input_type=insv")
+            if values["dualfish_insv_mapping_json"] and not values["dualfish_insv_calibration_path"]:
+                raise ValueError("Image insv_mapping_json requires insv_calibration_path")
+        elif values["dualfish_insv_calibration_path"]:
+            raise ValueError("INSV input reads calibration from dataset; insv_calibration_path is for images")
+        if values["bae_optimize_intrinsics"]:
+            raise ValueError("Dual-fisheye requires bae.optimize_intrinsics=false: work K is fixed by rendering")
+        if values["bae_fix_gauge"] != "two_cams" or values["bae_robust_loss"] != "huber":
+            raise ValueError("Dual-fisheye currently requires bae.fix_gauge=two_cams and robust_loss=huber")
+        if not values["device"].startswith("cuda"):
+            raise ValueError("Dual-fisheye rig BAE currently requires a CUDA device")
+        if values["mode"] != "lite" or values["input_order"] != "ordered":
+            raise ValueError("Dual-fisheye currently requires pipeline.mode=lite and ordered synchronized captures")
+        for key in ("low_size", "bridge_batches", "bridge_captures", "pose_neighbors",
+                    "sift_center_budget", "sift_side_budget", "loma_center_budget", "loma_side_budget"):
+            if values[f"dualfish_{key}"] <= 0:
+                raise ValueError(f"dualfisheye.{key} must be positive")
+        for key in ("source_max_side", "pinhole_size", "pinhole_max_size"):
+            if values[f"dualfish_{key}"] < 0:
+                raise ValueError(f"dualfisheye.{key} must be nonnegative (0 selects automatic/unlimited)")
+        if not 0 < values["dualfish_pinhole_fov"] < 180:
+            raise ValueError("dualfisheye.pinhole_fov must be in (0, 180)")
+        if (values["dualfish_pinhole_max_size"] > 0
+                and values["dualfish_pinhole_size"] > values["dualfish_pinhole_max_size"]):
+            raise ValueError("dualfisheye.pinhole_size exceeds pinhole_max_size; raise the limit or set it to 0")
+        if values["dualfish_low_size"] % 14:
+            raise ValueError("dualfisheye.low_size must be a multiple of 14")
+        if not 180 < values["dualfish_source_fov"] <= 220 or values["dualfish_radius_scale"] <= 0:
+            raise ValueError("Dual-fisheye source_fov must be in (180, 220] and radius_scale positive")
+        if values["dualfish_bridge_captures"] < 3 or values["overlap"] < 2:
+            raise ValueError("Dual-fisheye requires bridge_captures>=3 and feedforward.overlap>=2")
     return config
 
 
@@ -227,11 +308,17 @@ def parse_args(argv=None):
     cli = parser.parse_args(argv)
     try:
         config = load_config(cli.config, mode=cli.mode, input_order=cli.input_order)
+        if config["input"]["format"] == "dualfisheye" and cli.prior_transforms_json:
+            raise ValueError("Dual-fisheye prior_transforms_json is not supported")
     except (ValueError, OSError, yaml.YAMLError) as exc:
         parser.error(str(exc))
     values = flatten(config)
     values.update(
-        dataset=str(Path(cli.dataset).expanduser().resolve()),
+        dataset=str(
+            Path(cli.dataset).expanduser().absolute()
+            if values["input_format"] == "dualfisheye" and values["dualfish_input_type"] == "insv"
+            else Path(cli.dataset).expanduser().resolve()
+        ),
         output_dir=str(Path(cli.output_dir).expanduser().resolve()),
         prior_transforms_json=(
             str(Path(cli.prior_transforms_json).expanduser().resolve())
@@ -244,7 +331,7 @@ def parse_args(argv=None):
     return SimpleNamespace(**values)
 
 
-def save_resolved_config(args, output_dir, *, group_resolution=None):
+def save_resolved_config(args, output_dir, *, group_resolution=None, projection_resolution=None):
     config = deepcopy(args.resolved_config)
     config["run"] = {
         "dataset": args.dataset,
@@ -260,6 +347,8 @@ def save_resolved_config(args, output_dir, *, group_resolution=None):
         "loma_torch_threads": 8,
     }
     config["run"]["group_resolution"] = group_resolution
+    if projection_resolution is not None:
+        config["run"]["projection_resolution"] = projection_resolution
     import subprocess
 
     try:
@@ -282,11 +371,20 @@ def save_resolved_config(args, output_dir, *, group_resolution=None):
 
 
 FIELD_MAP = {
+    "input.format": "input_format",
     "input.num_images": "num_images",
     "input.subsample": "subsample",
     "input.stage1_downscale_n": "stage1_downscale_n",
     "input.stage1_multiple": "stage1_multiple",
     "input.stage2_scale_factor": "stage2_scale_factor",
+    "person.enabled": "person_enabled",
+    "person.detector": "person_detector",
+    "sky.enabled": "sky_enabled",
+    "sky.model_dir": "sky_model_dir",
+    "sky.source_dir": "sky_source_dir",
+    "sky.process_res": "sky_process_res",
+    "sky.threshold": "sky_threshold",
+    "sky.erp_width": "sky_erp_width",
     "retrieval.long_side": "prior_dino_long_side",
     "retrieval.batch_size": "prior_dino_batch_size",
     "retrieval.alpha": "alpha",
@@ -335,6 +433,7 @@ FIELD_MAP = {
     "refinement.select_track_min_support": "select_track_min_support",
     "refinement.filter_reproj_error_type": "filter_reproj_error_type",
     "refinement.filter_reproj_error_threshold": "filter_reproj_error_threshold",
+    "bae.matrix_free_normal": "bae_matrix_free_normal",
     "bae.max_iterations": "bae_max_num_iterations",
     "bae.max_observations": "bae_max_observations",
     "bae.optimize_intrinsics": "bae_optimize_intrinsics",
@@ -359,11 +458,20 @@ FIXED = {
 }
 
 FIELD_TYPES = {
+    "input.format": "str",
     "input.num_images": "int",
     "input.subsample": "int",
     "input.stage1_downscale_n": "int",
     "input.stage1_multiple": "int",
     "input.stage2_scale_factor": "int",
+    "person.enabled": "bool",
+    "person.detector": "str",
+    "sky.enabled": "bool",
+    "sky.model_dir": "str",
+    "sky.source_dir": "str",
+    "sky.process_res": "int",
+    "sky.threshold": "float",
+    "sky.erp_width": "int",
     "retrieval.long_side": "int",
     "retrieval.batch_size": "int",
     "retrieval.alpha": "float",
@@ -412,6 +520,7 @@ FIELD_TYPES = {
     "refinement.select_track_min_support": "int",
     "refinement.filter_reproj_error_type": "str",
     "refinement.filter_reproj_error_threshold": "float",
+    "bae.matrix_free_normal": "bool",
     "bae.max_iterations": "int",
     "bae.max_observations": "int",
     "bae.optimize_intrinsics": "bool",
@@ -425,3 +534,20 @@ FIELD_TYPES = {
     "pipeline.mode": "str",
     "pipeline.input_order": "str",
 }
+
+for _key, _kind in {
+    "input_type": "str", "max_frame_pairs": "int", "sampling_fps": "float",
+    "profile": "str", "ground_camera": "str",
+    "insv_companion_path": "str", "insv_calibration_path": "str", "insv_mapping_json": "str",
+    "source_max_side": "int", "pinhole_size": "int", "pinhole_max_size": "int", "pinhole_fov": "float",
+    "source_fov": "float", "radius_scale": "float",
+    "low_size": "int", "back_view": "str",
+    "sequence_order": "str",
+    "initial_rig_path": "str",
+    "bridge_batches": "int", "bridge_captures": "int", "bridge_pose_conditioning": "bool",
+    "pose_neighbors": "int", "sift_center_budget": "int", "sift_side_budget": "int",
+    "loma_center_budget": "int", "loma_side_budget": "int", "optimize_extrinsics": "bool",
+    "final_min_tri_angle": "float", "max_point_distance_ratio": "float",
+}.items():
+    FIELD_MAP[f"dualfisheye.{_key}"] = f"dualfish_{_key}"
+    FIELD_TYPES[f"dualfisheye.{_key}"] = _kind

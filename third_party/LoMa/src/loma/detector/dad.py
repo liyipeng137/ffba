@@ -119,9 +119,15 @@ class DaD(Model):
         num_keypoints: int,
         *,
         return_dense_probs: bool = False,
+        valid_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         scoremap = self.forward_impl(images)
         B, K, H, W = scoremap.shape
+        if valid_mask is not None:
+            if tuple(valid_mask.shape) != (B, H, W):
+                raise ValueError("DaD valid_mask must match the detector image grid")
+            valid_mask = valid_mask.to(device=scoremap.device, dtype=torch.bool)
+            scoremap = scoremap.masked_fill(~valid_mask[:, None], -1e8)
         dense_probs = (
             scoremap.reshape(B, K * H * W)
             .softmax(dim=-1)
@@ -129,6 +135,8 @@ class DaD(Model):
             .sum(dim=1)
         )
         dense_probs = dense_probs.reshape(B, H, W)
+        if valid_mask is not None:
+            dense_probs = dense_probs * valid_mask
         keypoints, confidence = sample_keypoints(
             dense_probs,
             use_nms=True,
@@ -159,10 +167,11 @@ class DaD(Model):
         *,
         num_keypoints: int,
         return_dense_probs: bool = False,
+        valid_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         self.train(False)
         images = _images_from_detector_input(batch).to(device)
-        return self(images, num_keypoints, return_dense_probs=return_dense_probs)
+        return self(images, num_keypoints, return_dense_probs=return_dense_probs, valid_mask=valid_mask)
 
     def load_image(self, im_path, device=device) -> torch.Tensor:
         pil_im = Image.open(im_path)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from utils.geometry import (
+from ffba.initialization.geometry import (
     depth_intrinsics_to_local_points,
     estimate_intrinsics_and_depth,
     remove_homogeneous_row,
@@ -56,7 +56,7 @@ def load_model(model_name="pi3x", device=None):
         if not os.path.isfile(VGGT_OMEGA_CKPT):
             raise FileNotFoundError(
                 f"VGGT-Omega checkpoint not found: {VGGT_OMEGA_CKPT}. "
-                "Update VGGT_OMEGA_CKPT in utils/feedforward.py to point to your local weights."
+                "Update VGGT_OMEGA_CKPT in ffba/initialization/feedforward.py to point to your local weights."
             )
         print(f"Loading VGGT-Omega checkpoint: {VGGT_OMEGA_CKPT}")
         model = VGGTOmega()
@@ -75,7 +75,9 @@ def load_model(model_name="pi3x", device=None):
 
 
 def run_inference_step_by_step(
-    model, batches, size_hw, device, need_features=False, pi3x_intrinsics_method="lstsq"
+    model, batches, size_hw, device, need_features=False, pi3x_intrinsics_method="lstsq",
+    intrinsics_batches=None,
+    poses_batches=None, pose_masks_batches=None,
 ):
     """
     Output:
@@ -87,12 +89,17 @@ def run_inference_step_by_step(
     ensure_feedforward_on_path()
     from pi3x_model.models.pi3x import Pi3X
     from pi3x_model.utils.transforms_utils import recover_intrinsics_from_output
-    from vggt_omega.models import VGGTOmega
+
+    is_vggt_omega = False
+    if not isinstance(model, Pi3X):
+        from vggt_omega.models import VGGTOmega
+
+        is_vggt_omega = isinstance(model, VGGTOmega)
 
     predictions = []
     start = time.time()
 
-    if isinstance(model, VGGTOmega):
+    if is_vggt_omega:
         for i, images in enumerate(batches):
             prediction = dict()
             if images.shape[-2] % 16 != 0 or images.shape[-1] % 16 != 0:
@@ -156,7 +163,27 @@ def run_inference_step_by_step(
             with torch.no_grad():
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     images = images[None].to(device)
-                    res = model(imgs=images)
+                    known_intrinsics = None
+                    if intrinsics_batches is not None:
+                        known_intrinsics = torch.as_tensor(
+                            intrinsics_batches[i], device=device, dtype=torch.float32
+                        )
+                        if tuple(known_intrinsics.shape) != (images.shape[1], 3, 3):
+                            raise ValueError("Known intrinsics must have shape (N,3,3) for each batch")
+                    conditions = {}
+                    if known_intrinsics is not None:
+                        conditions["intrinsics"] = known_intrinsics[None]
+                    if poses_batches is not None:
+                        poses = torch.as_tensor(poses_batches[i], device=device, dtype=torch.float32)
+                        if tuple(poses.shape) != (images.shape[1], 4, 4):
+                            raise ValueError("Known poses must have shape (N,4,4) for each batch")
+                        conditions["poses"] = poses[None]
+                        if pose_masks_batches is not None:
+                            pose_mask = torch.as_tensor(pose_masks_batches[i], device=device, dtype=torch.bool)
+                            if tuple(pose_mask.shape) != (images.shape[1],):
+                                raise ValueError("Pose condition masks must have shape (N,) for each batch")
+                            conditions["mask_add_pose"] = pose_mask[None]
+                    res = model(imgs=images, **conditions)
 
             c2w = res["camera_poses"].squeeze(0)
             prediction["extrinsic"] = remove_homogeneous_row(torch.linalg.inv(c2w)).to(
@@ -173,7 +200,10 @@ def run_inference_step_by_step(
                 res["local_points"].to(dtype=torch.float32, device="cpu").squeeze(0)
             )
 
-            if pi3x_intrinsics_method == "moge":
+            if known_intrinsics is not None:
+                prediction["intrinsic"] = known_intrinsics.to(dtype=torch.float32, device="cpu")
+                depth = res["local_points"].squeeze(0)[..., 2]
+            elif pi3x_intrinsics_method == "moge":
                 intrinsic = recover_intrinsics_from_output(res)
                 prediction["intrinsic"] = torch.from_numpy(intrinsic).to(
                     dtype=torch.float32, device="cpu"

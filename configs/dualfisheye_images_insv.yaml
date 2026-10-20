@@ -1,0 +1,17 @@
+# Existing synchronized frames, with calibration from the original video.
+# camera1/2 must retain original stream order and full-frame pixel orientation.
+pipeline:
+  mode: lite
+  input_order: ordered
+input:
+  format: dualfisheye
+dualfisheye:
+  input_type: images
+  profile: panorama
+  insv_calibration_path: /path/to/original.insv
+  insv_mapping_json: "" # Required for a different lens binding, crop or rotation.
+person:
+  enabled: true # Preserve person exclusion; set false to disable segmentation.
+bae:
+  optimize_intrinsics: false
+  huber_delta: 2.0

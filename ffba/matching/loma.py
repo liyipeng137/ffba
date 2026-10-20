@@ -4,16 +4,19 @@ Torch and the vendored model are imported only by the inference adapter. Pair
 construction, annotation, geometry verification and DB export also run on CPU.
 """
 
-from collections import Counter
-from dataclasses import dataclass
-from contextlib import contextmanager, nullcontext
-from functools import partial
 import importlib
-from pathlib import Path
 import sys
 import time
+from collections import Counter
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
+
+from ffba.masks import load_feature_mask
 
 
 def _pairs(values, num_images):
@@ -153,6 +156,7 @@ def select_loma_pairs(
     insufficient_neighbors=5,
     untried_neighbors=5,
     temporal_window=2,
+    capture_indices=None,
 ):
     """Select from the annotated pool, retaining either endpoint's choice.
 
@@ -173,6 +177,9 @@ def select_loma_pairs(
     if similarity.ndim != 2 or similarity.shape[0] != similarity.shape[1]:
         raise ValueError("LoMa selection requires a square DINO retrieval matrix")
     n = len(similarity)
+    identities = np.arange(n) if capture_indices is None else np.asarray(capture_indices)
+    if identities.shape != (n,):
+        raise ValueError("LoMa temporal identities must match image count")
     records = [
         {**record, "selected": False, "executed": False, "selection": []}
         for record in pair_records
@@ -239,7 +246,7 @@ def select_loma_pairs(
                             item
                             for item in candidates
                             if all(
-                                abs(item[0] - other) > temporal_window
+                                abs(identities[item[0]] - identities[other]) > temporal_window
                                 for other in selected_neighbors
                             )
                         ]
@@ -288,6 +295,8 @@ def select_loma_pairs(
         "directed_choices_per_image": directed_counts,
         "graph": _graph_stats([record["pair"] for record in selected], n),
     }
+    if capture_indices is not None:
+        stats["temporal_identity"] = "capture"
     return records, stats
 
 
@@ -303,8 +312,31 @@ def normalized_to_work_pixels(keypoints, height, width):
     return (points + 1) * np.array([width, height], dtype=np.float32) / 2
 
 
+def filter_feature_by_mask(feature, valid_mask):
+    """Keep descriptor and matcher indices synchronized after subpixel detection."""
+    xy = np.floor(feature["keypoints"]).astype(int)
+    h, w = valid_mask.shape
+    in_bounds = (xy[:, 0] >= 0) & (xy[:, 0] < w) & (xy[:, 1] >= 0) & (xy[:, 1] < h)
+    keep = np.zeros(len(xy), dtype=bool)
+    keep[in_bounds] = valid_mask[xy[in_bounds, 1], xy[in_bounds, 0]]
+    indices = np.flatnonzero(keep)
+    feature["keypoints"] = feature["keypoints"][indices]
+    for key in ("normalized", "descriptors"):
+        tensor = feature[key]
+        if hasattr(tensor, "device"):
+            import torch
+
+            index = torch.as_tensor(indices, device=tensor.device)
+        else:
+            index = indices
+        feature[key] = tensor[:, index]
+    return feature
+
+
 class LoMaBackend:
     """Native LoMa inference with optional batching and CPU/CUDA feature cache."""
+
+    applies_feature_masks = True
 
     def __init__(self, device, feature_cache="cpu"):
         import torch
@@ -340,6 +372,8 @@ class LoMaBackend:
         self.phase_seconds = Counter()
         self._events = []
         self.extraction_stats = {}
+        self.mask_paths = None
+        self.keypoint_limits = None
         self.model = module.LoMa(module.LoMaB()).eval().to(requested)
         self.filter_matches = module.filter_matches
         self.metadata = {
@@ -444,8 +478,8 @@ class LoMaBackend:
         from ffba.matching.loma_execution import (
             bucket_batches,
             image_shape,
-            prepare_image,
             prefetch_batches,
+            prepare_image,
         )
 
         detector = self.model._detector
@@ -460,15 +494,30 @@ class LoMaBackend:
             keep_aspect_ratio=detector.keep_aspect_ratio,
         )
         shapes = [shape(path) for path in paths]
-        batches = bucket_batches(range(len(paths)), lambda i: shapes[i], batch_size)
+        batches = bucket_batches(
+            range(len(paths)),
+            lambda i: (shapes[i], self.keypoint_limits[i] if self.keypoint_limits is not None else self.model.cfg.num_keypoints),
+            batch_size,
+        )
         stats = {"mode": "batched", "batch_size_histogram": {}, "buckets": []}
         self.extraction_stats = stats
         histogram = Counter()
         buckets = Counter()
         bucket_images = Counter()
-        iterator = prefetch_batches(
-            batches, lambda i: prepare(paths[i]), workers, stats
-        )
+        def prepare_one(i):
+            data = prepare(paths[i])
+            if self.mask_paths is not None:
+                from PIL import Image
+
+                valid = (load_feature_mask(self.mask_paths[i], data["image_size_hw"])
+                         if self.mask_paths[i] is not None else np.ones(data["image_size_hw"], bool))
+                data["work_valid_mask"] = valid
+                detector_hw = data["detector"].shape[-2:]
+                data["valid_mask"] = np.asarray(Image.fromarray(valid.astype(np.uint8) * 255).resize(
+                    (detector_hw[1], detector_hw[0]), Image.Resampling.NEAREST)) > 0
+            return data
+
+        iterator = prefetch_batches(batches, prepare_one, workers, stats)
         try:
             for prepared in iterator:
                 ids = [i for i, _ in prepared]
@@ -491,9 +540,15 @@ class LoMaBackend:
                                 ]
                             )
                         with self._measure("detector"):
+                            detector_kwargs = {}
+                            if self.mask_paths is not None:
+                                detector_kwargs["valid_mask"] = self.torch.from_numpy(
+                                    np.stack([data["valid_mask"] for _, data in prepared])
+                                ).to(self.device)
                             points = detector.detect(
                                 {"image": detector_images},
-                                num_keypoints=self.model.cfg.num_keypoints,
+                                num_keypoints=self.keypoint_limits[ids[0]] if self.keypoint_limits is not None else self.model.cfg.num_keypoints,
+                                **detector_kwargs,
                             )["keypoints"]
                         with self._measure("descriptor"):
                             descriptions = self.model._descriptor.describe_keypoints(
@@ -507,6 +562,9 @@ class LoMaBackend:
                             )
                             for k, (_, data) in enumerate(prepared)
                         ]
+                        if self.mask_paths is not None:
+                            for feature, (_, data) in zip(features, prepared, strict=True):
+                                feature = filter_feature_by_mask(feature, data["work_valid_mask"])
                     self.collect_events()
                     histogram[len(ids)] += 1
                     buckets[shapes[ids[0]]] += 1
@@ -692,6 +750,10 @@ def run_loma_prior(
     preprocess_workers=0,
     geometry_workers=1,
     feature_cache="cpu",
+    feature_masks=None,
+    mask_paths=None,
+    keypoint_limits=None,
+    geometry_max_error=4.0,
 ):
     from ffba.matching.loma_execution import validate_execution
 
@@ -704,18 +766,36 @@ def run_loma_prior(
         feature_cache,
     )
     start = time.perf_counter()
+    if feature_masks is not None and mask_paths is not None:
+        raise ValueError("Pass feature_masks or its compatibility alias mask_paths, not both")
+    feature_masks = feature_masks if feature_masks is not None else mask_paths
+    if feature_masks is not None and len(feature_masks) != len(image_paths):
+        raise ValueError("LoMa mask/image count mismatch")
+    if keypoint_limits is not None and (len(keypoint_limits) != len(image_paths) or min(keypoint_limits) < 1):
+        raise ValueError("LoMa keypoint limits must be positive and match images")
+    if isinstance(geometry_max_error, bool) or not np.isfinite(geometry_max_error) or geometry_max_error <= 0:
+        raise ValueError("LoMa geometry_max_error must be a positive pixel threshold")
+    empty_masks = ([i for i, path in enumerate(feature_masks)
+                    if path is not None and not load_feature_mask(path, image_size_hw).any()]
+                   if feature_masks is not None else None)
     owned = backend is None
     # Injected backends are caller-owned test/experiment runtimes. Production
     # owns the model and scopes CPU threads before its construction/imports.
     with _loma_cpu_threads() if owned else nullcontext({}) as thread_settings:
         if owned:
             try:
-                backend = LoMaBackend(device, feature_cache=feature_cache)
+                backend = (_EmptyLoMaBackend() if empty_masks is not None and len(empty_masks) == len(image_paths)
+                           else LoMaBackend(device, feature_cache=feature_cache))
             except Exception as exc:
                 raise RuntimeError(
                     f"LoMa model loading failed on {device}, cache={feature_cache}: {exc}"
                 ) from exc
         try:
+            if feature_masks is not None:
+                backend.mask_paths = list(feature_masks)
+                backend.empty_feature_mask_indices = set(empty_masks)
+            if keypoint_limits is not None:
+                backend.keypoint_limits = list(keypoint_limits)
             result = _run_loma_prior(
                 image_paths,
                 image_size_hw,
@@ -728,6 +808,7 @@ def run_loma_prior(
                 preprocess_workers,
                 geometry_workers,
                 feature_cache,
+                geometry_max_error,
             )
             result.stats["execution"].update(thread_settings)
             return result
@@ -736,7 +817,21 @@ def run_loma_prior(
                 backend.close()
 
 
-def _verify_pair(pair, points0, points1, matches, intrinsic0, intrinsic1, size):
+class _EmptyLoMaBackend:
+    """CPU-only identity-preserving result when every valid region is empty."""
+
+    mask_paths = None
+    keypoint_limits = None
+    metadata: ClassVar[dict] = {"architecture": "LoMa-B", "loaded": False, "skip_reason": "all_valid_regions_empty"}
+
+    def synchronize(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def _verify_pair(pair, points0, points1, matches, intrinsic0, intrinsic1, size, max_error=4.0):
     import pycolmap
 
     start = time.perf_counter()
@@ -745,6 +840,10 @@ def _verify_pair(pair, points0, points1, matches, intrinsic0, intrinsic1, size):
         if len(matches):
             options = pycolmap.TwoViewGeometryOptions()
             options.ransac.num_threads = 1
+            pixel_scale = max_error / options.ransac.max_error
+            options.ransac.max_error = max_error
+            options.watermark_detection_max_error *= pixel_scale
+            options.stationary_matches_max_error *= pixel_scale
             geometry = pycolmap.estimate_two_view_geometry(
                 _camera(pycolmap, intrinsic0, size),
                 points0,
@@ -770,8 +869,10 @@ def _run_loma_prior(
     preprocess_workers,
     geometry_workers,
     feature_cache,
+    geometry_max_error=4.0,
 ):
     import pycolmap
+
     from ffba.matching.loma_execution import GeometryQueue, bucket_batches
 
     backend.synchronize()
@@ -794,11 +895,50 @@ def _run_loma_prior(
     cache = [None] * len(image_paths)
     if len(intrinsics) != len(cache):
         raise ValueError("LoMa intrinsics/image count mismatch")
-    extraction = (
-        backend.extract_batched(image_paths, extract_batch_size, preprocess_workers)
-        if extract_batch_size > 1 or preprocess_workers > 0
-        else ((i, backend.extract(path)) for i, path in enumerate(image_paths))
-    )
+    empty_mask_indices = []
+
+    def extraction_iterator():
+        masks = getattr(backend, "mask_paths", None)
+        limits = getattr(backend, "keypoint_limits", None)
+        active = list(range(len(image_paths)))
+        if masks is not None:
+            import torch
+
+            active = []
+            for i, path in enumerate(masks):
+                known_empty = getattr(backend, "empty_feature_mask_indices", None)
+                if (i in known_empty if known_empty is not None else
+                        path is not None and not load_feature_mask(path, image_size_hw).any()):
+                    empty_mask_indices.append(i)
+                    yield i, {"keypoints": np.empty((0, 2), np.float32),
+                              "normalized": torch.empty((1, 0, 2)), "descriptors": torch.empty((1, 0, 0)),
+                              "image_size_hw": tuple(image_size_hw)}
+                else:
+                    active.append(i)
+            backend.mask_paths = [masks[i] for i in active]
+            if limits is not None:
+                backend.keypoint_limits = [limits[i] for i in active]
+        iterator = None
+        try:
+            if active:
+                paths = [image_paths[i] for i in active]
+                iterator = (backend.extract_batched(paths, extract_batch_size, preprocess_workers)
+                            if extract_batch_size > 1 or preprocess_workers > 0 or masks is not None or limits is not None
+                            else ((i, backend.extract(path)) for i, path in enumerate(paths)))
+                for local, feature in iterator:
+                    identity = active[local]
+                    if masks is not None and masks[identity] is not None and not getattr(backend, "applies_feature_masks", False):
+                        feature = filter_feature_by_mask(feature, load_feature_mask(masks[identity], image_size_hw))
+                    yield identity, feature
+        finally:
+            if iterator is not None:
+                iterator.close()
+            if masks is not None:
+                backend.mask_paths = masks
+            if limits is not None:
+                backend.keypoint_limits = limits
+
+    extraction = extraction_iterator()
     try:
         for position, (i, feature) in enumerate(extraction, start=1):
             if not 0 <= i < len(cache) or cache[i] is not None:
@@ -831,6 +971,10 @@ def _run_loma_prior(
     timing.update(matching=0.0, geometric_verification=0.0, schema_version=2)
     options = pycolmap.TwoViewGeometryOptions()
     options.ransac.num_threads = 1
+    pixel_scale = geometry_max_error / options.ransac.max_error
+    options.ransac.max_error = geometry_max_error
+    options.watermark_detection_max_error *= pixel_scale
+    options.stationary_matches_max_error *= pixel_scale
     geometries = {}
     records = [dict(record) for record in pair_records]
     # Reject invalid/duplicate input before dispatch; restoration assumes one job per pair.
@@ -865,14 +1009,24 @@ def _run_loma_prior(
             for i in pair
         )
 
+    active_pairs = []
+    zero_feature_indices = [i for i, feature in enumerate(cache) if len(feature["keypoints"]) == 0]
+    for position, record in enumerate(records):
+        empty = [i for i in record["pair"] if i in zero_feature_indices]
+        if empty:
+            record.update(executed=False, raw_matches=0, inlier_matches=0, geometry_config=0,
+                          skip_reason="empty_valid_region" if any(i in empty_mask_indices for i in empty) else "no_detected_features",
+                          empty_image_indices=empty)
+        else:
+            active_pairs.append(position)
     batches = (
-        bucket_batches(range(len(records)), shape_key, match_batch_size)
+        bucket_batches(active_pairs, shape_key, match_batch_size)
         if match_batch_size > 1
-        else ([i] for i in range(len(records)))
+        else ([i] for i in active_pairs)
     )
     batch_histogram = Counter()
     bucket_stats = {}
-    completed = 0
+    completed = len(records) - len(active_pairs)
     match_start = time.perf_counter()
     with GeometryQueue(
         geometry_workers, max(2 * match_batch_size, geometry_workers), consume
@@ -936,6 +1090,7 @@ def _run_loma_prior(
                     intrinsics[i],
                     intrinsics[j],
                     image_size_hw,
+                    geometry_max_error,
                 )
             previous = completed
             completed += len(batch)
@@ -962,6 +1117,10 @@ def _run_loma_prior(
         "num_verified_pairs": len(geometries),
         "verified_graph": _graph_stats(geometries, len(cache)),
         "num_keypoints": [len(feature["keypoints"]) for feature in cache],
+        "feature_masks": {"enabled": getattr(backend, "mask_paths", None) is not None,
+                          "empty_valid_region_indices": empty_mask_indices,
+                          "zero_feature_indices": zero_feature_indices,
+                          "skipped_pair_count": len(records) - len(active_pairs)},
         "timing": timing,
         "execution": {
             "match_batch_size": match_batch_size,
@@ -982,6 +1141,10 @@ def _run_loma_prior(
         [feature["keypoints"] for feature in cache], geometries, records, stats
     )
     stats["observations_per_image"] = result.observation_counts().tolist()
+    stats["feature_masks"]["image_statuses"] = [
+        "empty_valid_region" if i in empty_mask_indices else "no_detected_features" if i in zero_feature_indices
+        else "no_verified_observations" if count == 0 else "matched"
+        for i, count in enumerate(stats["observations_per_image"])]
     stats["unique_matched_observations"] = sum(stats["observations_per_image"])
     stats["by_sift_support"] = {}
     for support in ("sufficient", "insufficient", "untried"):

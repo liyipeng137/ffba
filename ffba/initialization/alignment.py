@@ -1,7 +1,8 @@
 import numpy as np
 import torch
+
+from ffba.initialization.geometry import unproject_depth_map_to_point_map
 from ffba.initialization.sim3 import weighted_align_point_maps
-from utils.geometry import unproject_depth_map_to_point_map
 
 
 def weighted_iterative_alignment(sequence, device="cuda"):

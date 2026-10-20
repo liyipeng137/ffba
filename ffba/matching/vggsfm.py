@@ -2,8 +2,12 @@
 
 import time
 from collections import defaultdict
+from functools import lru_cache
+
 import numpy as np
 import torch
+
+from ffba.masks import load_feature_mask, points_valid
 
 
 def sample_query_points(keypoints, max_points):
@@ -65,8 +69,38 @@ def prepare_vggsfm_tracker_images(args, images):
 
 
 @torch.no_grad()
+def _extract_masked_aliked(extractor, image, work_mask, image_change=None):
+    """Mask ALIKED's dense scores before its native NMS/top-K selection.
+
+    The instance-local adapter preserves LightGlue's resize and subpixel logic;
+    scores are gated in the original working-image pixel domain.
+    """
+    original = extractor.extract_dense_map
+    tracker_h, tracker_w = image.shape[-2:]
+
+    def masked_dense(resized):
+        features, scores = original(resized)
+        h, w = scores.shape[-2:]
+        yy, xx = np.indices((h, w))
+        pixels = np.stack(((xx + .5) * tracker_w / w - .5,
+                           (yy + .5) * tracker_h / h - .5), axis=-1).reshape(-1, 2)
+        if image_change is not None:
+            pixels = invert_image_change(pixels, image_change)
+        valid = points_valid(pixels, work_mask).reshape(h, w)
+        valid = torch.from_numpy(valid).to(device=scores.device)
+        return features, scores.masked_fill(~valid[None, None], 0)
+
+    extractor.extract_dense_map = masked_dense
+    try:
+        return extractor.extract(image)
+    finally:
+        extractor.extract_dense_map = original
+
+
+@torch.no_grad()
 def build_vggsfm_query_points(
-    args, tracker_images, features=None, tracker_image_changes=None
+    args, tracker_images, features=None, tracker_image_changes=None, feature_masks=None,
+    work_image_size_hw=None,
 ):
     from ffba.runtime import _ensure_gluemap_imports
 
@@ -83,10 +117,26 @@ def build_vggsfm_query_points(
         .to(args.device)
     )
     query_points = []
+    empty_indices, mask_rejections = [], []
+    if feature_masks is not None and len(feature_masks) != len(tracker_images):
+        raise ValueError("VGGSfM feature mask/image count mismatch")
     for idx in range(tracker_images.shape[0]):
+        path = feature_masks[idx] if feature_masks is not None else None
+        valid = load_feature_mask(path, work_image_size_hw or tracker_images.shape[-2:]) if path is not None else None
+        if valid is not None and not valid.any():
+            empty_indices.append(idx)
+            query_points.append(np.empty((0, 2), np.float32))
+            mask_rejections.append(0)
+            continue
         image = tracker_images[idx : idx + 1].to(args.device)
-        feats = extractor.extract(image)
+        change = tracker_image_changes[idx] if tracker_image_changes is not None else None
+        feats = extractor.extract(image) if valid is None else _extract_masked_aliked(extractor, image, valid, change)
         keypoints = feats["keypoints"][0].detach().cpu().numpy().astype(np.float32)
+        before = len(keypoints)
+        if valid is not None:
+            work_points = invert_image_change(keypoints, change) if change is not None else keypoints
+            keypoints = keypoints[points_valid(work_points, valid)]
+        mask_rejections.append(before - len(keypoints))
         query_points.append(keypoints)
 
     return query_points, {
@@ -94,17 +144,23 @@ def build_vggsfm_query_points(
         "aliked_detection_threshold": args.aliked_detection_threshold,
         "query_counts": [int(points.shape[0]) for points in query_points],
         "query_extraction_time": time.time() - t0,
+        "empty_valid_region_indices": empty_indices,
+        "query_mask_rejections": mask_rejections,
     }
 
 
 @torch.no_grad()
-def precompute_vggsfm_tracker_fmaps(tracker, args, tracker_images, chunk_size=32):
+def precompute_vggsfm_tracker_fmaps(tracker, args, tracker_images, chunk_size=32, image_indices=None):
     t0 = time.time()
     chunk_size = int(chunk_size)
     if chunk_size <= 0:
         raise ValueError("chunk_size must be >= 1")
 
-    num_images = int(tracker_images.shape[0])
+    identities = list(range(len(tracker_images))) if image_indices is None else list(image_indices)
+    num_images = len(identities)
+    if not num_images:
+        return None, {"enabled": False, "image_indices": [], "num_images": 0, "seconds": 0., "cache_bytes": 0,
+                      "storage_dtype": "none", "storage_device": "cpu", "resident_on_tracker_device": False}
     tracker_device = torch.device(args.device)
     use_cuda_cache = tracker_device.type == "cuda"
     cache_budget_fraction = 0.5
@@ -120,7 +176,8 @@ def precompute_vggsfm_tracker_fmaps(tracker, args, tracker_images, chunk_size=32
 
     for start in range(0, num_images, chunk_size):
         end = min(start + chunk_size, num_images)
-        images_chunk = tracker_images[start:end].to(tracker_device, non_blocking=True)
+        images_chunk = (tracker_images[start:end] if image_indices is None else tracker_images[identities[start:end]])
+        images_chunk = images_chunk.to(tracker_device, non_blocking=True)
         fmaps_chunk = tracker.process_images_to_fmaps(images_chunk)
 
         if tracker_fmaps is None:
@@ -177,6 +234,7 @@ def precompute_vggsfm_tracker_fmaps(tracker, args, tracker_images, chunk_size=32
     )
     return tracker_fmaps, {
         "enabled": True,
+        "image_indices": identities,
         "chunk_size": int(chunk_size),
         "seconds": time.time() - t0,
         "shape": [int(v) for v in tracker_fmaps.shape],
@@ -204,6 +262,7 @@ def run_vggsfm_prior_tracks(
     image_names,
     groups=None,
     group_stats=None,
+    feature_masks=None,
 ):
     from ffba.geometry import camera_viewing_axes_from_w2c
     from ffba.reporting.statistics import summarize_distribution
@@ -214,6 +273,41 @@ def run_vggsfm_prior_tracks(
     group_batch_size = int(getattr(args, "vggsfm_group_batch_size", 1))
     if group_batch_size <= 0:
         raise ValueError("vggsfm_group_batch_size must be >= 1")
+    if feature_masks is not None and len(feature_masks) != len(image_names):
+        raise ValueError("VGGSfM feature mask/image count mismatch")
+
+    @lru_cache(maxsize=8)
+    def work_mask(index):
+        path = feature_masks[index] if feature_masks is not None else None
+        return load_feature_mask(path, tuple(images.shape[-2:])) if path is not None else None
+
+    empty_mask_indices = ([i for i in range(len(image_names))
+                           if work_mask(i) is not None and not work_mask(i).any()]
+                          if feature_masks is not None else [])
+    if groups is None or group_stats is None:
+        raise ValueError("VGGSfM tracking requires preselected sparse-center groups")
+    if feature_masks is not None and len(empty_mask_indices) == len(image_names):
+        # No tracker or ALIKED weights are needed when every valid region is empty.
+        _, fmap_stats = precompute_vggsfm_tracker_fmaps(None, args, images, image_indices=[])
+        return [], {
+            "num_groups": len(groups), "num_tracks": 0, "num_observations": 0,
+            "neighbors_per_center": args.neighbors_per_center, "group_strategy": args.group_strategy,
+            "batching": {"configured_batch_size": group_batch_size, "num_buckets": 0, "num_forward_calls": 0,
+                         "zero_query_group_count": len(groups), "zero_query_centers": [int(group[0]) for group in groups],
+                         "no_valid_neighbor_centers": [], "effective_batch_size_histogram": {}, "buckets": []},
+            "group_stats": group_stats, "feature_masks": {"enabled": True, "empty_valid_region_indices": empty_mask_indices,
+                                                           "image_statuses": ["empty_valid_region"] * len(image_names)},
+            "query_points": args.vggsfm_query_points, "query_source": "aliked",
+            "query_counts": [0] * len(image_names), "query_extraction_time": 0., "query_mask_rejections": [0] * len(image_names),
+            "workload": {"total_neighbor_slots": 0, "actual_query_points": 0, "attempted_query_views": 0},
+            "neighbor_rank_stats": [], "precompute_fmaps": fmap_stats, "group_tracking_time": 0.,
+            "query_track_stats": {"total_queries": 0, "valid_center_queries": 0, "invalid_center_queries": 0,
+                                  "queries_forming_tracks": 0, "queries_without_accepted_neighbor": 0,
+                                  "forming_track_rate": 0., "forming_track_rate_valid_centers": 0.,
+                                  "track_length": summarize_distribution([]), "accepted_neighbor_observations": 0,
+                                  "observation_count_consistent": True},
+            "skip_reason": "all_valid_regions_empty",
+        }
 
     _ensure_gluemap_imports()
     from vggsfm.vggsfm_tracker import TrackerPredictor  # noqa: PLC0415
@@ -224,23 +318,25 @@ def run_vggsfm_prior_tracks(
     )
 
     viewing_axes = camera_viewing_axes_from_w2c(extrinsic)
-    if groups is None or group_stats is None:
-        raise ValueError("VGGSfM tracking requires preselected sparse-center groups")
+    if feature_masks is not None:
+        # Keep original image identities; a zero-query image may still be an
+        # eligible neighbor, whereas an empty valid region never is.
+        groups = [[group[0], *(index for index in group[1:] if index not in empty_mask_indices)] for group in groups]
     observations = 0
     tracker_images, tracker_image_changes, tracker_stats = (
         prepare_vggsfm_tracker_images(args, images)
     )
+    mask_arguments = ({"feature_masks": feature_masks, "work_image_size_hw": tuple(images.shape[-2:])}
+                      if feature_masks is not None else {})
     query_points_per_image, query_stats = build_vggsfm_query_points(
         args,
         tracker_images,
         features,
         tracker_image_changes=tracker_image_changes,
+        **mask_arguments,
     )
-    tracker_fmaps, fmaps_stats = precompute_vggsfm_tracker_fmaps(
-        tracker,
-        args,
-        tracker_images,
-    )
+    tracker_fmaps, fmaps_stats = (precompute_vggsfm_tracker_fmaps(tracker, args, tracker_images)
+                                 if feature_masks is None else (None, None))
     tracker_parameter = next(tracker.parameters())
     tracker_device = tracker_parameter.device
     tracker_dtype = tracker_parameter.dtype
@@ -288,6 +384,7 @@ def run_vggsfm_prior_tracks(
     t_group = time.time()
     tracking_buckets = defaultdict(list)
     zero_query_centers = []
+    no_neighbor_centers = []
     for group_order, group in enumerate(groups):
         group = [int(image_idx) for image_idx in group]
         center = int(group[0])
@@ -297,12 +394,22 @@ def run_vggsfm_prior_tracks(
         if query_np.shape[0] == 0:
             zero_query_centers.append(center)
             continue
+        if feature_masks is not None and len(group) < 2:
+            no_neighbor_centers.append(center)
+            continue
         num_queries = int(query_np.shape[0])
         total_queries += num_queries
         attempted_query_views += num_queries * max(len(group) - 1, 0)
         tracking_buckets[(len(group), num_queries)].append(
             (group_order, group, query_np)
         )
+
+    fmap_indices = None
+    if feature_masks is not None:
+        active = sorted({int(index) for jobs in tracking_buckets.values() for _, group, _ in jobs for index in group})
+        tracker_fmaps, fmaps_stats = precompute_vggsfm_tracker_fmaps(
+            tracker, args, tracker_images, image_indices=active)
+        fmap_indices = {original: compact for compact, original in enumerate(active)}
 
     bucket_stats = []
     num_forward_calls = 0
@@ -366,7 +473,8 @@ def run_vggsfm_prior_tracks(
                 )
                 group_tensor = tracker_images[tracker_image_indices].to(tracker_device)
             tracker_fmap_indices = torch.as_tensor(
-                group_indices_np,
+                (group_indices_np if fmap_indices is None else
+                 np.asarray([[fmap_indices[int(index)] for index in group] for group in group_indices_np])),
                 dtype=torch.long,
                 device=tracker_fmaps.device,
             )
@@ -407,6 +515,8 @@ def run_vggsfm_prior_tracks(
                     & (center_points[:, 1] >= 0)
                     & (center_points[:, 1] < h)
                 )
+                if feature_masks is not None and work_mask(center) is not None:
+                    center_valid &= points_valid(center_points, work_mask(center))
                 valid_center_queries += int(center_valid.sum())
 
                 accepted_neighbor_masks = {}
@@ -448,6 +558,8 @@ def run_vggsfm_prior_tracks(
                         & (neighbor_points[:, 1] < h)
                     )
                     accepted = in_bounds_pass & center_valid
+                    if feature_masks is not None and work_mask(int(image_idx)) is not None:
+                        accepted &= points_valid(neighbor_points, work_mask(int(image_idx)))
 
                     rank_stats["visibility_pass"] += int(visibility_pass.sum())
                     rank_stats["score_pass"] += int(score_pass.sum())
@@ -509,6 +621,14 @@ def run_vggsfm_prior_tracks(
         sum(rank["accepted_observations"] for rank in neighbor_rank_stats)
     )
     queries_forming_tracks = len(tracks)
+    observation_counts = np.zeros(len(image_names), dtype=int)
+    for track in tracks:
+        for index in {int(index) for index, _ in track}:
+            observation_counts[index] += 1
+    image_statuses = [
+        "empty_valid_region" if index in empty_mask_indices else "matched" if count else
+        "no_detected_features" if len(query_points_per_image[index]) == 0 else "no_verified_observations"
+        for index, count in enumerate(observation_counts)]
     return tracks, {
         "num_groups": len(groups),
         "num_tracks": len(tracks),
@@ -521,6 +641,7 @@ def run_vggsfm_prior_tracks(
             "num_forward_calls": int(num_forward_calls),
             "zero_query_group_count": int(len(zero_query_centers)),
             "zero_query_centers": [int(center) for center in zero_query_centers],
+            "no_valid_neighbor_centers": [int(center) for center in no_neighbor_centers],
             "effective_batch_size_histogram": {
                 str(batch_size): int(count)
                 for batch_size, count in sorted(effective_batch_size_histogram.items())
@@ -528,6 +649,9 @@ def run_vggsfm_prior_tracks(
             "buckets": bucket_stats,
         },
         "group_stats": group_stats,
+        "feature_masks": {"enabled": feature_masks is not None, "empty_valid_region_indices": empty_mask_indices,
+                          "image_statuses": image_statuses},
+        "observations_per_image": observation_counts.tolist(),
         "query_points": args.vggsfm_query_points,
         "workload": {
             "total_neighbor_slots": int(total_neighbor_slots),

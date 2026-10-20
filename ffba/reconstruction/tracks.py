@@ -26,8 +26,18 @@ def run_select_tracks(
         reconstruction=reconstruction,
         sift_count={},
         min_num_support_abs=min_num_support_abs,
+        log_native_classification=False,
     )
     after = classify_tracks_by_s_keypoints(reconstruction, s_keypoint_count)
+    print(
+        "[SelectTrack] scope=all_sources: "
+        f"SIFT-only={before['s']} -> {after['s']}, "
+        f"prior-only={before['non_s']} -> {after['non_s']}, "
+        f"mixed={before['mixed']} -> {after['mixed']}, "
+        f"total={before['total']} -> {after['total']}, "
+        f"removed={before['total'] - after['total']}",
+        flush=True,
+    )
     stats = {
         "enabled": True,
         "selection_scope": "all_sources",
