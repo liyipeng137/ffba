@@ -198,6 +198,14 @@ python scripts/tsdf_colmap.py --colmap /run/refined_gluemap_aba \
 已完整运行 TSDF、回投和真实 LingBot。整体稀疏锚点一致性改善，但存在未标记帧的残余误差及
 部分修复帧的尾部退化；后处理默认关闭。配置、指标和证据路径见[验证记录](docs/pinhole_depth_postprocess_2026-10-20.md)。
 
+### 独立 MoGe-3 depth 与 TSDF 实验
+
+已有最终 COLMAP 稀疏模型时，可用 `scripts/moge_depth_tsdf.py` 单独运行
+MoGe-3 单目 depth → 逐帧尺度对齐 → 可信帧 TSDF。输入为最终 pose/K 和对应工作 RGB，
+难以对齐或缺少可信共享几何支持的帧会跳过；不接入 `run.py`，不运行 LingBot。
+用法、固定模型依赖、529工作图选择及输出名单见
+[独立实验说明](docs/moge3_depth_tsdf.md)。
+
 ### 双鱼眼输入
 
 双鱼眼使用 `lite + ordered`。输入来源和采集类型分别配置：

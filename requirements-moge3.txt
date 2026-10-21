@@ -1,0 +1,6 @@
+# Optional additions for scripts/moge_depth_tsdf.py in the existing FFBA environment.
+# Install with --no-deps to preserve its validated torch/CUDA and NumPy versions.
+# MoGe itself is loaded from --moge-source; see docs/moge3_depth_tsdf.md.
+utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37
+flex-gemm @ git+https://github.com/JeffreyXiang/FlexGEMM.git@b2fadb29d41846c7981ade6801ffc689fae119cf
+-r requirements-depth.txt
