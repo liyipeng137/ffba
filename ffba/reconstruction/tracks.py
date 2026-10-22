@@ -2,6 +2,7 @@
 
 import shutil
 from copy import deepcopy
+from pathlib import Path
 
 
 def run_select_tracks(
@@ -100,10 +101,28 @@ def triangulate_from_seed_reconstruction(
     database_path,
     output_dir,
     args,
+    *,
+    image_path=None,
 ):
     from ffba.runtime import suppress_native_stdio
 
+    if image_path is not None:
+        from PIL import Image
+
+        image_path = Path(image_path).resolve()
+        for image in seed_reconstruction.images.values():
+            name = Path(image.name)
+            if name.is_absolute() or ".." in name.parts:
+                raise ValueError(f"Point colors require a relative work image name: {image.name}")
+            path = image_path / name
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing work RGB for point colors: {path}")
+            camera = seed_reconstruction.cameras[image.camera_id]
+            with Image.open(path) as rgb:
+                if rgb.size != (camera.width, camera.height):
+                    raise ValueError(f"Point-color RGB grid differs from camera: {path}")
     options = pycolmap.IncrementalPipelineOptions()
+    options.extract_colors = image_path is not None
     options.triangulation.min_angle = args.tri_min_angle
     options.triangulation.merge_max_reproj_error = 15.0
     options.triangulation.complete_max_reproj_error = 15.0
@@ -116,7 +135,7 @@ def triangulate_from_seed_reconstruction(
         reconstruction = pycolmap.triangulate_points(
             deepcopy(seed_reconstruction),
             str(database_path),
-            ".",
+            str(image_path) if image_path is not None else ".",
             str(output_dir),
             clear_points=True,
             refine_intrinsics=False,

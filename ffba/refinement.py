@@ -776,6 +776,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
             virtual_predictions_dict,
             features,
             output_dir / "database_merged.db",
+            image_dir=images_dir,
         )
     )
     stats["timing"]["augmented_refinement"] = time.time() - t0

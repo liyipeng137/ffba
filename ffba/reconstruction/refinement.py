@@ -24,6 +24,8 @@ def run_merg3r_augmented_refinement_loop(
     virtual_predictions_dict,
     features,
     database_path,
+    *,
+    image_dir=None,
 ):
     from ffba.geometry import global_pose_dicts_from_w2c
     from ffba.reconstruction.budget import (
@@ -46,6 +48,7 @@ def run_merg3r_augmented_refinement_loop(
         summarize_reconstruction,
     )
     from ffba.runtime import debug
+    from pathlib import Path
     from ffba.reconstruction.bae import (
         IterativeBAOptions,
         build_seed_reconstruction_for_ba,
@@ -123,6 +126,8 @@ def run_merg3r_augmented_refinement_loop(
         bae_matrix_free_normal=bool(getattr(args, "bae_matrix_free_normal", False)),
     )
     reconstruction = None
+    extract_final_colors = bool(getattr(args, "final_extract_colors", False))
+    work_image_dir = Path(image_dir) if image_dir is not None else Path(output_dir) / "images"
     for outer_iter in range(args.num_refinement_iterations):
         is_final_round = outer_iter == args.num_refinement_iterations - 1
         bae_huber_delta = _bae_huber_delta_for_iteration(args, outer_iter)
@@ -133,15 +138,19 @@ def run_merg3r_augmented_refinement_loop(
         }
         t_iter = time.time()
         t0 = time.time()
+        color_kwargs = {"image_path": work_image_dir} if is_final_round and extract_final_colors else {}
         reconstruction = triangulate_from_seed_reconstruction(
             pycolmap,
             seed_reconstruction,
             database_path,
             output_dir / f"triangulated_aug_iter_{outer_iter + 1}",
             args,
+            **color_kwargs,
         )
         iter_stats["triangulation"] = {
             "ignore_two_view_tracks": True,
+            "extract_colors": bool(color_kwargs),
+            "image_path": str(work_image_dir.resolve()) if color_kwargs else None,
             "seconds": time.time() - t0,
             **summarize_reconstruction(reconstruction),
         }
@@ -278,7 +287,6 @@ def run_merg3r_augmented_refinement_loop(
         stats["iterations"].append(iter_stats)
     if reconstruction is not None:
         import json
-        from pathlib import Path
 
         t0 = time.time()
         final_point_filter = filter_final_points(

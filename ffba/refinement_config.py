@@ -12,6 +12,9 @@ TRACKER_INPUT = "1024"
 
 @dataclass
 class GluemapSpvRefineConfig:
+    final_extract_colors: bool = field(
+        default_factory=lambda: default_values()["final_extract_colors"]
+    )
     person_enabled: bool = field(default_factory=lambda: default_values()["person_enabled"])
     person_detector: str = field(default_factory=lambda: default_values()["person_detector"])
     sky_enabled: bool = field(default_factory=lambda: default_values()["sky_enabled"])
@@ -306,6 +309,7 @@ def _make_refine_args(config: GluemapSpvRefineConfig):
         bae_huber_delta=config.bae_huber_delta,
         final_bae_huber_delta=config.final_bae_huber_delta,
         num_refinement_iterations=config.num_refinement_iterations,
+        final_extract_colors=config.final_extract_colors,
         drop_zero_observation_frames=config.drop_zero_observation_frames,
         augmented_ba_max_filter_iterations=config.augmented_ba_max_filter_iterations,
         augmented_ba_normalized_reproj_threshold=config.augmented_ba_normalized_reproj_threshold,

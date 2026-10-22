@@ -677,8 +677,9 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
     module.merge_colmap_databases = native_merge["merge_colmap_databases"]
     monkeypatch.setitem(sys.modules, "gluemap.utils.colmap", module)
 
-    def refine(args, _pycolmap, output, image_names, *_args):
+    def refine(args, _pycolmap, output, image_names, *_args, image_dir):
         events.append("refine")
+        assert image_dir == tmp_path
         assert args.prior_provider == "loma" and args.bae_max_observations == 0
         assert not args.bae_optimize_intrinsics
         assert image_names == selected_names

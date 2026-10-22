@@ -21,6 +21,9 @@ DINO 内部调度顺序只用于 center / owner 选择，不改变图片身份�
 输入图片需满足当前公共尺寸要求。前馈模式保留 low/high 图片金字塔；先验 pose 模式保留原图工作分辨率。
 先验 pose 是优化初值，BAE 后相机仍会更新；`bae.optimize_intrinsics` 控制内参优化。
 
+529数据的[Pi3X／prior初始化对照](docs/prior_pose_529_comparison_2026-10-21.md)包含正式prior全流程及固定匹配实验：
+prior改善有效帧覆盖和固定对应的极线一致性，共同观测的重投影残差略升；不将prior当作位姿真值。
+
 CUDA 前馈入口默认在导入 torch／GPU 管道之前设置
 `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:1024`，减少 Pi3X 的显存碎片问题，无需手动 export。
 普通图片和双鱼眼均适用；CPU、已有 pose 输入不注入此默认值。
@@ -37,6 +40,13 @@ CUDA 前馈入口默认在导入 torch／GPU 管道之前设置
 公开 allocator 统计确认设置生效，峰值 allocated 22.23 GiB、reserved 22.98 GiB。
 
 ### 普通图片的最终点过滤与 depth 后处理
+
+普通图片默认仅在最后一轮三角化时从实际工作RGB提取3D点颜色，供后续高斯初始化使用；
+BA、轨迹筛选和最终点过滤保留这些颜色，最终COLMAP模型带RGB，后续导出的PLY也可保留RGB。
+`refinement.final_extract_colors: false` 可跳过最后一轮提供工作RGB路径。
+原生PyCOLMAP部分版本的三角化会忽略 `extract_colors: false`，因此不依赖该选项来避免前几轮读取工作图。
+颜色统计对应最后一轮三角化观测，不在最终观测清理后额外重算；普通前馈与prior pose输入均适用。
+实现原因、798项回归及529带色模型验证见[普通图片点颜色记录](docs/pinhole_point_colors_2026-10-22.md)。
 
 普通图片在最后一轮 BA 和观测清理之后，增加一次最终三角化角复检，再做可关闭的距离裁切。
 两项分别配置，设为0可独立关闭：

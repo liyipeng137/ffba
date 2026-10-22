@@ -50,7 +50,8 @@ def _ordinary_scene(camera_model, optimize_intrinsics):
         track = pycolmap.Track()
         for image_id in range(1, len(centers) + 1):
             track.add_element(image_id, point_index)
-        scene.add_point3D(point + rng.normal(scale=0.01, size=3), track)
+        scene.add_point3D(point + rng.normal(scale=0.01, size=3), track,
+                          np.array([point_index, 100, 180], dtype=np.uint8))
     return scene
 
 
@@ -77,6 +78,7 @@ def test_ordinary_matrix_free_bae_matches_explicit_solution(
     results = []
     for matrix_free in (False, True):
         scene = _ordinary_scene(camera_model, optimize_intrinsics)
+        colors_before = {key: point.color.copy() for key, point in scene.points3D.items()}
         with monkeypatch.context() as patch:
             if matrix_free:
                 def reject_explicit_normal(*args, **kwargs):
@@ -91,6 +93,9 @@ def test_ordinary_matrix_free_bae_matches_explicit_solution(
                 **kwargs,
             )
         assert virtual is None
+        assert set(scene.points3D) == set(colors_before)
+        for key, point in scene.points3D.items():
+            np.testing.assert_array_equal(point.color, colors_before[key])
         assert report["ending_loss"] < report["initial_loss"] * 0.01
         assert report["num_observations_real"] == 320
         assert report["num_observations_virtual"] == 0
