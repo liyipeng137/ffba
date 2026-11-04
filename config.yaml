@@ -146,6 +146,41 @@ depth_postprocess:
     model: robbyant/lingbot-depth-pretrain-vitl-14-v0.5
     use_fp16: true
     enable_depth_mask: true
+global_depth:
+  # Manual scripts/generate_global_depth.py only; run.py never invokes it automatically.
+  checkpoint: yyfz233/Pi3X # Existing offline HF cache, local directory, or checkpoint file; no automatic download.
+  block_size: 64
+  context: 16
+  long_side: 504 # Pi3X input long side, a multiple of 14; preserves the full image.
+  seed: 42
+  quality:
+    max_drop_ratio: 0.05 # Combined budget for empty maps and evidence-backed gross offsets; warnings retain the full image.
+    gross_rel_threshold: 0.20
+    gross_bad_ratio: 0.60
+    min_gross_coverage: 0.50
+    min_anchors: 50
+    grid_size: 8
+    min_grid_coverage: 0.125
+    max_median_rel: 0.03
+    max_p90_rel: 0.10
+    sample_long_side: 160
+    neighbors: 6
+    min_support_views: 2
+    min_valid_ratio: 0.25
+    min_evaluated_ratio: 0.10
+    rel_threshold: 0.05
+    pixel_threshold: 2.0 # Pixels on the Pi3X inference grid, not the original full-resolution image.
+    min_overlap_pixels: 16
+    max_inconsistent_ratio: 0.5
+  repair:
+    enabled: false # Opt in to LingBot using depth_postprocess.lingbot.*; disabled needs no LingBot runtime/weights.
+  tsdf:
+    enabled: true # Optional mesh evaluation artifact; never replaces the corrected depth or trims its valid pixels.
+    voxel_length: 0.02
+    sdf_trunc: 0.06
+    depth_min: 0.05 # Diagnostic/fusion range in BA scene units; main NPY keeps all finite positive depths.
+    depth_max: 20.0
+    min_valid_pixels: 1000
 bae:
   matrix_free_normal: false # Shared by pinhole/dual-fisheye: avoid materializing J^T J; retain observations and FP64.
   max_iterations: 20

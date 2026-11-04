@@ -1,7 +1,9 @@
 # FeedForwardWithBA
 
 使用 Pi3X 前馈重建或已有相机初值，结合 SIFT、VGGSfM / LoMa 和 BAE，生成 COLMAP 稀疏重建。
-正式入口是 [run.py](run.py)，算法与执行参数统一在 [config.yaml](config.yaml)。
+稀疏重建入口是 [run.py](run.py)，算法与执行参数统一在 [config.yaml](config.yaml)。
+已有最终 BA 模型时，可手动运行 [generate_global_depth.py](scripts/generate_global_depth.py)
+生成 Pi3X 全局 depth、有效 mask 和可选 TSDF mesh；该流程不由 `run.py` 自动调用。
 
 ## 运行方式
 
@@ -207,6 +209,53 @@ python scripts/tsdf_colmap.py --colmap /run/refined_gluemap_aba \
 此前未加入融合准入的真实 KiriEngine 普通图片抽样验证覆盖67张输入、58张注册图片，包含4帧自然检出的错层帧，
 已完整运行 TSDF、回投和真实 LingBot。整体稀疏锚点一致性改善，但存在未标记帧的残余误差及
 部分修复帧的尾部退化；后处理默认关闭。配置、指标和证据路径见[验证记录](docs/pinhole_depth_postprocess_2026-10-20.md)。
+
+### 手动生成最终 BA 相机下的全局 depth
+
+已有 FFBA 输出时，直接使用最终 `refined_gluemap_aba/` 和对应 `images/`：
+
+```bash
+python scripts/generate_global_depth.py \
+  --ffba_output /path/to/ffba_run \
+  --output /path/to/new_global_depth_run
+```
+
+也可显式指定 `--refined /path/to/final_colmap --image /path/to/working_rgb`。
+算法参数使用根配置的 `global_depth`，通过 `--config` 提供局部 YAML 覆盖；
+`runtime.device` 控制设备。默认 Pi3X 使用已有本地 Hugging Face 缓存，或通过
+`global_depth.checkpoint` 指定本地权重；此入口不会自动下载 Pi3X。
+
+流程为共视区域分块 → 输入固定 BA pose/K 的 Pi3X 前馈 → 块尺度统一 → 逐帧稀疏锚点校正 →
+诊断与明显大范围偏移检查 → 可选 TSDF 评估 → 导出校正后的整图 depth。
+默认块预算64视图、context 参数16、推理长边504。输入 BA pose/K、RGB 和稀疏点保持不变。
+无证据、低覆盖、少量边缘不一致或较差P90记录为 warning，保留该帧和全部有限正 depth。
+仅没有任何有限正depth的空图或证据充分的大范围偏移才排除，两类合计默认最多占5%的注册帧；超预算报错并保留诊断。
+像素往返阈值 `pixel_threshold: 2.0` 使用前馈网格像素，由实际 `long_side` 换算。
+
+`global_depth.repair.enabled` 默认 `false`，不校验或加载 LingBot 依赖与权重。
+手动开启时复用 `depth_postprocess.lingbot.*`，修复结果仍按大范围偏移规则检查。
+尺度校正参数复用 `depth_postprocess`，正常前馈入口要求 `mode: scalar`，`--from_corrected` 不再校正也不受该模式约束；
+全局流程的深度范围和融合参数使用 `global_depth.tsdf.*`。
+
+主交付是精校正的 Pi3X 整图 depth，或可选修复后的候选 depth。
+主输出位于 `<output>/global_depth/`：`depth_npy/` 是 float32 camera-Z，`valid_mask/` 中255为有效、0为无效；
+另有兼容的 `depth_u16/` 和预览 `depth_vis/`。读取时应同时核对最终保留／排除名单和 mask。
+仅非有限／非正 depth 置0，主 NPY 不按诊断或TSDF深度范围截断。
+`global_depth.tsdf.enabled` 默认 `true`，mesh用于观察分层和形状，不回投替换主 depth；可设为 `false`。
+TSDF 默认 voxel=0.02、trunc=0.06、depth 范围0.05–20，全部采用 BA 场景单位；Open3D仅在TSDF或repair开启时需要。
+
+已有精校正 NPY 可在新目录中直接复用，跳过 Pi3X 推理、块标定与再次尺度校正，也不需要 Pi3X 权重：
+
+```bash
+python scripts/generate_global_depth.py \
+  --ffba_output /workspace/tmp/ffba/245_img_data_lite \
+  --from_corrected /workspace/tmp/ffba/245_img_data_lite_global_depth/stages/correct/depth_scaled \
+  --output /workspace/tmp/ffba/245_img_data_lite_global_depth_relaxed
+```
+
+源目录按只读输入处理，重新生成诊断、可选mesh和三格式输出；原失败目录及其标记保持不变。
+mesh 是否分层、形状是否完整仍需实际检查。完整配置、分阶段命令和输出约定见
+[全局 depth 手动流程](docs/global_depth.md)。
 
 ### 独立 MoGe-3 depth 与 TSDF 实验
 
