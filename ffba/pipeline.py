@@ -128,7 +128,7 @@ def run_pipeline(args):
     ).get("zero_observation_frame_filter", {}).get("num_dropped", 0)
     pipeline_summary = {
         "feedforward_model": None if prior_pose_mode else getattr(args, "feedforward_model", PIPELINE_MODEL),
-        "initialization": state.source_metadata,
+        "initialization": getattr(state, "source_metadata", None),
         "input_order": args.input_order,
         "mode": args.mode,
         "group_resolution": refine_result.stats.get("group_resolution"),

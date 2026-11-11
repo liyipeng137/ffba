@@ -9,13 +9,12 @@ import sys
 import time
 
 import numpy as np
-from PIL import Image, ImageOps
 import torch
-import torch.nn.functional as F
 
 from ffba.initialization.images import (
     build_two_resolution_image_tensors,
     load_image_tensors_from_dir,
+    scale_intrinsics_with_pyramid_records,
 )
 from ffba.initialization.retrieval import get_sim_matrix
 from ffba.types import Merg3rCoarseState
@@ -100,60 +99,49 @@ def _implementation_identity():
             "files": relative_names}
 
 
-def load_solv3r_images(image_names, long_side):
-    """Use the FFBA-selected order and SOLV3R's full-image resize/pixel convention."""
-    tensors, source_sizes = [], []
-    size = None
-    for name in image_names:
-        with Image.open(name) as raw:
-            image = ImageOps.exif_transpose(raw).convert("RGB")
-            width, height = image.size
-            scale = long_side / max(width, height)
-            current = (max(14, round(height * scale / 14) * 14),
-                       max(14, round(width * scale / 14) * 14))
-            if size is None:
-                size = current
-            elif current != size:
-                raise ValueError(f"SOLV3R images must have a common resized shape: {size} versus {current} ({name})")
-            tensor = torch.from_numpy(np.array(image)).permute(2, 0, 1).float() / 255
-        tensors.append(F.interpolate(tensor[None], size=size, mode="bilinear",
-                                     align_corners=False, antialias=True).clamp(0, 1))
-        source_sizes.append((width, height))
-    if not tensors:
-        raise ValueError("No images selected for SOLV3R initialization")
-    return torch.cat(tensors), source_sizes
-
-
-def map_solv3r_intrinsics_to_work(intrinsics, model_size_hw, source_sizes_wh, records=None):
-    """Map continuous pixel-center K through full-source resize and the existing work-image crop."""
+def map_solv3r_intrinsics_to_work(intrinsics, low_size_hw, records=None):
+    """Scale K between the paired, already-cropped low/high grids; never crop it again."""
     intrinsics = np.asarray(intrinsics, dtype=np.float64)
-    if intrinsics.shape != (len(source_sizes_wh), 3, 3):
-        raise ValueError("SOLV3R intrinsics must have shape (N,3,3) matching the selected images")
+    if intrinsics.ndim != 3 or intrinsics.shape[1:] != (3, 3):
+        raise ValueError("SOLV3R intrinsics must have shape (N,3,3)")
     if not np.isfinite(intrinsics).all() or np.any(intrinsics[:, (0, 1), (0, 1)] <= 0):
         raise ValueError("SOLV3R intrinsics must be finite with positive focal lengths")
-    if records is not None and len(records) != len(source_sizes_wh):
+    if records is not None and len(records) != len(intrinsics):
         raise ValueError("Work-image records must match the selected SOLV3R images")
-    height, width = model_size_hw
-    result, mapping = [], []
-    for index, (source_width, source_height) in enumerate(source_sizes_wh):
-        model_to_source = np.diag([source_width / width, source_height / height, 1.0])
+    height, width = low_size_hw
+    result = (intrinsics.astype(np.float32, copy=True) if records is None
+              else scale_intrinsics_with_pyramid_records(intrinsics, records))
+    mapping = []
+    for index, intrinsic in enumerate(intrinsics):
+        source_width, source_height = width, height
+        model_to_source = np.eye(3)
         source_to_work = np.eye(3)
+        model_to_work = np.eye(3)
+        crop_info = {}
         if records is not None:
             record = records[index]
-            if tuple(record.source_size_wh) != (source_width, source_height):
-                raise ValueError(f"Source image size changed while preparing {record.relative_path}")
+            if tuple(record.low_size_wh) != (width, height):
+                raise ValueError(f"Low image size does not match the pyramid record: {record.relative_path}")
+            source_width, source_height = record.source_size_wh
+            low_base_width, low_base_height = record.low_base_size_wh
+            low_left, low_top, _, _ = record.low_crop_box
+            source_scale_x, source_scale_y = source_width / low_base_width, source_height / low_base_height
+            model_to_source = np.array([[source_scale_x, 0, low_left * source_scale_x],
+                                        [0, source_scale_y, low_top * source_scale_y], [0, 0, 1]])
             work_base_width, work_base_height = record.high_base_size_wh
             left, top, _, _ = record.high_crop_box
             source_to_work = np.array([[work_base_width / source_width, 0, -left],
                                        [0, work_base_height / source_height, -top], [0, 0, 1]])
-        source_K = model_to_source @ intrinsics[index]
-        work_K = source_to_work @ source_K
-        result.append(work_K)
+            model_to_work = np.diag([*record.low_to_high_scale_xy, 1.0])
+            crop_info = {"low_base_size_wh": list(record.low_base_size_wh),
+                         "low_crop_box": list(record.low_crop_box), "high_crop_box": list(record.high_crop_box)}
+        source_K = model_to_source @ intrinsic
         mapping.append({"source_size_wh": [source_width, source_height],
+                        "low_size_wh": [width, height], "model_to_work": model_to_work.tolist(),
                         "model_to_source": model_to_source.tolist(),
                         "source_to_work": source_to_work.tolist(),
-                        "intrinsic_source": source_K.tolist(), "intrinsic_work": work_K.tolist()})
-    return np.asarray(result, dtype=np.float32), mapping
+                        "intrinsic_source": source_K.tolist(), "intrinsic_work": result[index].tolist(), **crop_info})
+    return result, mapping
 
 
 def _write_dense_diagnostics(folder, prediction, image_names):
@@ -189,12 +177,12 @@ def run_solv3r_initial_stage(args, output_dir):
     manifest = {"status": "running", "model": "solv3r", "checkpoint": checkpoint_info,
                 "implementation": implementation,
                 "source_root": str(SOLV3R_PACKAGE_ROOT.resolve()), "calls": args.solv3r_calls,
-                "long_side": args.solv3r_long_side, "mode": "offline_all_views",
+                "input_grid": "ffba_low", "mode": "offline_all_views",
                 "diagnostic_only": True, "downstream_depth_enabled": False,
-                "depth_grid": "full_image_model_grid", "depth_modified": False,
+                "depth_grid": "ffba_low", "depth_modified": False,
                 "confidence_semantics": "raw SOLV3R exp(logit)+1; not a probability",
                 "pose_convention": "OpenCV camera-to-world; FFBA extrinsic is its inverse",
-                "pixel_convention": "continuous pixel centers; resize scales then work crop subtracts offsets"}
+                "pixel_convention": "continuous pixel centers; paired low/high grids share the same crop; K scales only"}
     model = context = state_tokens = prediction = inference_images = None
     try:
         if args.image_pyramid:
@@ -208,14 +196,19 @@ def run_solv3r_initial_stage(args, output_dir):
             retrieval_images, high_images = pyramid.low_images, pyramid.high_images
             image_names, records = list(pyramid.image_names), pyramid.records
             image_metadata = {"enabled": True, "manifest_path": str(pyramid.manifest_path),
-                              "materialization": "memory", "low_grid_role": "dino_retrieval_only"}
+                              "materialization": "memory", "low_grid_role": "dino_retrieval_and_solv3r"}
         else:
             high_images, image_names = load_image_tensors_from_dir(
                 args.dataset, device="cpu", subsample=args.subsample, num_images=args.num_images,
                 recursive=args.multi_dirs,
             )
             retrieval_images, records = high_images, None
-            image_metadata = {"enabled": False, "reason": "original_resolution_work_images"}
+            image_metadata = {"enabled": False, "reason": "original_resolution_work_images",
+                              "low_grid_role": "dino_retrieval_and_solv3r"}
+        inference_images = retrieval_images
+        model_size_hw = tuple(int(v) for v in inference_images.shape[-2:])
+        if any(size < 14 or size % 14 for size in model_size_hw):
+            raise ValueError(f"SOLV3R requires low image dimensions divisible by 14, got {model_size_hw}")
         image_metadata["retrieval_size_hw"] = list(retrieval_images.shape[-2:])
         retrieval = get_sim_matrix(retrieval_images, alpha=args.alpha, device=args.device)
         retrieval = retrieval.detach().cpu().numpy().astype(np.float32, copy=False)
@@ -226,8 +219,6 @@ def run_solv3r_initial_stage(args, output_dir):
         if args.device.startswith("cuda"):
             torch.cuda.empty_cache()
 
-        inference_images, source_sizes = load_solv3r_images(image_names, args.solv3r_long_side)
-        model_size_hw = tuple(int(v) for v in inference_images.shape[-2:])
         high_size_hw = tuple(int(v) for v in high_images.shape[-2:])
         relative_names = [Path(name).relative_to(Path(args.dataset)).as_posix() for name in image_names]
         manifest.update(image_names=relative_names, model_size_hw=list(model_size_hw), work_size_hw=list(high_size_hw))
@@ -235,6 +226,7 @@ def run_solv3r_initial_stage(args, output_dir):
         print(f"[SOLV3R] Offline initialization: {len(image_names)} views, {model_size_hw}, {args.solv3r_calls} calls", flush=True)
         model = model_class.from_pretrained(str(checkpoint), device=args.device)
         context = model.encode(inference_images)
+        inference_images = None
         state_tokens = model.solve(context, calls=args.solv3r_calls)
         prediction = model.decode(state_tokens, context)
         c2w, model_intrinsics, camera_info = recover_cameras(prediction, shared_intrinsics=True)
@@ -243,7 +235,7 @@ def run_solv3r_initial_stage(args, output_dir):
         if c2w.shape != (len(image_names), 4, 4) or not np.isfinite(c2w).all():
             raise ValueError("SOLV3R must return one finite camera-to-world transform per selected image")
         intrinsic_high, geometry_mapping = map_solv3r_intrinsics_to_work(
-            model_intrinsics, model_size_hw, source_sizes, records,
+            model_intrinsics, model_size_hw, records,
         )
         extrinsic = np.linalg.inv(c2w.astype(np.float64))[:, :3].astype(np.float32)
         frame_mapping = _write_dense_diagnostics(folder, prediction, relative_names)
@@ -267,7 +259,7 @@ def run_solv3r_initial_stage(args, output_dir):
     pairs = build_pose_pairs(len(image_names), extrinsic, args.pair_k_pose, args.pair_pose_rotation_threshold)
     graph_stats = summarize_pair_graph(pairs, len(image_names))
     ids = np.arange(len(image_names), dtype=np.int64)
-    image_metadata.update(feedforward_grid_independent=True, feedforward_size_hw=list(model_size_hw))
+    image_metadata.update(feedforward_grid_independent=False, feedforward_size_hw=list(model_size_hw))
     state = Merg3rCoarseState(
         high_images=high_images, low_image_names=image_names, high_image_names=list(image_names),
         low_image_size_hw=model_size_hw, high_image_size_hw=high_size_hw,
@@ -280,6 +272,7 @@ def run_solv3r_initial_stage(args, output_dir):
                          "implementation": implementation,
                          "diagnostic_manifest": str(folder / "manifest.json"), "diagnostic_only_depth": True,
                          "downstream_depth_enabled": False,
+                         "input_grid": "ffba_low", "diagnostic_depth_grid": "ffba_low",
                          "model_size_hw": list(model_size_hw), "camera_metadata": camera_info},
     )
     return state, {"seconds": time.time() - started}

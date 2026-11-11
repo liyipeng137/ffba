@@ -7,7 +7,9 @@
 FeedForwardWithBA（FFBA）将 Pi3X 前馈预测或已有相机初值，与 SIFT、VGGSfM／LoMa 和 BAE 结合，输出 COLMAP 稀疏模型。支持普通 pinhole 图片和双鱼眼输入；普通图片可选运行 BA 后 depth 校正与修复。已完成的 pinhole 模型另有手动 Pi3X 全局 depth 入口，不会由重建流程自动调用。
 
 普通图片的 `initialization.feedforward.model` 可选择 `pi3x / vggt_omega / solv3r`，默认 Pi3X。
-SOLV3R 使用全图 Offline、默认64次更新和长边504、ray-fitting pose及共享内参；首版仅接 pose/K。
+SOLV3R 使用全图 Offline、默认64次更新，直接复用FFBA low，使用ray-fitting pose及共享内参；首版仅接 pose/K。
+SOLV3R没有独立预处理或long_side配置；输入由stage1_downscale_n/stage1_multiple控制，multiple须为14的倍数。
+low/high已裁切到相同视场，K仅按low→high比例映射，不能再重复扣crop偏移。
 原始 depth/confidence 仅保存在 `solv3r_initialization/` 供诊断，不进入 `state.raw_depth`、
 projected-overlap 或 BA 后 depth 后处理。standard 的分组回退必须明确记录。
 
@@ -49,7 +51,7 @@ python -u run.py \
 | `ffba/config.py`、`config.yaml`、`configs/` | 配置加载、schema、校验、默认值和局部覆盖 |
 | `ffba/pipeline.py` | 普通图片流程调度 |
 | `ffba/initialization/`、`ffba/types.py` | 图片与 DINO、Pi3X／pose 导入、子集划分、Sim3 对齐、Stage A 状态 |
-| `ffba/initialization/solv3r.py`、`feedforward/solv3r/` | SOLV3R全图初始化适配、独立整图网格映射、诊断导出及固定版本推理源码 |
+| `ffba/initialization/solv3r.py`、`feedforward/solv3r/` | SOLV3R全图初始化适配、复用low及low→high K映射、low网格诊断导出及固定版本推理源码 |
 | `ffba/matching/` | SIFT、候选对与分组、VGGSfM、LoMa、观测合并 |
 | `ffba/refinement.py`、`ffba/refinement_config.py` | Stage B 编排及后端配置适配 |
 | `ffba/reconstruction/` | 数据库、三角化、SelectTrack、过滤、BAE 和 matrix-free 求解适配 |

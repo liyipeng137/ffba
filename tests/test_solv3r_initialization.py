@@ -15,30 +15,34 @@ from ffba.initialization import solv3r as adapter
 from ffba.initialization.images import ImagePyramidRecord
 
 
-def test_intrinsics_follow_full_image_resize_and_work_crop():
-    K = np.array([[[394.33, 0, 189], [0, 394.33, 252], [0, 0, 1]]], np.float32)
+def test_intrinsics_scale_paired_low_to_high_without_a_second_crop():
+    K = np.array([[[375, 0, 175], [0, 375, 238], [0, 0, 1]]], np.float32)
     record = ImagePyramidRecord(
         source_path="frame.jpg", relative_path="frame.jpg", low_path=None, high_path=None,
         source_size_wh=(1440, 1920), low_base_size_wh=(360, 480), low_size_wh=(350, 476),
         low_crop_box=(5, 2, 355, 478), high_base_size_wh=(1440, 1920), high_size_wh=(1400, 1904),
         high_crop_box=(20, 8, 1420, 1912), low_to_high_scale_xy=(4, 4),
     )
-    mapped, audit = adapter.map_solv3r_intrinsics_to_work(K, (504, 378), [(1440, 1920)], [record])
-    np.testing.assert_allclose(mapped[0], [[394.33 * 1440 / 378, 0, 700],
-                                         [0, 394.33 * 1920 / 504, 952], [0, 0, 1]], rtol=1e-6)
+    mapped, audit = adapter.map_solv3r_intrinsics_to_work(K, (476, 350), [record])
+    np.testing.assert_allclose(mapped[0], [[1500, 0, 700], [0, 1500, 952], [0, 0, 1]])
     assert audit[0]["source_to_work"] == [[1, 0, -20], [0, 1, -8], [0, 0, 1]]
-    # A point projected in the model grid follows exactly the recorded affine chain.
+    assert audit[0]["model_to_source"] == [[4, 0, 20], [0, 4, 8], [0, 0, 1]]
+    assert audit[0]["model_to_work"] == [[4, 0, 0], [0, 4, 0], [0, 0, 1]]
+    np.testing.assert_allclose(audit[0]["intrinsic_source"], [[1500, 0, 720], [0, 1500, 960], [0, 0, 1]])
     pixel = K[0] @ np.array([0.2, -0.1, 1.0])
     expected = np.array(audit[0]["source_to_work"]) @ np.array(audit[0]["model_to_source"]) @ pixel
     np.testing.assert_allclose(mapped[0] @ np.array([0.2, -0.1, 1.0]), expected, rtol=1e-6)
+    with pytest.raises(ValueError, match="Low image size"):
+        adapter.map_solv3r_intrinsics_to_work(K, (504, 378), [record])
 
 
 def test_intrinsics_uncropped_work_grid_and_mismatched_records():
     K = np.array([[[100, 0, 21], [0, 100, 28], [0, 0, 1]]], np.float32)
-    mapped, _ = adapter.map_solv3r_intrinsics_to_work(K, (56, 42), [(120, 160)])
-    np.testing.assert_allclose(mapped[0], [[100 / .35, 0, 60], [0, 100 / .35, 80], [0, 0, 1]])
+    mapped, audit = adapter.map_solv3r_intrinsics_to_work(K, (56, 42))
+    np.testing.assert_array_equal(mapped, K)
+    np.testing.assert_array_equal(audit[0]["model_to_work"], np.eye(3))
     with pytest.raises(ValueError, match="records"):
-        adapter.map_solv3r_intrinsics_to_work(K, (56, 42), [(120, 160)], [])
+        adapter.map_solv3r_intrinsics_to_work(K, (56, 42), [])
 
 
 def test_odd_source_and_nondefault_work_scale_keep_asymmetric_crop_offset():
@@ -48,11 +52,14 @@ def test_odd_source_and_nondefault_work_scale_keep_asymmetric_crop_offset():
         low_crop_box=(5, 4, 19, 32), high_base_size_wh=(50, 74), high_size_wh=(28, 56),
         high_crop_box=(10, 8, 38, 64), low_to_high_scale_xy=(2, 2),
     )
-    K = np.array([[[80, 0, 21], [0, 80, 35], [0, 0, 1]]], np.float32)
-    mapped, _ = adapter.map_solv3r_intrinsics_to_work(K, (70, 42), [(101, 151)], [record])
-    np.testing.assert_allclose(mapped[0], [[80 * 50 / 42, 0, 15], [0, 80 * 74 / 70, 29], [0, 0, 1]], rtol=1e-6)
-    # The existing asymmetric crop need not put the principal point at the work-image center.
-    assert mapped[0, 0, 2] != 28 / 2 and mapped[0, 1, 2] != 56 / 2
+    K = np.array([[[80, 0, 7], [0, 80, 14], [0, 0, 1]]], np.float32)
+    mapped, audit = adapter.map_solv3r_intrinsics_to_work(K, (28, 14), [record])
+    np.testing.assert_allclose(mapped[0], [[160, 0, 14], [0, 160, 28], [0, 0, 1]])
+    # Undo the already-applied low crop for source diagnostics, but not for the paired high grid.
+    np.testing.assert_allclose(np.array(audit[0]["intrinsic_source"])[:2, 2],
+                               [(7 + 5) * 101 / 25, (14 + 4) * 151 / 37])
+    chain = np.array(audit[0]["source_to_work"]) @ np.array(audit[0]["model_to_source"])
+    np.testing.assert_allclose(chain @ K[0], mapped[0])
 
 
 def test_exif_orientation_matches_work_pyramid_geometry(tmp_path):
@@ -63,26 +70,11 @@ def test_exif_orientation_matches_work_pyramid_geometry(tmp_path):
     path.parent.mkdir()
     image.save(path, exif=exif)
     pyramid = adapter.build_two_resolution_image_tensors(path.parent, tmp_path / "pyramid", num_workers=1)
-    loaded, source_sizes = adapter.load_solv3r_images(pyramid.image_names, 56)
-    assert loaded.shape == (1, 3, 42, 56)
-    assert source_sizes == [(160, 120)]
+    assert pyramid.low_images.shape == (1, 3, 28, 28)
     assert pyramid.records[0].source_size_wh == (160, 120)
-    K = np.array([[[100, 0, 28], [0, 100, 21], [0, 0, 1]]], np.float32)
-    mapped, _ = adapter.map_solv3r_intrinsics_to_work(K, (42, 56), source_sizes, pyramid.records)
+    K = np.array([[[100, 0, 14], [0, 100, 14], [0, 0, 1]]], np.float32)
+    mapped, _ = adapter.map_solv3r_intrinsics_to_work(K, (28, 28), pyramid.records)
     np.testing.assert_allclose(mapped[0, :2, 2], [56, 56])
-
-
-def test_loader_preserves_caller_order_and_full_image_grid(tmp_path):
-    paths = []
-    for name, color in [("frame_2.png", (255, 0, 0)), ("frame_10.png", (0, 0, 255))]:
-        path = tmp_path / name
-        Image.new("RGB", (120, 160), color).save(path)
-        paths.append(str(path))
-    images, sizes = adapter.load_solv3r_images(paths, 56)
-    assert images.shape == (2, 3, 56, 42)
-    assert sizes == [(120, 160), (120, 160)]
-    torch.testing.assert_close(images[0, :, 0, 0], torch.tensor([1., 0., 0.]))
-    torch.testing.assert_close(images[1, :, 0, 0], torch.tensor([0., 0., 1.]))
 
 
 def test_checkpoint_resolution_is_local_or_offline_only(tmp_path, monkeypatch):
@@ -139,7 +131,7 @@ def _stage_args(tmp_path):
         dataset=str(images), image_pyramid=True, stage1_downscale_n=4, stage1_multiple=14,
         stage2_scale_factor=0, multi_dirs=True, image_pyramid_workers=1, subsample=1, num_images=-1,
         device="cpu", alpha=.7, feedforward_model="solv3r", solv3r_checkpoint=str(checkpoint),
-        solv3r_calls=64, solv3r_long_side=56, pair_k_pose=2, pair_pose_rotation_threshold=30,
+        solv3r_calls=64, pair_k_pose=2, pair_pose_rotation_threshold=30,
         input_order="ordered", prior_transforms_json=None, vggsfm_group_strategy="projected_overlap",
     )
 
@@ -156,6 +148,7 @@ def _mock_inference(monkeypatch, events, *, fail_cameras=False):
             events["model_ref"] = weakref.ref(model)
             return model
         def encode(self, images):
+            events["inference_storage"] = images.data_ptr()
             events["inference_shape"] = tuple(images.shape)
             events["inference_colors"] = images[:, 0, 0, 0].tolist()
             context = Context()
@@ -181,12 +174,29 @@ def _mock_inference(monkeypatch, events, *, fail_cameras=False):
         K = torch.tensor([[100., 0., w / 2], [0., 100., h / 2], [0., 0., 1.]]).repeat(n, 1, 1)
         return poses, K, {"shared_intrinsics": True, "focal_pixels": 100.}
     def dino(images, *, alpha, device):
+        events["retrieval_storage"] = images.data_ptr()
         events["retrieval_shape"] = tuple(images.shape)
         events["retrieval_colors"] = images[:, 0, 0, 0].tolist()
         return torch.eye(len(images))
     monkeypatch.setattr(adapter, "_load_solv3r_api", lambda: (Model, recover))
     monkeypatch.setattr(adapter, "_checkpoint_identity", lambda p: {"path": str(p), "sha256": "mock"})
     monkeypatch.setattr(adapter, "get_sim_matrix", dino)
+
+
+def test_stage_reuses_low_tensor_without_reopening_images(tmp_path, monkeypatch):
+    args = _stage_args(tmp_path)
+    events = {}
+    _mock_inference(monkeypatch, events)
+    opened = []
+    original_open = Image.open
+    def open_image(path, *args, **kwargs):
+        opened.append(str(path))
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(Image, "open", open_image)
+    state, _ = adapter.run_solv3r_initial_stage(args, tmp_path / "output")
+    assert events["inference_shape"] == events["retrieval_shape"]
+    assert events["inference_storage"] == events["retrieval_storage"]
+    assert opened == state.low_image_names
 
 
 def test_stage_keeps_work_images_order_and_diagnostics_out_of_backend(tmp_path, monkeypatch):
@@ -201,27 +211,32 @@ def test_stage_keeps_work_images_order_and_diagnostics_out_of_backend(tmp_path, 
     assert events["calls"] == 64
     assert events["checkpoint"] == str(Path(args.solv3r_checkpoint).resolve())
     assert events["retrieval_shape"] == (3, 3, 28, 28)
-    assert events["inference_shape"] == (3, 3, 56, 42)
+    assert events["inference_shape"] == (3, 3, 28, 28)
     assert state.high_images.shape == (3, 3, 112, 112)
     np.testing.assert_allclose(events["retrieval_colors"], events["inference_colors"], atol=1e-6)
-    assert state.low_image_size_hw == (56, 42) and state.high_image_size_hw == (112, 112)
+    assert state.low_image_size_hw == (28, 28) and state.high_image_size_hw == (112, 112)
     assert state.raw_depth is None and state.raw_depth_conf is None
     assert set(state.final_predictions) == {"extrinsic", "intrinsic", "image_ids"}
     np.testing.assert_array_equal(state.image_ids, [0, 1, 2])
     np.testing.assert_allclose(state.extrinsic[:, 0, 3], [0, -1, -2])
-    np.testing.assert_allclose(state.intrinsic_high[:, 0, 0], 100 / .35, rtol=1e-6)
+    np.testing.assert_allclose(state.intrinsic_high[:, 0, 0], 400)
     np.testing.assert_allclose(state.intrinsic_high[:, :2, 2], [[56, 56]] * 3)
     folder = output / "solv3r_initialization"
     manifest = json.loads((folder / "manifest.json").read_text())
     names = ["nested/frame_10.jpg", "nested/frame_10.png", "nested/frame_2.png"]
     assert manifest["image_names"] == names
     assert manifest["diagnostic_only"] and not manifest["downstream_depth_enabled"]
+    assert manifest["input_grid"] == manifest["depth_grid"] == "ffba_low"
+    assert "long_side" not in manifest
+    assert manifest["model_size_hw"] == [28, 28]
+    assert state.image_pyramid["retrieval_size_hw"] == [28, 28]
+    assert not state.image_pyramid["feedforward_grid_independent"]
     assert manifest["implementation"]["vendor_revision"] == adapter.SOLV3R_VENDOR_REVISION
     assert len(manifest["implementation"]["sha256"]) == 64
     for name in names:
         saved = np.load(folder / "depth_npy" / (name + ".npy"))
         confidence = np.load(folder / "confidence_npy" / (name + ".npy"))
-        assert saved.shape == (56, 42) and saved.dtype == np.float32 and np.all(saved == 2)
+        assert saved.shape == (28, 28) and saved.dtype == np.float32 and np.all(saved == 2)
         assert confidence.dtype == np.float32 and np.all(confidence == 123)
     json.dumps(state.source_metadata)
     stage.write_stage_a_summary(output, args, state, timing)
@@ -232,6 +247,29 @@ def test_stage_keeps_work_images_order_and_diagnostics_out_of_backend(tmp_path, 
     gc.collect()
     for key in ["model_ref", "context_ref", "tokens_ref", "depth_ref"]:
         assert events[key]() is None
+
+
+def test_unaligned_input_fails_before_retrieval_or_model_creation(tmp_path, monkeypatch):
+    args = _stage_args(tmp_path)
+    args.image_pyramid = False
+    events = {}
+    _mock_inference(monkeypatch, events)
+    with pytest.raises(ValueError, match="dimensions divisible by 14"):
+        adapter.run_solv3r_initial_stage(args, tmp_path / "output")
+    assert "retrieval_shape" not in events and "checkpoint" not in events
+
+
+def test_direct_aligned_input_reuses_same_tensor_and_identity_K(tmp_path, monkeypatch):
+    args = _stage_args(tmp_path)
+    args.image_pyramid = False
+    for path in Path(args.dataset).rglob("*.*"):
+        Image.new("RGB", (42, 56), (80, 0, 0)).save(path)
+    events = {}
+    _mock_inference(monkeypatch, events)
+    state, _ = adapter.run_solv3r_initial_stage(args, tmp_path / "output")
+    assert events["retrieval_storage"] == events["inference_storage"]
+    assert state.low_image_size_hw == state.high_image_size_hw == (56, 42)
+    np.testing.assert_array_equal(state.intrinsic_low, state.intrinsic_high)
 
 
 def test_bad_checkpoint_fails_before_retrieval_or_model_creation(tmp_path, monkeypatch):

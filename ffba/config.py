@@ -170,8 +170,8 @@ def validate(config):
             raise ValueError(f"{name} must be positive")
     if values["solv3r_calls"] <= 0:
         raise ValueError("initialization.feedforward.solv3r.calls must be positive")
-    if values["solv3r_long_side"] < 14 or values["solv3r_long_side"] % 14:
-        raise ValueError("initialization.feedforward.solv3r.long_side must be a positive multiple of 14")
+    if values["feedforward_model"] == "solv3r" and values["stage1_multiple"] % 14:
+        raise ValueError("initialization.feedforward.model=solv3r requires input.stage1_multiple divisible by 14")
     if not values["solv3r_checkpoint"].strip():
         raise ValueError("initialization.feedforward.solv3r.checkpoint must name an offline cached model or local checkpoint")
     if values["feedforward_model"] == "vggt_omega" and values["stage1_multiple"] != 16:
@@ -491,7 +491,6 @@ FIELD_MAP = {
     "initialization.feedforward.splitting_type": "splitting_type",
     "initialization.feedforward.solv3r.checkpoint": "solv3r_checkpoint",
     "initialization.feedforward.solv3r.calls": "solv3r_calls",
-    "initialization.feedforward.solv3r.long_side": "solv3r_long_side",
     "sift.pose_neighbors": "pair_k_pose",
     "sift.pose_rotation_threshold": "pair_pose_rotation_threshold",
     "sift.temporal_window": "sift_temporal_window",
@@ -586,7 +585,6 @@ FIELD_TYPES = {
     "initialization.feedforward.splitting_type": "str",
     "initialization.feedforward.solv3r.checkpoint": "str",
     "initialization.feedforward.solv3r.calls": "int",
-    "initialization.feedforward.solv3r.long_side": "int",
     "sift.pose_neighbors": "int",
     "sift.pose_rotation_threshold": "float",
     "sift.temporal_window": "int",

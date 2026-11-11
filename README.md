@@ -45,10 +45,13 @@ SOLV3R 与 VGGT-Omega 不注入 Pi3X 的 allocator 设置。
 ### SOLV3R 前馈初始化（普通图片）
 
 `initialization.feedforward.model` 支持 `pi3x`、`vggt_omega` 和 `solv3r`，默认仍为 `pi3x`。
-SOLV3R 使用完整选定图片集共同求解，默认64次 solver calls、原图整幅缩放到长边504，
+SOLV3R 使用完整选定图片集共同求解，默认64次 solver calls，直接复用 FFBA 的 low 图片张量，
 不经过 Pi3X 的子集划分或 Sim3 拼接。调用次数是网络隐状态更新次数，不是 BAE 的优化轮数。
 内参由 vendored fork 的原始点图联合拟合：一个共享焦距、`fx=fy`、主点居中；pose 使用 ray fitting。
-原有后端工作图和 DINO 检索保持其 resize/crop 约定，适配层将 K 从 SOLV3R 网格映射到工作图。
+与 DINO 使用同一份 low，后端继续使用配对的 high 工作图；不重复读图、resize或crop。
+输入尺寸统一由 `input.stage1_downscale_n / stage1_multiple` 控制，SOLV3R要求 `stage1_multiple`
+是14的倍数。1440×1920原图在默认配置下得到350×476 low和1400×1904 high（宽×高）。
+low/high已经具有相同的裁切视场，K通过原有low→high比例映射；默认放大4倍，不再扣裁切偏移。
 图片选择、顺序和完整相对名称由 FFBA 统一提供，不重新调用模型包的目录排序。
 
 默认参数来自根 YAML；可参考 `configs/solv3r.yaml`，并用实验配置指定本地权重：
@@ -60,7 +63,6 @@ initialization:
     solv3r:
       checkpoint: /workspace/models/solv3r/solv3r.safetensors
       calls: 64
-      long_side: 504
 ```
 
 ```bash
@@ -69,11 +71,14 @@ python run.py --config /path/to/solv3r_experiment.yaml \
 ```
 
 权重也可以指定已有离线 Hugging Face 缓存中的模型 ID；该适配器不会自动下载 SOLV3R 权重。
+旧实验配置中的 `initialization.feedforward.solv3r.long_side` 已移除，会被未知字段检查拒绝；
+请删除该项，使用公共 low 图片配置。独立手动全局depth的 `global_depth.long_side` 不受影响。
 推理源码固定为已验证 fork 的 `be27d290dce2b51826b26d9a7c50b14e43108d22`，位于
 `feedforward/solv3r/`，来源及许可见该目录的 `VENDORED.md`；不依赖仓库外 `/workspace/solv3r`。
 
 首版仅将 pose/K 交给稀疏重建。网络原始 depth 和 confidence 保存到 `solv3r_initialization/`
-作为诊断，使用模型整图网格和初始场景尺度；它们不填入 `state.raw_depth`，不生成常规
+作为诊断，使用已裁切的low网格和初始场景尺度，manifest记录low/base/crop及low→high映射；
+`state.low_image_size_hw`与DINO实际输入尺寸一致。诊断depth不填入 `state.raw_depth`，不生成常规
 `pred_depth/`，也不参与匹配或 BA 后 depth 修复。`standard` 的默认 `projected_overlap`
 因此明确回退到已有的 `sift_pose_dino`，`lite` 的 LoMa 候选机制不依赖 depth。
 选择 SOLV3R 时启用 `depth_postprocess` 会在模型加载前报错。双鱼眼与独立
@@ -82,6 +87,7 @@ python run.py --config /path/to/solv3r_experiment.yaml \
 SOLV3R 不按参考 pose 丢弃图片，不保证 BAE 修复所有坏初值；没有真实3D观测的图片可能不参与 BA。
 OOM 会明确失败，不自动切分图片或改变分辨率。初始相机与最终 BA 模型需分别检查。
 VGGT-Omega 沿用已有分块适配，选择时需显式设置 `input.stage1_multiple: 16`。
+复用low相对原独立完整图输入的245/529初始pose对照见[验证记录](docs/solv3r_low_input_comparison_2026-11-11.md)。
 
 ### 普通图片的最终点过滤与 depth 后处理
 
