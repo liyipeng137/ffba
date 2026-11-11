@@ -118,6 +118,7 @@ def validate(config):
         "pipeline.input_order": {"ordered", "unordered"},
         "prior.vggsfm.group_strategy": {"projected_overlap", "sift_pose_dino"},
         "prior.loma.feature_cache": {"cpu", "cuda"},
+        "initialization.feedforward.model": {"pi3x", "vggt_omega", "solv3r"},
         "initialization.feedforward.intrinsics_method": {"moge", "lstsq"},
         "initialization.feedforward.splitting_type": {
             "interleave",
@@ -167,6 +168,14 @@ def validate(config):
     for name in positive:
         if values[name] <= 0:
             raise ValueError(f"{name} must be positive")
+    if values["solv3r_calls"] <= 0:
+        raise ValueError("initialization.feedforward.solv3r.calls must be positive")
+    if values["solv3r_long_side"] < 14 or values["solv3r_long_side"] % 14:
+        raise ValueError("initialization.feedforward.solv3r.long_side must be a positive multiple of 14")
+    if not values["solv3r_checkpoint"].strip():
+        raise ValueError("initialization.feedforward.solv3r.checkpoint must name an offline cached model or local checkpoint")
+    if values["feedforward_model"] == "vggt_omega" and values["stage1_multiple"] != 16:
+        raise ValueError("initialization.feedforward.model=vggt_omega requires input.stage1_multiple=16")
     for name in [
         "stage2_scale_factor",
         "sift_temporal_window",
@@ -258,6 +267,8 @@ def validate(config):
     if values["depth_postprocess_enabled"]:
         if values["input_format"] != "pinhole":
             raise ValueError("depth_postprocess.enabled is supported for pinhole input only")
+        if values["feedforward_model"] == "solv3r":
+            raise ValueError("SOLV3R depth is diagnostic-only; depth_postprocess.enabled is not supported")
         if not values["depth_postprocess_lingbot_model"].strip():
             raise ValueError("depth_postprocess.lingbot.model must name a model or local directory")
     if not values["global_depth_checkpoint"].strip():
@@ -298,6 +309,8 @@ def validate(config):
     if values["global_depth_repair_enabled"] and not values["depth_postprocess_lingbot_model"].strip():
         raise ValueError("global_depth.repair.enabled requires depth_postprocess.lingbot.model")
     if values["input_format"] == "dualfisheye":
+        if values["feedforward_model"] != "pi3x":
+            raise ValueError("Dual-fisheye requires initialization.feedforward.model=pi3x")
         if values["dualfish_profile"] == "drone":
             if not values["dualfish_ground_camera"]:
                 raise ValueError("dualfisheye.profile=drone requires explicit ground_camera: camera1 or camera2")
@@ -421,6 +434,7 @@ def save_resolved_config(args, output_dir, *, group_resolution=None, projection_
         "initial_geometry_source": "prior_pose"
         if args.prior_transforms_json
         else "feedforward",
+        "feedforward_model": None if args.prior_transforms_json else args.feedforward_model,
         "effective_temporal_window": args.sift_temporal_window,
         "ba_backend": "bae",
         "ignore_two_view_tracks": True,
@@ -470,10 +484,14 @@ FIELD_MAP = {
     "retrieval.long_side": "prior_dino_long_side",
     "retrieval.batch_size": "prior_dino_batch_size",
     "retrieval.alpha": "alpha",
+    "initialization.feedforward.model": "feedforward_model",
     "initialization.feedforward.intrinsics_method": "pi3x_intrinsics_method",
     "initialization.feedforward.subset_size": "subset_size",
     "initialization.feedforward.overlap": "overlap",
     "initialization.feedforward.splitting_type": "splitting_type",
+    "initialization.feedforward.solv3r.checkpoint": "solv3r_checkpoint",
+    "initialization.feedforward.solv3r.calls": "solv3r_calls",
+    "initialization.feedforward.solv3r.long_side": "solv3r_long_side",
     "sift.pose_neighbors": "pair_k_pose",
     "sift.pose_rotation_threshold": "pair_pose_rotation_threshold",
     "sift.temporal_window": "sift_temporal_window",
@@ -561,10 +579,14 @@ FIELD_TYPES = {
     "retrieval.long_side": "int",
     "retrieval.batch_size": "int",
     "retrieval.alpha": "float",
+    "initialization.feedforward.model": "str",
     "initialization.feedforward.intrinsics_method": "str",
     "initialization.feedforward.subset_size": "int",
     "initialization.feedforward.overlap": "int",
     "initialization.feedforward.splitting_type": "str",
+    "initialization.feedforward.solv3r.checkpoint": "str",
+    "initialization.feedforward.solv3r.calls": "int",
+    "initialization.feedforward.solv3r.long_side": "int",
     "sift.pose_neighbors": "int",
     "sift.pose_rotation_threshold": "float",
     "sift.temporal_window": "int",

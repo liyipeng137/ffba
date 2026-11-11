@@ -6,6 +6,11 @@
 
 FeedForwardWithBA（FFBA）将 Pi3X 前馈预测或已有相机初值，与 SIFT、VGGSfM／LoMa 和 BAE 结合，输出 COLMAP 稀疏模型。支持普通 pinhole 图片和双鱼眼输入；普通图片可选运行 BA 后 depth 校正与修复。已完成的 pinhole 模型另有手动 Pi3X 全局 depth 入口，不会由重建流程自动调用。
 
+普通图片的 `initialization.feedforward.model` 可选择 `pi3x / vggt_omega / solv3r`，默认 Pi3X。
+SOLV3R 使用全图 Offline、默认64次更新和长边504、ray-fitting pose及共享内参；首版仅接 pose/K。
+原始 depth/confidence 仅保存在 `solv3r_initialization/` 供诊断，不进入 `state.raw_depth`、
+projected-overlap 或 BA 后 depth 后处理。standard 的分组回退必须明确记录。
+
 开始任务时先检查 `git status --short --branch`，保留用户已有改动。阅读 [README.md](README.md) 对应章节和 [config.yaml](config.yaml)，再查看本次涉及的模块与测试。当前代码和配置是实现事实；`docs/`、`.ai/plan/`、`.ai/summary/` 和旧交接记录用于理解背景，实验方案不能直接视为已实现功能。
 
 ## 环境与常用命令
@@ -44,6 +49,7 @@ python -u run.py \
 | `ffba/config.py`、`config.yaml`、`configs/` | 配置加载、schema、校验、默认值和局部覆盖 |
 | `ffba/pipeline.py` | 普通图片流程调度 |
 | `ffba/initialization/`、`ffba/types.py` | 图片与 DINO、Pi3X／pose 导入、子集划分、Sim3 对齐、Stage A 状态 |
+| `ffba/initialization/solv3r.py`、`feedforward/solv3r/` | SOLV3R全图初始化适配、独立整图网格映射、诊断导出及固定版本推理源码 |
 | `ffba/matching/` | SIFT、候选对与分组、VGGSfM、LoMa、观测合并 |
 | `ffba/refinement.py`、`ffba/refinement_config.py` | Stage B 编排及后端配置适配 |
 | `ffba/reconstruction/` | 数据库、三角化、SelectTrack、过滤、BAE 和 matrix-free 求解适配 |
@@ -60,6 +66,7 @@ python -u run.py \
 ## 配置修改
 
 - 默认值只来自根 `config.yaml`；`--config experiment.yaml` 可只写需要覆盖的字段。优先级为默认配置 → 实验 YAML → CLI 的 `mode/input_order`。
+- SOLV3R 参数位于 `initialization.feedforward.solv3r`，权重只读取明确本地文件或已有离线缓存；不要改回机器相关的源码路径。原始解码结果与共享 K 反投影点图不是同一几何，不得混称。SOLV3R模型内部编码器不能替代现有DINO检索。
 - `run.py` CLI 仅有 `--config`、`--dataset`、`--output_dir`、`--prior_transforms_json`、`--input_order`、`--mode`。手动全局 depth CLI 仅暴露输入／输出路径、`--config` 和 `--stage`；算法使用 `global_depth`，设备复用 `runtime.device`。不恢复历史散落的算法 CLI 开关。
 - 新增配置时同步 `ffba/config.py` 的 `FIELD_MAP`、`FIELD_TYPES` 和必要校验，再接入相关配置适配（普通 refinement 为 `ffba/refinement_config.py`）及运行模块。补配置传递测试；避免新增独立硬编码默认值。
 - 未知字段、重复键、类型和范围错误应在模型加载前明确报错。`resolved_config.yaml` 是带运行元数据的审计输出，不作为输入覆盖文件。
@@ -80,6 +87,7 @@ python -u run.py \
 - `D = 2 * P90(norm(C - coordinatewise_median(C)))`；距离为到最近注册光心的距离。双鱼眼按物理镜头光心去重，不按十个虚拟视图重复计数。10D是范围启发式，不是异常点真值或米制阈值。
 - 普通图片 `refinement.drop_zero_observation_frames` 默认关闭。开启后每轮 BA／该轮观测清理后永久移除零3D观测的单图 image/frame，再进入下一轮；保留仍有1条观测的帧。最终点过滤后不额外删帧，因此最终仍可能新产生零观测帧。
 - 双鱼眼当前默认 `pinhole_size: 1024`、固定工作 K、十视图绑定 rig；改变投影尺寸、FOV、源标定或外参优化范围会改变重建条件，需明确记录并使用对应测试。
+- SOLV3R仅用于普通图片初始化；双鱼眼要求Pi3X，手动全局depth入口不受该前馈来源选项影响。已有pose输入始终跳过前馈模型。Pi3X allocator默认值不注入其他前馈来源；OOM不得静默触发分块或降分辨率。
 - `person.enabled`、`sky.enabled` 默认关闭；depth 后处理也默认关闭。具体默认值以当前 YAML 为准，修改默认行为时同步 README 和相关验证。
 
 ## Depth 后处理边界

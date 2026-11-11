@@ -1,0 +1,13 @@
+# Pinhole initialization from a complete image collection; remaining defaults
+# come from config.yaml. Set checkpoint to your local .safetensors file or an
+# already cached Hugging Face repository. This adapter never downloads weights.
+initialization:
+  feedforward:
+    model: solv3r
+    solv3r:
+      calls: 64
+      long_side: 504
+
+# Depth is exported for diagnosis only, not consumed by matching or refinement.
+depth_postprocess:
+  enabled: false

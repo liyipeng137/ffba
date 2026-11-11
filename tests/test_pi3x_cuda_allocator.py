@@ -80,11 +80,13 @@ print("ALLOCATOR_ENTRY_RESULT=" + json.dumps(observed, sort_keys=True))
 
 
 def invoke_entry(tmp_path, *, environment=None, device="cuda", prior=False,
-                 dual=False, help_only=False, save_metadata=False):
+                 dual=False, help_only=False, save_metadata=False, model="pi3x"):
     config = tmp_path / "entry_config.yaml"
     config.write_text(
         f"runtime:\n  device: {device}\n"
         + ("pipeline:\n  mode: lite\ninput:\n  format: dualfisheye\nbae:\n  optimize_intrinsics: false\n" if dual else "")
+        + f"initialization:\n  feedforward:\n    model: {model}\n"
+        + ("input:\n  stage1_multiple: 16\n" if model == "vggt_omega" else "")
     )
     argv = ["--help"] if help_only else [
         "--config", str(config), "--dataset", str(tmp_path / "images"),
@@ -160,6 +162,15 @@ def test_cpu_and_prior_pose_paths_leave_environment_untouched(tmp_path, device, 
     observed, _ = invoke_entry(tmp_path, device=device, prior=prior, environment=environment)
     assert observed["at_pipeline_import"] == observed["final_env"] == environment
     assert observed["report"] is None
+
+
+@pytest.mark.parametrize("model", ["solv3r", "vggt_omega"])
+@pytest.mark.parametrize("environment", [{}, {"PYTORCH_ALLOC_CONF": ""},
+                                         {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512"}])
+def test_other_feedforward_models_leave_allocator_environment_untouched(tmp_path, model, environment):
+    observed, _ = invoke_entry(tmp_path, model=model, environment=environment, save_metadata=True)
+    assert observed["at_pipeline_import"] == observed["final_env"] == environment
+    assert observed["report"] is observed["saved_report"] is None
 
 
 @pytest.mark.parametrize("environment", [{}, {"PYTORCH_CUDA_ALLOC_CONF": "backend:cudaMallocAsync"},

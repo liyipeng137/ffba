@@ -55,10 +55,15 @@ retrieval:
   alpha: 0.7
 initialization:
   feedforward:
+    model: pi3x # pi3x | vggt_omega | solv3r; prior_transforms_json skips the selected model.
     intrinsics_method: moge
     subset_size: 120
     overlap: 5
     splitting_type: interleave
+    solv3r:
+      checkpoint: jgkwak/solv3r # Local safetensors file or existing offline Hugging Face cache; no download.
+      calls: 64
+      long_side: 504 # Whole-image input; both sides are rounded to multiples of 14.
 sift:
   pose_neighbors: 25
   pose_rotation_threshold: 30.0
