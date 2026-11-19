@@ -13,7 +13,8 @@ def configure_pi3x_cuda_allocator(args):
     therefore too late for the allocator. Explicit caller settings, including
     an empty value, take precedence; no allocator is reconfigured at runtime.
     """
-    if not args.device.startswith("cuda") or args.prior_transforms_json:
+    if (not args.device.startswith("cuda") or args.prior_transforms_json
+            or getattr(args, "feedforward_model", "pi3x") != "pi3x"):
         return None
     # Use the CUDA name supported by our PyTorch 2.8 environment. Honour the
     # general alias too, for callers using newer PyTorch versions.

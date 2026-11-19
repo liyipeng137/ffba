@@ -1,6 +1,6 @@
 # FeedForwardWithBA
 
-使用 Pi3X 前馈重建或已有相机初值，结合 SIFT、VGGSfM / LoMa 和 BAE，生成 COLMAP 稀疏重建。
+使用可选前馈模型（默认 Pi3X）或已有相机初值，结合 SIFT、VGGSfM / LoMa 和 BAE，生成 COLMAP 稀疏重建。
 稀疏重建入口是 [run.py](run.py)，算法与执行参数统一在 [config.yaml](config.yaml)。
 已有最终 BA 模型时，可手动运行 [generate_global_depth.py](scripts/generate_global_depth.py)
 生成 Pi3X 全局 depth、有效 mask 和可选 TSDF mesh；该流程不由 `run.py` 自动调用。
@@ -14,7 +14,7 @@
 | 有序输入 | `--input_order ordered` | SIFT 与 prior 允许真实时序召回，默认窗口 ±2 |
 | 乱序输入 | `--input_order unordered` | 禁用 temporal pairs 和 LoMa 序号间隔偏好；VGGSfM 使用 DINO 内部调度顺序 |
 | 有相机初值 | `--prior_transforms_json /path/to/transforms.json` | 导入 Nerfstudio pose / intrinsics，不运行 Pi3X、不生成初始深度 |
-| 纯图片 | 省略 `--prior_transforms_json` | 当前 ShortestPath 子集划分 + Pi3X + weighted iterative Sim3 对齐 |
+| 纯图片 | 省略 `--prior_transforms_json` | 按 `initialization.feedforward.model` 选择来源；默认 ShortestPath + Pi3X + weighted iterative Sim3 对齐 |
 
 普通 pinhole 输入默认 `standard + ordered`，所有组合均在 Stage A 提供 DINO 相似度；有序与乱序保持相同的前馈子集划分算法。
 DINO 内部调度顺序只用于 center / owner 选择，不改变图片身份、数据库 ID，也不会给乱序输入添加 temporal pairs。
@@ -26,9 +26,10 @@ DINO 内部调度顺序只用于 center / owner 选择，不改变图片身份�
 529数据的[Pi3X／prior初始化对照](docs/prior_pose_529_comparison_2026-10-21.md)包含正式prior全流程及固定匹配实验：
 prior改善有效帧覆盖和固定对应的极线一致性，共同观测的重投影残差略升；不将prior当作位姿真值。
 
-CUDA 前馈入口默认在导入 torch／GPU 管道之前设置
+Pi3X 的 CUDA 前馈入口默认在导入 torch／GPU 管道之前设置
 `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:1024`，减少 Pi3X 的显存碎片问题，无需手动 export。
 普通图片和双鱼眼均适用；CPU、已有 pose 输入不注入此默认值。
+SOLV3R 与 VGGT-Omega 不注入 Pi3X 的 allocator 设置。
 外部显式设置 `PYTORCH_CUDA_ALLOC_CONF` 或 `PYTORCH_ALLOC_CONF` 时保留原值（包括空串），
 不会覆盖已有 allocator 配置。仅提供通用名时会将同一完整字符串映射到 CUDA 名，以兼容当前 PyTorch 2.8。
 环境配置写入日志及 `resolved_config.yaml` 的
@@ -40,6 +41,53 @@ CUDA 前馈入口默认在导入 torch／GPU 管道之前设置
 若仍不足，可调大 `input.stage1_downscale_n`。参数说明见 [PyTorch 2.8 CUDA 内存管理](https://docs.pytorch.org/docs/2.8/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)。
 已在 RTX 4090 上用181张普通图片验证：`n=4`、120+66帧分批，自动设置1024后 Pi3X 前馈通过；
 公开 allocator 统计确认设置生效，峰值 allocated 22.23 GiB、reserved 22.98 GiB。
+
+### SOLV3R 前馈初始化（普通图片）
+
+`initialization.feedforward.model` 支持 `pi3x`、`vggt_omega` 和 `solv3r`，默认仍为 `pi3x`。
+SOLV3R 使用完整选定图片集共同求解，默认64次 solver calls，直接复用 FFBA 的 low 图片张量，
+不经过 Pi3X 的子集划分或 Sim3 拼接。调用次数是网络隐状态更新次数，不是 BAE 的优化轮数。
+内参由 vendored fork 的原始点图联合拟合：一个共享焦距、`fx=fy`、主点居中；pose 使用 ray fitting。
+与 DINO 使用同一份 low，后端继续使用配对的 high 工作图；不重复读图、resize或crop。
+输入尺寸统一由 `input.stage1_downscale_n / stage1_multiple` 控制，SOLV3R要求 `stage1_multiple`
+是14的倍数。1440×1920原图在默认配置下得到350×476 low和1400×1904 high（宽×高）。
+low/high已经具有相同的裁切视场，K通过原有low→high比例映射；默认放大4倍，不再扣裁切偏移。
+图片选择、顺序和完整相对名称由 FFBA 统一提供，不重新调用模型包的目录排序。
+
+默认参数来自根 YAML；可参考 `configs/solv3r.yaml`，并用实验配置指定本地权重：
+
+```yaml
+initialization:
+  feedforward:
+    model: solv3r
+    solv3r:
+      checkpoint: /workspace/models/solv3r/solv3r.safetensors
+      calls: 64
+```
+
+```bash
+python run.py --config /path/to/solv3r_experiment.yaml \
+  --dataset /path/to/images --output_dir /path/to/new_output --mode lite
+```
+
+权重也可以指定已有离线 Hugging Face 缓存中的模型 ID；该适配器不会自动下载 SOLV3R 权重。
+旧实验配置中的 `initialization.feedforward.solv3r.long_side` 已移除，会被未知字段检查拒绝；
+请删除该项，使用公共 low 图片配置。独立手动全局depth的 `global_depth.long_side` 不受影响。
+推理源码固定为已验证 fork 的 `be27d290dce2b51826b26d9a7c50b14e43108d22`，位于
+`feedforward/solv3r/`，来源及许可见该目录的 `VENDORED.md`；不依赖仓库外 `/workspace/solv3r`。
+
+首版仅将 pose/K 交给稀疏重建。网络原始 depth 和 confidence 保存到 `solv3r_initialization/`
+作为诊断，使用已裁切的low网格和初始场景尺度，manifest记录low/base/crop及low→high映射；
+`state.low_image_size_hw`与DINO实际输入尺寸一致。诊断depth不填入 `state.raw_depth`，不生成常规
+`pred_depth/`，也不参与匹配或 BA 后 depth 修复。`standard` 的默认 `projected_overlap`
+因此明确回退到已有的 `sift_pose_dino`，`lite` 的 LoMa 候选机制不依赖 depth。
+选择 SOLV3R 时启用 `depth_postprocess` 会在模型加载前报错。双鱼眼与独立
+`generate_global_depth.py` 继续使用各自的 Pi3X 路径。
+
+SOLV3R 不按参考 pose 丢弃图片，不保证 BAE 修复所有坏初值；没有真实3D观测的图片可能不参与 BA。
+OOM 会明确失败，不自动切分图片或改变分辨率。初始相机与最终 BA 模型需分别检查。
+VGGT-Omega 沿用已有分块适配，选择时需显式设置 `input.stage1_multiple: 16`。
+复用low相对原独立完整图输入的245/529初始pose对照见[验证记录](docs/solv3r_low_input_comparison_2026-11-11.md)。
 
 ### 普通图片的最终点过滤与 depth 后处理
 

@@ -70,7 +70,7 @@ def run_pipeline(args):
         json.dump(
             {
                 "pipeline_defaults": {
-                    "model": None if prior_pose_mode else PIPELINE_MODEL,
+                    "model": None if prior_pose_mode else getattr(args, "feedforward_model", PIPELINE_MODEL),
                     "initial_geometry_source": "nerfstudio_prior"
                     if prior_pose_mode
                     else "feedforward",
@@ -127,6 +127,8 @@ def run_pipeline(args):
         "augmented_refinement", {}
     ).get("zero_observation_frame_filter", {}).get("num_dropped", 0)
     pipeline_summary = {
+        "feedforward_model": None if prior_pose_mode else getattr(args, "feedforward_model", PIPELINE_MODEL),
+        "initialization": getattr(state, "source_metadata", None),
         "input_order": args.input_order,
         "mode": args.mode,
         "group_resolution": refine_result.stats.get("group_resolution"),

@@ -132,6 +132,11 @@ def summarize_pair_graph(pairs, num_images):
 
 
 def run_merg3r_coarse_stage(args, output_dir):
+    provider = getattr(args, "feedforward_model", PIPELINE_MODEL)
+    if provider == "solv3r":
+        from ffba.initialization.solv3r import run_solv3r_initial_stage
+
+        return run_solv3r_initial_stage(args, output_dir)
     t0 = time.time()
     image_pyramid_result = None
     if args.image_pyramid:
@@ -224,7 +229,7 @@ def run_merg3r_coarse_stage(args, output_dir):
     if args.device.startswith("cuda"):
         torch.cuda.empty_cache()
 
-    model, _ = load_model(PIPELINE_MODEL, device=args.device)
+    model, _ = load_model(provider, device=args.device)
     sequence.predictions = run_inference_step_by_step(
         model,
         batches,
@@ -385,9 +390,11 @@ def run_prior_pose_initial_stage(args, output_dir):
 def write_stage_a_summary(output_dir, args, state, timing):
     has_depth = state.raw_depth is not None
     feedforward_source = state.initial_geometry_source == "feedforward"
+    provider = getattr(args, "feedforward_model", PIPELINE_MODEL) if feedforward_source else None
     timing_summary = {"initial_geometry_seconds": timing["seconds"]}
     if feedforward_source:
-        timing_summary["merg3r_coarse_seconds"] = timing["seconds"]
+        timing_key = "solv3r_initialization_seconds" if provider == "solv3r" else "merg3r_coarse_seconds"
+        timing_summary[timing_key] = timing["seconds"]
     else:
         timing_summary["prior_pose_import_seconds"] = timing["seconds"]
     summary = {
@@ -396,12 +403,12 @@ def write_stage_a_summary(output_dir, args, state, timing):
         if args.prior_transforms_json
         else "sorted_image_paths",
         "source": "run.py" if feedforward_source else "nerfstudio_prior",
-        "stage": "merg3r_coarse" if feedforward_source else "prior_pose_initial",
+        "stage": ("solv3r_initial" if provider == "solv3r" else "merg3r_coarse") if feedforward_source else "prior_pose_initial",
         "status": "stage_a_completed",
         "dataset": args.dataset,
         "prior_transforms_json": args.prior_transforms_json,
         "pipeline_defaults": {
-            "model": (PIPELINE_MODEL if feedforward_source else None),
+            "model": provider,
             "camera_model": PIPELINE_CAMERA_MODEL,
             "s_database_mode": PIPELINE_S_DATABASE_MODE,
             "vggsfm_query_source": PIPELINE_QUERY_SOURCE,
