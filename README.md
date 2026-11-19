@@ -76,12 +76,14 @@ python run.py --config /path/to/solv3r_experiment.yaml \
 推理源码固定为已验证 fork 的 `be27d290dce2b51826b26d9a7c50b14e43108d22`，位于
 `feedforward/solv3r/`，来源及许可见该目录的 `VENDORED.md`；不依赖仓库外 `/workspace/solv3r`。
 
-首版仅将 pose/K 交给稀疏重建。网络原始 depth 和 confidence 保存到 `solv3r_initialization/`
-作为诊断，使用已裁切的low网格和初始场景尺度，manifest记录low/base/crop及low→high映射；
-`state.low_image_size_hw`与DINO实际输入尺寸一致。诊断depth不填入 `state.raw_depth`，不生成常规
-`pred_depth/`，也不参与匹配或 BA 后 depth 修复。VGGSfM 的默认 `projected_overlap`
-因此明确回退到已有的 `sift_pose_dino`，LoMa 的候选机制不依赖 depth。
-使用 SOLV3R 完成稀疏重建后，可以运行 `run_depth.py global` 从最终相机重新生成 Pi3X depth。
+SOLV3R 与 Pi3X、VGGT-Omega 使用同一套前馈深度交付格式。按观测数筛帧后，`pred_depth/` 按保留的 COLMAP 工作图名写出
+`depth_npy/frame_XXXXXX.npy`（float32，前馈场景单位）、`depth_u16/frame_XXXXXX.png`（深度乘 1000 编码，大于 65.535 个场景单位时饱和）
+和 `depth_vis/frame_XXXXXX.png`（逐帧 P2–P98 TURBO 伪彩）。三种格式使用同一张 low 网格深度图。
+置信度按保留帧的全局第 2 百分位过滤，通过置信度筛选的像素记录在 `pred_depth/confidence/`。导出成功后，`refine_stats.json` 中的 `depth_export.enabled` 为 `true`。
+完成重建后可用 `run_depth.py postprocess --ffba_output <run> --output <new_dir>` 做尺度校正和修复。
+
+`solv3r_initialization/` 继续按原图相对路径保存全部选中输入的未过滤 depth、原始 confidence 和 low→high 网格映射，供追溯。
+稀疏匹配和 BA 使用 SOLV3R 的 pose/K。VGGSfM 的默认 `projected_overlap` 分组回退到 `sift_pose_dino`，LoMa 沿用自己的候选对。
 双鱼眼使用专用的 Pi3X rig 初始化。
 
 SOLV3R 不按参考 pose 丢弃图片，不保证 BAE 修复所有坏初值；没有真实3D观测的图片可能不参与 BA。
@@ -199,7 +201,7 @@ TSDF 优先融合 float32 NPY，避免 uint16 在65.535场景单位以上饱和�
 或包含 `model.pt` 的目录。
 额外需要 Open3D（`python -m pip install -r requirements-depth.txt`）和已安装依赖的
 `third_party/lingbot-depth`；首次需要修复坏帧时会加载配置的模型权重。
-这条流程需要普通 pinhole 重建导出的 `pred_depth/`。`prior_transforms_json` 和 SOLV3R 初始化的普通图片可使用下文的全局 depth 入口。
+这条流程读取普通 pinhole 重建导出的 `pred_depth/`。`prior_transforms_json` 初值或仅有 SOLV3R 原始诊断的旧运行，可使用下文的全局 depth 入口。
 
 缓存绑定最终模型、输入 depth/RGB、有效 mask、初始网格映射、配置、实现文件及本地已解析的
 LingBot 权重；完整命中会复用，不联网检查远端模型是否更新，切换远端版本时应使用明确的新模型标识／目录。

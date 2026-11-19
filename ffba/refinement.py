@@ -97,6 +97,36 @@ def _audit_feature_masks(reconstruction, masks_by_name, image_size_hw):
     return report
 
 
+def _export_retained_depth(state, kept_indices, image_names, output_dir):
+    """Export depth on the low grid under the corresponding filtered COLMAP names."""
+    export_files = getattr(state, "depth_export_files", None)
+    if state.raw_depth is not None:
+        depth = state.raw_depth[kept_indices]
+        confidence = state.raw_depth_conf[kept_indices] if state.raw_depth_conf is not None else None
+    elif export_files is not None:
+        grid = tuple(state.low_image_size_hw)
+        depth = np.empty((len(kept_indices), *grid), dtype=np.float32)
+        confidence = np.empty_like(depth)
+        for row, index in enumerate(kept_indices):
+            source = state.low_image_names[index]
+            for path, target in zip(export_files[source], (depth, confidence), strict=True):
+                frame = np.load(path, mmap_mode="r", allow_pickle=False)
+                if frame.shape != grid:
+                    raise ValueError(f"Unexpected depth export grid for {path}: expected {grid}, got {frame.shape}")
+                target[row] = frame
+    else:
+        return {"enabled": False, "reason": "initial geometry uses prior pose without depth"}
+
+    predictions = {"depth": depth}
+    if confidence is not None:
+        predictions["depth_conf"] = confidence
+    report = export_prediction_depth_maps(
+        predictions, image_names, output_dir, conf_threshold=2.0 if confidence is not None else None
+    )
+    report["enabled"] = True
+    return report
+
+
 def run_gluemap_spv_refinement(coarse_state, output_dir, config):
     ref._ensure_gluemap_imports()
     pycolmap = ref._lazy_import_pycolmap()
@@ -119,7 +149,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
     image_size_hw = tuple(coarse_state.high_image_size_hw)
     depth_image_size_hw = (
         tuple(coarse_state.low_image_size_hw)
-        if coarse_state.raw_depth is not None
+        if coarse_state.raw_depth is not None or getattr(coarse_state, "depth_export_files", None) is not None
         else None
     )
     initial_intrinsics_high_all = np.asarray(
@@ -586,37 +616,12 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
             ),
         }
     initial_intrinsics_high = initial_intrinsics_high_all[kept_indices]
-    depth = (
-        coarse_state.raw_depth[kept_indices]
-        if coarse_state.raw_depth is not None
-        else None
+    t0 = time.time()
+    stats["depth_export"] = _export_retained_depth(
+        coarse_state, kept_indices, image_names, output_dir / "pred_depth"
     )
-    depth_conf = (
-        coarse_state.raw_depth_conf[kept_indices]
-        if coarse_state.raw_depth_conf is not None
-        else None
-    )
-    if depth is not None:
-        t0 = time.time()
-        depth_predictions = {"depth": depth}
-        depth_conf_threshold = None
-        if depth_conf is not None:
-            depth_predictions["depth_conf"] = depth_conf
-            depth_conf_threshold = 2.0
-        stats["depth_export"] = export_prediction_depth_maps(
-            depth_predictions,
-            image_names,
-            output_dir / "pred_depth",
-            conf_threshold=depth_conf_threshold,
-        )
-        stats["depth_export"]["enabled"] = True
-        stats["timing"]["depth_export"] = time.time() - t0
-    else:
-        stats["depth_export"] = {
-            "enabled": False,
-            "reason": "initial geometry uses prior pose without depth",
-        }
-        stats["timing"]["depth_export"] = 0.0
+    exported_depth = stats["depth_export"]["enabled"]
+    stats["timing"]["depth_export"] = time.time() - t0 if exported_depth else 0.0
     t0 = time.time()
     averaged_intrinsics, global_intrinsics, intrinsics_mapping = (
         ref.average_intrinsics_with_gluemap(initial_intrinsics_high, CAMERA_MODEL)
@@ -632,7 +637,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
         averaged_intrinsics,
         intrinsics_mapping,
         image_names,
-        initial_intrinsics_low_all[kept_indices] if depth is not None else None,
+        initial_intrinsics_low_all[kept_indices] if exported_depth else None,
     )
     _debug(
         args,

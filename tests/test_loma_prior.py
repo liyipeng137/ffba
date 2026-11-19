@@ -441,14 +441,17 @@ def test_provider_config_preserves_vggsfm_and_disallows_hidden_loma_cap():
 
 
 @pytest.mark.parametrize(
-    "has_depth,drop_middle,prune_pairs",
-    [(False, False, False), (True, True, False), (False, False, True)],
+    "depth_source,drop_middle,prune_pairs",
+    [(None, False, False), ("raw", True, False), (None, False, True), ("solv3r", True, False)],
 )
 def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
-    tmp_path, monkeypatch, merge_databases, has_depth, drop_middle, prune_pairs
+    tmp_path, monkeypatch, merge_databases, depth_source, drop_middle, prune_pairs
 ):
     """Actual orchestration/DB merge, synthetic inference and stubbed BA solver."""
+    from ffba.reporting.statistics import save_intrinsics_artifacts
+
     pycolmap = pytest.importorskip("pycolmap")
+    has_depth = depth_source == "raw"
     feature_data, intrinsic = _synthetic_features()
     names = [f"{i}.png" for i in range(3)]
     sift_features = [
@@ -548,7 +551,7 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
         {i: 0 for i in range(len(kept))},
     )
     ref.summarize_intrinsics = lambda *_: {}
-    ref.save_intrinsics_artifacts = lambda *_: None
+    ref.save_intrinsics_artifacts = save_intrinsics_artifacts
     ref.write_coarse_reconstruction = lambda *_: None
 
     def filter_sift(*_args):
@@ -653,6 +656,16 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
         high_image_names=names,
         image_pyramid=None,
     )
+    if depth_source == "solv3r":
+        state.low_image_size_hw = (2, 2)
+        state.intrinsic_low[:, 0, :] *= 2 / 640
+        state.intrinsic_low[:, 1, :] *= 2 / 480
+        state.depth_export_files = {}
+        for i in kept:
+            paths = tmp_path / f"depth-{i}.npy", tmp_path / f"conf-{i}.npy"
+            np.save(paths[0], np.full((2, 2), i + 1, dtype=np.float32))
+            np.save(paths[1], np.ones((2, 2), dtype=np.float32))
+            state.depth_export_files[names[i]] = paths
     config = GluemapSpvRefineConfig(
         path_tracker="DO_NOT_LOAD",
         prior_provider="loma",
@@ -675,7 +688,17 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
     assert result.image_names == selected_names
     assert result.stats["prior_provider"] == "loma"
     assert result.stats["vggsfm_schedule_mode"] is None
-    assert result.stats["depth_export"]["enabled"] == has_depth
+    assert result.stats["depth_export"]["enabled"] == (depth_source is not None)
+    if depth_source == "solv3r":
+        from ffba.depth.pipeline import ffba_depth_inputs
+
+        inputs = ffba_depth_inputs(tmp_path)
+        assert inputs["depth_dir"] == tmp_path / "pred_depth"
+        assert set(inputs["source_geometry"]) == set(selected_names)
+        for i in kept:
+            geometry = inputs["source_geometry"][names[i]]
+            np.testing.assert_array_equal(geometry["low_intrinsic"], state.intrinsic_low[i])
+            np.testing.assert_array_equal(geometry["high_intrinsic"], state.intrinsic_high[i])
     assert not (tmp_path / "database_vggsfm_prior.db").exists()
     assert not (tmp_path / "vggsfm_schedule.json").exists()
     assert (tmp_path / "prior_loma_pairs.json").exists()

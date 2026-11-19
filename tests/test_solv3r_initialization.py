@@ -161,9 +161,12 @@ def _mock_inference(monkeypatch, events, *, fail_cameras=False):
             events["tokens_ref"] = weakref.ref(tokens)
             return tokens
         def decode(self, tokens, context):
-            depth = torch.ones(context.N, context.H, context.W, 1) * 2
+            depth = (torch.arange(context.N) + 2.).view(-1, 1, 1, 1).expand(-1, context.H, context.W, 1).clone()
+            depth[:, 0, 1] = 80.
+            confidence = torch.full((context.N, context.H, context.W), 123.)
+            confidence[:, 0, 0] = 1.
             events["depth_ref"] = weakref.ref(depth)
-            return {"depth": depth, "depth_conf": torch.ones(context.N, context.H, context.W) * 123}
+            return {"depth": depth, "depth_conf": confidence}
     def recover(prediction, *, shared_intrinsics):
         assert shared_intrinsics
         if fail_cameras:
@@ -225,7 +228,7 @@ def test_stage_keeps_work_images_order_and_diagnostics_out_of_backend(tmp_path, 
     manifest = json.loads((folder / "manifest.json").read_text())
     names = ["nested/frame_10.jpg", "nested/frame_10.png", "nested/frame_2.png"]
     assert manifest["image_names"] == names
-    assert manifest["diagnostic_only"] and not manifest["downstream_depth_enabled"]
+    assert manifest["downstream_depth_enabled"] and not manifest["depth_for_matching"]
     assert manifest["input_grid"] == manifest["depth_grid"] == "ffba_low"
     assert "long_side" not in manifest
     assert manifest["model_size_hw"] == [28, 28]
@@ -233,11 +236,12 @@ def test_stage_keeps_work_images_order_and_diagnostics_out_of_backend(tmp_path, 
     assert not state.image_pyramid["feedforward_grid_independent"]
     assert manifest["implementation"]["vendor_revision"] == adapter.SOLV3R_VENDOR_REVISION
     assert len(manifest["implementation"]["sha256"]) == 64
-    for name in names:
+    for i, name in enumerate(names):
         saved = np.load(folder / "depth_npy" / (name + ".npy"))
         confidence = np.load(folder / "confidence_npy" / (name + ".npy"))
-        assert saved.shape == (28, 28) and saved.dtype == np.float32 and np.all(saved == 2)
-        assert confidence.dtype == np.float32 and np.all(confidence == 123)
+        assert saved.shape == (28, 28) and saved.dtype == np.float32
+        assert saved[0, 0] == i + 2 and saved[0, 1] == 80 and np.all(saved[1:] == i + 2)
+        assert confidence.dtype == np.float32 and confidence[0, 0] == 1 and np.all(confidence[1:] == 123)
     json.dumps(state.source_metadata)
     stage.write_stage_a_summary(output, args, state, timing)
     summary = json.loads((output / "pipeline_stage_a_summary.json").read_text())
@@ -249,6 +253,41 @@ def test_stage_keeps_work_images_order_and_diagnostics_out_of_backend(tmp_path, 
     gc.collect()
     for key in ["model_ref", "context_ref", "tokens_ref", "depth_ref"]:
         assert events[key]() is None
+
+
+def test_retained_solv3r_depth_uses_standard_work_names_and_three_formats(tmp_path, monkeypatch):
+    import cv2
+    from ffba import refinement
+
+    args = _stage_args(tmp_path)
+    _mock_inference(monkeypatch, {})
+    root = tmp_path / "output"
+    state, _ = adapter.run_solv3r_initial_stage(args, root)
+    kept = np.array([2, 0])
+    work_names = [f"frame_{i:06d}.png" for i in kept]
+    target = root / "pred_depth"
+    report = refinement._export_retained_depth(state, kept, work_names, target)
+    assert report["enabled"] and report["num_depth_frames"] == 2
+    assert report["conf_threshold"] == 2 and report["num_masked_by_conf"] == 2
+    for directory, suffix in (("depth_npy", ".npy"), ("depth_u16", ".png"), ("depth_vis", ".png")):
+        assert {p.name for p in (target / directory).iterdir()} == {
+            Path(name).with_suffix(suffix).name for name in work_names
+        }
+    for i, name in zip(kept, work_names, strict=True):
+        depth = np.load(target / "depth_npy" / Path(name).with_suffix(".npy"))
+        expected = np.full((28, 28), i + 2, np.float32)
+        expected[0, :2] = [0., 80.]
+        assert depth.dtype == np.float32
+        np.testing.assert_array_equal(depth, expected)
+        u16 = cv2.imread(str(target / "depth_u16" / name), cv2.IMREAD_UNCHANGED)
+        assert u16.dtype == np.uint16
+        np.testing.assert_array_equal(u16, np.clip(expected * 1000, 0, 65535).astype(np.uint16))
+        preview = cv2.imread(str(target / "depth_vis" / name), cv2.IMREAD_UNCHANGED)
+        assert preview.shape == (28, 28, 3) and preview.dtype == np.uint8
+        # All positive pixels except the saturated outlier lie at the frame's P2 and P98.
+        levels = np.zeros(expected.shape, np.uint8)
+        levels[0, 1] = 255
+        np.testing.assert_array_equal(preview, cv2.applyColorMap(levels, cv2.COLORMAP_TURBO))
 
 
 def test_unaligned_input_fails_before_retrieval_or_model_creation(tmp_path, monkeypatch):
@@ -292,4 +331,4 @@ def test_failed_camera_recovery_preserves_failure_manifest(tmp_path, monkeypatch
         adapter.run_solv3r_initial_stage(args, output)
     report = json.loads((output / "solv3r_initialization" / "manifest.json").read_text())
     assert report["status"] == "failed"
-    assert report["diagnostic_only"]
+    assert not (output / "pred_depth").exists()

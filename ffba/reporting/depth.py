@@ -10,6 +10,11 @@ def _depth_stem_for_image(image_names, idx):
     return f"frame_{idx:04d}"
 
 
+def _write_png(path, image):
+    if not cv2.imwrite(path, image):
+        raise OSError(f"Could not write depth export PNG: {path}")
+
+
 def _save_depth_frame_pngs(depth_frame, stem, output_dir):
     depth_u16_dir = os.path.join(output_dir, "depth_u16")
     depth_vis_dir = os.path.join(output_dir, "depth_vis")
@@ -26,7 +31,7 @@ def _save_depth_frame_pngs(depth_frame, stem, output_dir):
     )
     base_name = stem + ".png"
 
-    cv2.imwrite(os.path.join(depth_u16_dir, base_name), depth_u16)
+    _write_png(os.path.join(depth_u16_dir, base_name), depth_u16)
     np.save(
         os.path.join(depth_npy_dir, stem + ".npy"),
         depth_frame.astype(np.float32, copy=False),
@@ -49,13 +54,13 @@ def _save_depth_frame_pngs(depth_frame, stem, output_dir):
         h, w = depth_frame.shape[:2]
         depth_color = np.zeros((h, w, 3), dtype=np.uint8)
 
-    cv2.imwrite(os.path.join(depth_vis_dir, base_name), depth_color)
+    _write_png(os.path.join(depth_vis_dir, base_name), depth_color)
 
 
 def save_depth_pngs(depth_np, image_names, output_dir):
     """
     Save depth maps in three formats:
-      1) uint16 millimeter PNGs under depth_u16
+      1) uint16 PNGs encoding depth times 1000 under depth_u16
       2) uint8 pseudo-color PNGs under depth_vis
       3) float32 NPY files under depth_npy
     """
@@ -69,8 +74,8 @@ def export_prediction_depth_maps(
     predictions, image_names, output_dir, conf_threshold=None
 ):
     """
-    Save per-frame prediction depth maps without reprojecting the merged dense cloud.
-    This is intended for temporary analysis against projected dense depth outputs.
+    Write the three pred_depth delivery formats for each retained work image.
+    An optional confidence percentile is computed across all supplied frames.
     """
     if "depth" not in predictions:
         raise ValueError("predictions must contain a 'depth' entry")
@@ -162,7 +167,7 @@ def export_prediction_depth_maps(
 
             stem = _depth_stem_for_image(image_names, idx)
             confidence_mask = valid_conf.astype(np.uint8) * 255
-            cv2.imwrite(os.path.join(confidence_dir, stem + ".png"), confidence_mask)
+            _write_png(os.path.join(confidence_dir, stem + ".png"), confidence_mask)
 
         nonzero_pixels += int(
             np.count_nonzero(np.isfinite(depth_frame) & (depth_frame > 0))

@@ -7,11 +7,11 @@
 FeedForwardWithBA（FFBA）将 Pi3X 前馈预测或已有相机初值，与 SIFT、VGGSfM／LoMa 和 BAE 结合，输出 COLMAP 稀疏模型。支持普通 pinhole 图片和双鱼眼输入；普通图片完成重建后，`run_depth.py` 提供前馈 depth 校正修复和手动 Pi3X 全局 depth 两条独立流程。
 
 普通图片通过 `initialization.feedforward.model` 或 `--ff_provider` 选择 `pi3x / solv3r / vggt_omega`，默认 Pi3X。
-SOLV3R 使用全图 Offline、默认64次更新，直接复用FFBA low，使用ray-fitting pose及共享内参；首版仅接 pose/K。
+SOLV3R 使用全图 Offline、默认64次更新，直接复用FFBA low，稀疏重建使用 ray-fitting pose 和共享内参。
 SOLV3R没有独立预处理或long_side配置；输入由stage1_downscale_n/stage1_multiple控制，multiple须为14的倍数。
 low/high已裁切到相同视场，K仅按low→high比例映射，不能再重复扣crop偏移。
-原始 depth/confidence 仅保存在 `solv3r_initialization/` 供诊断，不进入 `state.raw_depth`、
-projected-overlap 或 BA 后 depth 后处理。VGGSfM 的分组回退必须明确记录。
+原始 depth/confidence 保存在 `solv3r_initialization/`。筛帧后用保留工作图名导出到 `pred_depth/{depth_npy,depth_u16,depth_vis}/`，独立后处理读取该标准输出及对应的初始 low/high K。
+用于匹配的 `state.raw_depth` 仍为空，VGGSfM 的分组回退必须明确记录。
 
 开始任务时先检查 `git status --short --branch`，保留用户已有改动。阅读 [README.md](README.md) 对应章节及对应的普通图片或双鱼眼默认配置，再查看本次涉及的模块与测试。当前代码和配置是实现事实；`docs/`、`.ai/plan/`、`.ai/summary/` 和旧交接记录用于理解背景，实验方案不能直接视为已实现功能。
 

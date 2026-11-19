@@ -1,4 +1,4 @@
-"""Whole-collection SOLV3R initialization; dense outputs are diagnostics only."""
+"""Whole-collection SOLV3R camera initialization and low-grid depth export."""
 
 import gc
 import hashlib
@@ -178,7 +178,7 @@ def run_solv3r_initial_stage(args, output_dir):
                 "implementation": implementation,
                 "source_root": str(SOLV3R_PACKAGE_ROOT.resolve()), "calls": args.solv3r_calls,
                 "input_grid": "ffba_low", "mode": "offline_all_views",
-                "diagnostic_only": True, "downstream_depth_enabled": False,
+                "diagnostic_only": False, "downstream_depth_enabled": True, "depth_for_matching": False,
                 "depth_grid": "ffba_low", "depth_modified": False,
                 "confidence_semantics": "raw SOLV3R exp(logit)+1; not a probability",
                 "pose_convention": "OpenCV camera-to-world; FFBA extrinsic is its inverse",
@@ -270,9 +270,13 @@ def run_solv3r_initial_stage(args, output_dir):
         source_metadata={"model": "solv3r", "mode": "offline_all_views", "calls": args.solv3r_calls,
                          "checkpoint": checkpoint_info, "source_root": str(SOLV3R_PACKAGE_ROOT.resolve()),
                          "implementation": implementation,
-                         "diagnostic_manifest": str(folder / "manifest.json"), "diagnostic_only_depth": True,
-                         "downstream_depth_enabled": False,
+                         "diagnostic_manifest": str(folder / "manifest.json"), "diagnostic_only_depth": False,
+                         "downstream_depth_enabled": True, "depth_for_matching": False,
                          "input_grid": "ffba_low", "diagnostic_depth_grid": "ffba_low",
                          "model_size_hw": list(model_size_hw), "camera_metadata": camera_info},
+        depth_export_files={
+            frame["source_path"]: (folder / frame["depth_npy"], folder / frame["confidence_npy"])
+            for frame in frame_mapping
+        },
     )
     return state, {"seconds": time.time() - started}

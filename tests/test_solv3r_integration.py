@@ -1,4 +1,4 @@
-"""Pose-only SOLV3R states must keep the existing matching and shared-camera contracts."""
+"""SOLV3R depth export preserves the pose-only matching and shared-camera contracts."""
 
 import json
 from pathlib import Path
@@ -16,10 +16,9 @@ def test_diagnostic_depth_does_not_enable_depth_matching(tmp_path, monkeypatch, 
     from ffba.matching import loma
     from ffba.refinement_config import GluemapSpvRefineConfig
 
-    diagnostic = tmp_path / "solv3r_diagnostics" / "depth_npy"
-    diagnostic.mkdir(parents=True)
-    # A consumer accidentally loading the diagnostics instead of raw_depth must fail.
-    (diagnostic / "frame_000000.npy").write_text("Diagnostic output is not a reconstruction input")
+    # Depth should first be read for export, after matching and frame selection.
+    diagnostic = tmp_path / "unreadable.npy"
+    diagnostic.write_text("Dense output must not be read during matching")
     source_names = ["room_a/same.jpg", "room_b/same.jpg", "tail/frame_00459.jpg"]
     intrinsic = np.array([[20., 0., 14.], [0., 20., 14.], [0., 0., 1.]])
     state = SimpleNamespace(
@@ -28,7 +27,8 @@ def test_diagnostic_depth_does_not_enable_depth_matching(tmp_path, monkeypatch, 
         intrinsic_high=np.repeat(intrinsic[None], 3, 0), intrinsic_low=np.repeat(intrinsic[None], 3, 0),
         extrinsic=np.repeat(np.eye(4)[None, :3], 3, 0), pairs=np.array([[0, 1], [1, 2]]),
         raw_depth=None, raw_depth_conf=None, retrieval_sim_matrix=np.ones((3, 3)), image_pyramid=None,
-        initial_geometry_source="feedforward", source_metadata={"model": "solv3r", "diagnostic_depth": str(diagnostic)},
+        initial_geometry_source="feedforward", source_metadata={"model": "solv3r"},
+        depth_export_files=dict.fromkeys(source_names, (diagnostic, diagnostic)),
     )
     config = GluemapSpvRefineConfig(
         prior_provider=provider, device="cpu", path_tracker="must-not-load.pt", loma_feature_cache="cpu",
@@ -53,7 +53,7 @@ def test_diagnostic_depth_does_not_enable_depth_matching(tmp_path, monkeypatch, 
     monkeypatch.setattr(refinement.ref, "build_projected_overlap_groups",
                         lambda *_a, **_k: pytest.fail("Diagnostic-only depth must not drive projected-overlap grouping"))
     monkeypatch.setattr(refinement, "export_prediction_depth_maps",
-                        lambda *_a, **_k: pytest.fail("Diagnostic-only depth must not enter pred_depth export"))
+                        lambda *_a, **_k: pytest.fail("Depth export must wait for retained work images"))
     observed = {}
 
     class ReachedMatcher(Exception):

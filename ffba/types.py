@@ -4,6 +4,8 @@ import numpy as np
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import torch
 
 
@@ -27,3 +29,5 @@ class Merg3rCoarseState:
     image_pyramid: dict | None
     initial_geometry_source: str = "feedforward"
     source_metadata: dict | None = None
+    # Export-only (depth, confidence) NPYs keyed by the full input image name.
+    depth_export_files: dict[str, tuple[Path, Path]] | None = None
