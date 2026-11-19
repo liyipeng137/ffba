@@ -194,6 +194,7 @@ class GluemapSpvRefineConfig:
         default_factory=lambda: default_values()["loma_feature_cache"]
     )
     input_order: str = field(default_factory=lambda: default_values()["input_order"])
+    loma_max_keypoints: int = field(default_factory=lambda: default_values()["loma_max_keypoints"])
 
     @classmethod
     def from_namespace(cls, args):
@@ -256,6 +257,7 @@ def _make_refine_args(config: GluemapSpvRefineConfig):
         path_tracker=config.path_tracker,
         input_order=config.input_order,
         prior_provider=config.prior_provider,
+        loma_max_keypoints=config.loma_max_keypoints,
         loma_dino_candidates=config.loma_dino_candidates,
         loma_pair_selection=config.loma_pair_selection,
         loma_sufficient_neighbors=config.loma_sufficient_neighbors,

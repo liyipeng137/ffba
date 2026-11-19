@@ -338,7 +338,7 @@ class LoMaBackend:
 
     applies_feature_masks = True
 
-    def __init__(self, device, feature_cache="cpu"):
+    def __init__(self, device, feature_cache="cpu", *, num_keypoints=None):
         import torch
 
         requested = torch.device(device)
@@ -374,7 +374,8 @@ class LoMaBackend:
         self.extraction_stats = {}
         self.mask_paths = None
         self.keypoint_limits = None
-        self.model = module.LoMa(module.LoMaB()).eval().to(requested)
+        preset = module.LoMaB() if num_keypoints is None else module.LoMaB(num_keypoints=num_keypoints)
+        self.model = module.LoMa(preset).eval().to(requested)
         self.filter_matches = module.filter_matches
         self.metadata = {
             "architecture": "LoMa-B",
@@ -752,10 +753,12 @@ def run_loma_prior(
     feature_cache="cpu",
     feature_masks=None,
     mask_paths=None,
+    num_keypoints=None,
     keypoint_limits=None,
     geometry_max_error=4.0,
 ):
-    from ffba.matching.loma_execution import validate_execution
+    """Use num_keypoints for a uniform detector budget or keypoint_limits for per-view budgets."""
+    from ffba.matching.loma_execution import detector_size, validate_execution
 
     validate_execution(
         device,
@@ -771,7 +774,17 @@ def run_loma_prior(
     feature_masks = feature_masks if feature_masks is not None else mask_paths
     if feature_masks is not None and len(feature_masks) != len(image_paths):
         raise ValueError("LoMa mask/image count mismatch")
-    if keypoint_limits is not None and (len(keypoint_limits) != len(image_paths) or min(keypoint_limits) < 1):
+    if num_keypoints is not None:
+        if type(num_keypoints) is not int or num_keypoints < 1:
+            raise ValueError("LoMa num_keypoints must be a positive integer")
+        # The detector selects top-k on its resized grid, which can be smaller than the requested budget.
+        width, height = detector_size(image_size_hw[::-1])
+        num_keypoints = min(num_keypoints, width * height)
+        if backend is not None and keypoint_limits is None:
+            keypoint_limits = [num_keypoints] * len(image_paths)
+    if keypoint_limits is not None and (
+        len(keypoint_limits) != len(image_paths) or any(limit < 1 for limit in keypoint_limits)
+    ):
         raise ValueError("LoMa keypoint limits must be positive and match images")
     if isinstance(geometry_max_error, bool) or not np.isfinite(geometry_max_error) or geometry_max_error <= 0:
         raise ValueError("LoMa geometry_max_error must be a positive pixel threshold")
@@ -785,11 +798,12 @@ def run_loma_prior(
         if owned:
             try:
                 backend = (_EmptyLoMaBackend() if empty_masks is not None and len(empty_masks) == len(image_paths)
-                           else LoMaBackend(device, feature_cache=feature_cache))
+                           else LoMaBackend(device, feature_cache=feature_cache, num_keypoints=num_keypoints))
             except Exception as exc:
                 raise RuntimeError(
                     f"LoMa model loading failed on {device}, cache={feature_cache}: {exc}"
                 ) from exc
+        previous_limits = getattr(backend, "keypoint_limits", None)
         try:
             if feature_masks is not None:
                 backend.mask_paths = list(feature_masks)
@@ -815,6 +829,8 @@ def run_loma_prior(
         finally:
             if owned:
                 backend.close()
+            elif keypoint_limits is not None:
+                backend.keypoint_limits = previous_limits
 
 
 class _EmptyLoMaBackend:

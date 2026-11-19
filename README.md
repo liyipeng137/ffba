@@ -767,7 +767,7 @@ bae:
 | `initialization.feedforward` | 前馈模型、内参估计、子集大小、重叠和现有划分设置 |
 | `sift` | pose 邻居、旋转阈值、时序窗口、强边的内点和覆盖判据 |
 | `prior.vggsfm` | group 策略、center gap、query、阈值、batch、权重路径 |
-| `prior.loma` | DINO top-k、3/5/5、batch、workers、cache |
+| `prior.loma` | 单图特征点上限、DINO top-k、3/5/5、batch、workers、cache |
 | `refinement` | 三角化、全来源 SelectTrack、过滤和外层迭代 |
 | `bae` | 优化轮数、内参、gauge、Huber 和观测预算 |
 | `runtime` | device、图片 workers、日志 |
@@ -797,6 +797,7 @@ group 保留两种选择：
 - 普通图片可设置 `refinement.drop_zero_observation_frames: true`（默认 `false`）：每轮三角化、SelectTrack、观测过滤和 BAE 完成后，永久移除零 3D 观测的单图 frame/image，再将剩余模型用于下一轮三角化。仍有至少一个 3D 观测的帧保留；原 image/frame ID、共享相机和保留几何不重编号。共享多图 frame 遇到此删除会报错，避免连带删除 rig 成员；双鱼眼流程不使用此开关。
 - 每轮删除名单和注册帧数量写入 `refine_stats.json` 的 `augmented_refinement.iterations[].zero_observation_frame_filter`，同级汇总记录删除发生的轮次。最终 1°/10D 点过滤仍在全部 refinement 之后执行，可能再次产生零观测帧；该开关不在最终点过滤之后额外删帧。没有注册帧剩余时明确报错。
 - 默认优化内参，Huber delta 为 1，最终轮为 2；前置 angular filter 为 1°。
+- 普通图片使用 LoMa 时，`prior.loma.max_keypoints` 控制每张工作图在检测阶段最多提取的特征点数，默认 2048，取正整数。`prior_loma_stats.json` 中的 `num_keypoints` 记录经过有效区域 mask 筛选后每张图的实际点数。双鱼眼分别使用 `dualfisheye.loma_center_budget` 和 `dualfisheye.loma_side_budget`。
 - LoMa 要求 `bae.max_observations` ≤0。VGGSfM 默认也关闭观测预算，可在 YAML 中设置。
 - LoMa 内部 PyTorch CPU 线程固定 8，退出 prior 阶段时恢复原值。CPU/CUDA cache 均为进程内缓存，在进入 BAE 前释放。
 - LoMa pair 池为 pose ∪ DINO top-30 ∪ temporal（仅有序）；保留 temporal，每图对其余 sufficient/insufficient/untried 候选最多选 3/5/5，任一方向选中即执行。

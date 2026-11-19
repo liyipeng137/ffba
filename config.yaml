@@ -58,6 +58,7 @@ prior:
     snap_threshold: 1.0
     keypoint_merge_threshold: 0.001
   loma:
+    max_keypoints: 2048 # Maximum LoMa detector keypoints per pinhole image.
     dino_candidates: 30
     sufficient_neighbors: 3
     insufficient_neighbors: 5

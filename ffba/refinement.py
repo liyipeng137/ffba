@@ -370,6 +370,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
             initial_intrinsics_high_all,
             selected_records,
             device=args.device,
+            num_keypoints=args.loma_max_keypoints,
             match_batch_size=args.loma_match_batch_size,
             extract_batch_size=args.loma_extract_batch_size,
             preprocess_workers=args.loma_preprocess_workers,

@@ -427,6 +427,7 @@ def test_owned_prior_limits_threads_before_model_load_and_restores_on_exit(
 
     def create(*args, **kwargs):
         assert torch_thread_runtime["threads"] == 8
+        assert kwargs["num_keypoints"] == 4096
         if failure == "load":
             raise RuntimeError("load failure")
         return backend
@@ -447,6 +448,7 @@ def test_owned_prior_limits_threads_before_model_load_and_restores_on_exit(
             [backend.intrinsic] * 2,
             [{"pair": [0, 1], "sift_support": "untried"}],
             device="cpu",
+            num_keypoints=4096,
             match_batch_size=2,
             geometry_workers=2,
         )

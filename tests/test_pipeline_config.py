@@ -55,7 +55,7 @@ def test_overrides_do_not_mutate_defaults_and_cli_wins(tmp_path, yaml_model, ff_
     path.write_text(yaml.safe_dump({
         "initialization": {"feedforward": {"model": yaml_model}},
         "input": {"stage1_multiple": multiple},
-        "prior": {"provider": "vggsfm", "loma": {"match_batch_size": 3}},
+        "prior": {"provider": "vggsfm", "loma": {"match_batch_size": 3, "max_keypoints": 4096}},
         "bae": {"optimize_intrinsics": False},
     }))
     args = parse_args(
@@ -77,8 +77,11 @@ def test_overrides_do_not_mutate_defaults_and_cli_wins(tmp_path, yaml_model, ff_
     assert args.prior_provider == "loma"
     assert args.resolved_config["prior"]["provider"] == "loma"
     assert args.loma_match_batch_size == 3
+    assert _make_refine_args(GluemapSpvRefineConfig.from_namespace(args)).loma_max_keypoints == 4096
+    assert args.resolved_config["prior"]["loma"]["max_keypoints"] == 4096
     assert not args.bae_optimize_intrinsics
     assert flatten(load_config())["loma_match_batch_size"] == 2
+    assert flatten(load_config())["loma_max_keypoints"] == 2048
 
 
 @pytest.mark.parametrize(
@@ -88,6 +91,8 @@ def test_overrides_do_not_mutate_defaults_and_cli_wins(tmp_path, yaml_model, ff_
         "prior:\n  provider: unsupported\n",
         "pipeline:\n  mode: lite\n",
         "prior:\n  loma:\n    match_batch_size: 0\n",
+        "prior:\n  loma:\n    max_keypoints: 0\n",
+        "prior:\n  loma:\n    max_keypoints: true\n",
         "prior:\n  vggsfm:\n    group_strategy: pose\n",
         "sift:\n  temporal_window: true\n",
         'bae:\n  optimize_intrinsics: "false"\n',
@@ -151,6 +156,8 @@ def test_reconstruction_entrypoints_load_only_their_own_settings(monkeypatch):
     assert pinhole.input_format == "pinhole" and "dualfisheye" not in pinhole.resolved_config
     assert not hasattr(pinhole, "sky_erp_width")
     assert dual.input_format == "dualfisheye" and dual.person_enabled
+    assert not hasattr(dual, "loma_max_keypoints")
+    assert (dual.dualfish_loma_center_budget, dual.dualfish_loma_side_budget) == (1024, 512)
     assert (dual.feedforward_model, dual.prior_provider, dual.input_order) == ("pi3x", "loma", "ordered")
     assert dual.bae_huber_delta == 2.0 and not dual.bae_optimize_intrinsics
     assert "retrieval" not in dual.resolved_config and not hasattr(dual, "stage1_multiple")

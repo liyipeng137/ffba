@@ -572,6 +572,7 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
 
     def run(*args, **kwargs):
         events.append("loma")
+        assert kwargs["num_keypoints"] == 128
         if has_depth:
             assert {
                 key: kwargs[key]
@@ -677,6 +678,7 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
         bae_optimize_intrinsics=False,
         sift_temporal_window=1 if prune_pairs else 2,
         loma_untried_neighbors=0 if prune_pairs else 5,
+        loma_max_keypoints=128,
         loma_match_batch_size=2 if has_depth else 1,
         loma_extract_batch_size=2 if has_depth else 1,
         loma_preprocess_workers=2 if has_depth else 0,

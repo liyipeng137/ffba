@@ -49,7 +49,7 @@ def validate(config):
         "pair_k_pose", "neighbors_per_center", "vggsfm_group_batch_size", "vggsfm_max_center_gap",
         "projected_overlap_dino_candidates", "projected_overlap_samples", "projected_overlap_reproj_threshold",
         "vggsfm_query_points", "augmented_ba_max_filter_iterations",
-        "augmented_ba_normalized_reproj_threshold", "image_pyramid_workers",
+        "augmented_ba_normalized_reproj_threshold", "image_pyramid_workers", "loma_max_keypoints",
     ):
         if values[name] <= 0:
             raise ValueError(f"{name} must be positive")
@@ -129,6 +129,7 @@ FIXED = {
 
 FIELDS = {
     **SHARED_FIELDS,
+    "prior.loma.max_keypoints": ("loma_max_keypoints", "int"),
     "input.stage1_downscale_n": ("stage1_downscale_n", "int"),
     "input.stage1_multiple": ("stage1_multiple", "int"),
     "input.stage2_scale_factor": ("stage2_scale_factor", "int"),
