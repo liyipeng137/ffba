@@ -144,15 +144,13 @@ def test_real_rig_source_diagnostics_and_legacy_logger(tmp_path, capsys):
 
 @pytest.mark.parametrize("debug_print", [False, True])
 def test_pipeline_forwards_public_debug_switch(tmp_path, monkeypatch, debug_print):
-    from ffba.config import parse_args
+    from ffba.dualfisheye.config import parse_args
     from ffba.dualfisheye import pipeline
 
     config = tmp_path / "test.yaml"
-    config.write_text("input:\n  format: dualfisheye\nprior:\n  provider: loma\n"
-                      "bae:\n  optimize_intrinsics: false\n")
+    config.write_text(f"person:\n  enabled: false\nruntime:\n  debug_print: {str(debug_print).lower()}\n")
     args = parse_args(["--config", str(config), "--dataset", str(tmp_path / "input"),
                        "--output_dir", str(tmp_path / "output")])
-    args.debug_print = debug_print
     args.device = "cpu"  # Neural inference and GPU BAE are replaced below.
     records = [{"capture_index": 0, "image_name": f"view_{i}.png", "mask_path": f"mask_{i}.png"}
                for i in range(10)]

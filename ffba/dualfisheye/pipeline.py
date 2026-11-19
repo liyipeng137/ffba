@@ -6,8 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ffba.config import save_resolved_config
 from ffba.masks import combine_feature_masks
+from ffba.reconstruction_config import save_resolved_config
 
 from .initialization import initialize_dataset
 from .inputs import resolve_input, validate_output_location

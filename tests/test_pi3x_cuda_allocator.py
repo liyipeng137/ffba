@@ -14,7 +14,7 @@ ALLOCATOR_NAMES = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
 DEFAULT = {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:1024"}
 MARKER = "ALLOCATOR_ENTRY_RESULT="
 
-# Exercise the real run.py/parser/runtime in a fresh interpreter. Only the heavy
+# Exercise the real entry script/parser/runtime in a fresh interpreter. Only the heavy
 # GPU pipeline module is replaced. Its loader observes the environment at the
 # import boundary, so setting the default inside run_pipeline would be too late.
 ENTRY_PROBE = r'''
@@ -49,7 +49,7 @@ class PipelineLoader(importlib.abc.Loader):
             observed["device"] = args.device
             observed["prior"] = args.prior_transforms_json
             if payload["save_metadata"]:
-                from ffba.config import save_resolved_config
+                from ffba.reconstruction_config import save_resolved_config
                 import yaml
                 Path(args.output_dir).mkdir(parents=True, exist_ok=True)
                 save_resolved_config(args, args.output_dir)
@@ -65,9 +65,9 @@ class ImportGuard(importlib.abc.MetaPathFinder):
             return importlib.util.spec_from_loader(fullname, PipelineLoader())
 
 sys.meta_path.insert(0, ImportGuard())
-sys.argv = ["run.py", *payload["argv"]]
+sys.argv = [payload["entrypoint"], *payload["argv"]]
 try:
-    runpy.run_path(str(Path.cwd() / "run.py"), run_name="__main__")
+    runpy.run_path(str(Path.cwd() / payload["entrypoint"]), run_name="__main__")
 except SystemExit as exc:
     assert payload["help"] and exc.code == 0, f"Unexpected SystemExit: {exc}"
 else:
@@ -84,7 +84,6 @@ def invoke_entry(tmp_path, *, environment=None, device="cuda", prior=False,
     config = tmp_path / "entry_config.yaml"
     config.write_text(
         f"runtime:\n  device: {device}\n"
-        + ("prior:\n  provider: loma\ninput:\n  format: dualfisheye\nbae:\n  optimize_intrinsics: false\n" if dual else "")
         + f"initialization:\n  feedforward:\n    model: {model}\n"
         + ("input:\n  stage1_multiple: 16\n" if model == "vggt_omega" else "")
     )
@@ -100,7 +99,8 @@ def invoke_entry(tmp_path, *, environment=None, device="cuda", prior=False,
         env.pop(name, None)
     env.update(environment or {})
     env.update(CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1")
-    payload = {"argv": argv, "help": help_only, "save_metadata": save_metadata}
+    payload = {"argv": argv, "help": help_only, "save_metadata": save_metadata,
+               "entrypoint": "run_dualfisheye.py" if dual else "run.py"}
     result = subprocess.run(
         [sys.executable, "-c", ENTRY_PROBE, json.dumps(payload)], cwd=ROOT,
         env=env, capture_output=True, text=True, check=False, timeout=30,

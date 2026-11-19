@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from ffba.config import DEFAULT_CONFIG, parse_args
+from ffba.dualfisheye.config import DEFAULT_CONFIG, parse_args
 from ffba.dualfisheye.geometry import MeiCalibration
 from ffba.dualfisheye.inputs import resolve_input
 
@@ -28,7 +28,7 @@ def arguments(dataset, output, kind):
     config = "dualfisheye_insv.yaml" if kind == "insv" else "dualfisheye.yaml"
     return parse_args([
         "--dataset", str(dataset), "--output_dir", str(output), "--config",
-        str(DEFAULT_CONFIG.parent / "configs" / config),
+        str(DEFAULT_CONFIG.with_name(config)),
     ])
 
 

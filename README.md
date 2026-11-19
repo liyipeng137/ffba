@@ -1,11 +1,11 @@
 # FeedForwardWithBA
 
 使用可选前馈模型（默认 Pi3X）或已有相机初值，结合 SIFT、VGGSfM / LoMa 和 BAE，生成 COLMAP 稀疏重建。
-稀疏重建入口是 [run.py](run.py)，算法与执行参数统一在 [config.yaml](config.yaml)。
+普通针孔图片使用 [run.py](run.py) 和 [config.yaml](config.yaml)。同步双鱼眼图片或 INSV 视频使用 [run_dualfisheye.py](run_dualfisheye.py) 和 [configs/dualfisheye.yaml](configs/dualfisheye.yaml)。
 重建结束后，[run_depth.py](run_depth.py) 提供两条独立流程。`postprocess` 校正和修复已导出的前馈 depth，
 `global` 使用最终 BA 相机和 RGB 生成 Pi3X 全局 depth。两者的默认参数位于 [configs/depth.yaml](configs/depth.yaml)。
 
-## 运行方式
+## 普通图片运行方式
 
 | 选择 | 配置 / CLI | 行为 |
 | --- | --- | --- |
@@ -13,8 +13,8 @@
 | LoMa prior | `--prior_provider loma` | LoMa-B，SIFT-guided 3/5/5，matching batch=2、extract batch=4、workers=4/4、CUDA cache |
 | 有序输入 | `--input_order ordered` | SIFT 与 prior 允许真实时序召回，默认窗口 ±2 |
 | 乱序输入 | `--input_order unordered` | 禁用 temporal pairs 和 LoMa 序号间隔偏好；VGGSfM 使用 DINO 内部调度顺序 |
-| 有相机初值 | `--prior_transforms_json /path/to/transforms.json` | 导入 Nerfstudio pose / intrinsics，不运行 Pi3X、不生成初始深度 |
-| 纯图片 | 省略 `--prior_transforms_json` | 按 `initialization.feedforward.model` 选择来源；默认 ShortestPath + Pi3X + weighted iterative Sim3 对齐 |
+| 有相机初值 | `--prior_transforms_json /path/to/transforms.json` | 导入 Nerfstudio pose / intrinsics，跳过前馈推理及初始深度生成 |
+| 纯图片初值 | `--ff_provider {pi3x,solv3r,vggt_omega}` | 覆盖 `initialization.feedforward.model`。默认使用 ShortestPath + Pi3X + weighted iterative Sim3 对齐 |
 
 SPV 的 S 固定使用 SIFT，P 由 `prior.provider` 选择。普通 pinhole 输入默认 `vggsfm + ordered`，所有组合均在 Stage A 提供 DINO 相似度；有序与乱序保持相同的前馈子集划分算法。
 DINO 内部调度顺序只用于 center / owner 选择，不改变图片身份、数据库 ID，也不会给乱序输入添加 temporal pairs。
@@ -54,12 +54,11 @@ SOLV3R 使用完整选定图片集共同求解，默认64次 solver calls，直�
 low/high已经具有相同的裁切视场，K通过原有low→high比例映射；默认放大4倍，不再扣裁切偏移。
 图片选择、顺序和完整相对名称由 FFBA 统一提供，不重新调用模型包的目录排序。
 
-默认参数来自根 YAML；可参考 `configs/solv3r.yaml`，并用实验配置指定本地权重：
+可用 `configs/solv3r.yaml` 选择模型，也可用 `--ff_provider solv3r` 选择模型，并用实验 YAML 指定本地权重。
 
 ```yaml
 initialization:
   feedforward:
-    model: solv3r
     solv3r:
       checkpoint: /workspace/models/solv3r/solv3r.safetensors
       calls: 64
@@ -67,7 +66,8 @@ initialization:
 
 ```bash
 python run.py --config /path/to/solv3r_experiment.yaml \
-  --dataset /path/to/images --output_dir /path/to/new_output --prior_provider loma
+  --dataset /path/to/images --output_dir /path/to/new_output \
+  --ff_provider solv3r --prior_provider loma
 ```
 
 权重也可以指定已有离线 Hugging Face 缓存中的模型 ID；该适配器不会自动下载 SOLV3R 权重。
@@ -319,7 +319,7 @@ MoGe-3 单目 depth → 逐帧尺度对齐 → 可信帧 TSDF。输入为最终 
 
 ### 双鱼眼输入
 
-双鱼眼使用 LoMa prior 和 `ordered` 输入。`run.py` 负责准备十视图、初始化、SIFT/LoMa 匹配、rig BAE 和下游导出。
+`run_dualfisheye.py` 默认读取 `configs/dualfisheye.yaml`，按全景方案处理同步的 `camera1/`、`camera2/` 图片。该入口固定使用 Pi3X、SIFT + LoMa、有序输入和投影视图内参，负责十视图准备、rig BAE 和下游导出。
 标定实验可以用 `scripts/prepare_dualfisheye.py` 指定候选标定 JSON，复用原有源 mask 重新投影。
 
 | 输入 | 配置 | `--dataset` | 源鱼眼内参 |
@@ -331,11 +331,11 @@ MoGe-3 单目 depth → 逐帧尺度对齐 → 可信帧 TSDF。输入为最终 
 ```bash
 source /opt/conda/bin/activate
 
-python run.py --config configs/dualfisheye.yaml \
+python run_dualfisheye.py \
   --dataset /kiri/fish_data/dualfish \
   --output_dir /kiri/tmp/ffba_dualfish/images_run
 
-python run.py --config configs/dualfisheye_insv.yaml \
+python run_dualfisheye.py --config configs/dualfisheye_insv.yaml \
   --dataset /kiri/insv_data/VID_20260913_175229_00_006.insv \
   --output_dir /kiri/tmp/ffba_dualfish/insv_run
 ```
@@ -367,7 +367,7 @@ dualfisheye:
 
 ```bash
 # 先修改 configs/dualfisheye_images_insv.yaml 中的 insv_calibration_path
-python run.py --config configs/dualfisheye_images_insv.yaml \
+python run_dualfisheye.py --config configs/dualfisheye_images_insv.yaml \
   --dataset /path/to/dualfish \
   --output_dir /path/to/output/images_with_insv
 ```
@@ -477,7 +477,7 @@ dualfisheye:
 
 ```bash
 # 先核对 configs/dualfisheye_drone.yaml 的 ground_camera
-python run.py --config configs/dualfisheye_drone.yaml \
+python run_dualfisheye.py --config configs/dualfisheye_drone.yaml \
   --dataset /path/to/drone.insv \
   --output_dir /path/to/output/drone
 ```
@@ -616,8 +616,7 @@ python /kiri/CloudInstaProcess/training/thirdparty/FastGS-Pano/run_pipeline.py \
 MoGe 使用转换后的稀疏点和 tracks 将深度对齐到本次重建的场景尺度，不能沿用另一套 SfM 的已对齐深度。
 FastGS 会按需从 `points3D.bin` 生成自己的 `points3D.ply`。
 
-人物和天空分割均接入正式 `run.py`，普通 pinhole 与双鱼眼共用两个独立开关。
-仓库默认均关闭；`configs/dualfisheye*.yaml` 显式开启人物分割，保持原有双鱼眼行为。
+两个重建入口均支持 `person.enabled` 和 `sky.enabled`。普通图片默认都关闭。双鱼眼默认开启人物分割，天空分割由采集预设决定。
 修改所用 YAML 即可控制：
 
 ```yaml
@@ -630,7 +629,6 @@ sky:
   source_dir: ""      # 默认使用已安装的 depth-anything-3；也可指定独立 DA3 src 目录
   process_res: 960
   threshold: 0.5
-  erp_width: 2048    # 仅双鱼眼：临时全景图宽度
 ```
 
 人物分割依赖见 [requirements-dualfisheye.txt](requirements-dualfisheye.txt)，普通图片开启时也需要这些依赖；
@@ -644,7 +642,7 @@ sky:
 source /opt/conda/bin/activate
 python -m pip install --no-deps -r requirements-sky.txt
 
-python run.py --config configs/dualfisheye_insv_sky.yaml \
+python run_dualfisheye.py --config configs/dualfisheye_insv_sky.yaml \
   --dataset /path/to/original.insv \
   --output_dir /path/to/output/insv_with_sky
 ```
@@ -734,13 +732,15 @@ python -u run.py \
 
 ## 配置
 
-CLI 仅保留 `--config`、`--dataset`、`--output_dir`、`--prior_transforms_json`、`--input_order`、`--prior_provider`。
+两个重建入口都接受 `--dataset`、`--output_dir` 和 `--config`。普通图片的 `run.py` 另支持 `--prior_transforms_json`、`--input_order`、`--ff_provider` 和 `--prior_provider`。
+原来通过 `run.py` 启动的双鱼眼任务改用 `run_dualfisheye.py`，INSV、无人机和天空预设沿用原路径。每份实验 YAML 只需覆盖对应默认文件中的参数。旧配置若显式声明输入格式、rig 的匹配器或固定内参，值须与入口一致。
+双鱼眼基准沿用原全景预设的 `person.enabled: true` 和 `bae.huber_delta: 2.0`。曾依赖普通图片默认值的自定义鱼眼实验，可在覆盖文件中显式设置这两项。
 迁移旧命令时，`--mode standard` 改为 `--prior_provider vggsfm`，`--mode lite` 改为 `--prior_provider loma`。YAML 的 `pipeline.mode` 同样迁移到 `prior.provider`。
 原实验中的 `depth_postprocess`、`global_depth` 段放入单独的 depth YAML，删除 `depth_postprocess.enabled`，在运行 `run_depth.py` 时通过 `--config` 传入。原针孔深度预设使用的 `scalar` 已是默认值。
 旧的 `--ba_backend`、`--vggsfm_schedule_mode`、`--loma_match_batch_size` 等参数已移除；请在 YAML 中配置。
 
-可以直接编辑 `config.yaml`，也可以通过 `--config experiment.yaml` 提供部分覆盖。
-优先级为仓库默认配置 → 实验 YAML → CLI 的 `prior_provider` / `input_order`。
+普通图片的配置优先级为 `config.yaml` → 实验 YAML → CLI 的 `ff_provider` / `prior_provider` / `input_order`。
+双鱼眼的配置优先级为 `configs/dualfisheye.yaml` → 实验 YAML。全景图宽度 `sky.erp_width` 在双鱼眼配置中设置。
 未知字段、重复键、错误类型和非法范围会在模型加载前报错。
 
 ```yaml
@@ -762,7 +762,7 @@ bae:
 | `prior.provider` | vggsfm / loma |
 | `input` | 图片采样、low/high 分辨率 |
 | `retrieval` | DINO 相似度混合；long_side/batch_size 保留先验 pose 路径的预处理设置，前馈路径仍复用 low images |
-| `initialization.feedforward` | 内参估计、子集大小、重叠和现有划分设置 |
+| `initialization.feedforward` | 前馈模型、内参估计、子集大小、重叠和现有划分设置 |
 | `sift` | pose 邻居、旋转阈值、时序窗口、强边的内点和覆盖判据 |
 | `prior.vggsfm` | group 策略、center gap、query、阈值、batch、权重路径 |
 | `prior.loma` | DINO top-k、3/5/5、batch、workers、cache |
@@ -826,7 +826,8 @@ SelectTrack 日志中的 `scope=all_sources` 表示两类来源共同参与筛�
 
 ```text
 ffba/
-  config.py                 # YAML / CLI / 校验 / 生效配置
+  config.py                 # 普通图片配置和 CLI
+  reconstruction_config.py  # 两种重建共有的参数校验、路径处理和审计输出
   pipeline.py               # 普通 pinhole 主流程调度
   dualfisheye/              # 输入/标定 → 透视图及 mask → 初始化 → 匹配 → rig BAE → 导出
   refinement.py             # Stage B：连接匹配与重建
@@ -844,6 +845,7 @@ ffba/
 双鱼眼正式链路由 `ffba/dualfisheye/pipeline.py` 串联：
 
 ```text
+config.py                   # 双鱼眼配置和 CLI
 inputs.py / video.py        # 配对图片、同步抽帧与输入约定
 insv.py / calibration_source.py  # 元数据解析、镜头绑定、源像素标定转换
 preparation.py / masks.py   # 一次性生成十视图与一致的有效 mask
@@ -854,8 +856,7 @@ scene.py / bae.py / reconstruction.py  # rig 模型、优化、筛选
 export.py / fastgs.py / sky.py  # 下游输出与脚本使用的转换能力
 ```
 
-已删除无引用的旧 MERG3R 入口、重复 BAE 实现及旧 `algos` 算法。正式入口统一为 `run.py`；
-`run.sh` 仅转发其参数。Depth 后处理归入 `ffba/depth/`，原相关脚本和
+已删除无引用的旧 MERG3R 入口、重复 BAE 实现及旧 `algos` 算法。`run.sh` 将参数转发给普通图片入口 `run.py`。Depth 后处理归入 `ffba/depth/`，原相关脚本和
 `algos/lingbot_depth_refine.py` 只保留兼容入口；少量 `utils` 转发和实验标定模块仍保留。
 `calibration.py`、`source_refinement.py`、`evaluation.py` 供历史实验脚本使用，
 不参与上述正式链路。旧 YAML 的 `initialization_strategy: front_only` 改用
@@ -872,6 +873,7 @@ VGGSfM 权重位置在 `prior.vggsfm.weights` 配置；GlueMap、BAE、Pi3X 的�
 
 ```bash
 python run.py --help
+python run_dualfisheye.py --help
 python -m pytest -q tests
 ```
 

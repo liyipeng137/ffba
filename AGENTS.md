@@ -6,14 +6,14 @@
 
 FeedForwardWithBA（FFBA）将 Pi3X 前馈预测或已有相机初值，与 SIFT、VGGSfM／LoMa 和 BAE 结合，输出 COLMAP 稀疏模型。支持普通 pinhole 图片和双鱼眼输入；普通图片完成重建后，`run_depth.py` 提供前馈 depth 校正修复和手动 Pi3X 全局 depth 两条独立流程。
 
-普通图片的 `initialization.feedforward.model` 可选择 `pi3x / vggt_omega / solv3r`，默认 Pi3X。
+普通图片通过 `initialization.feedforward.model` 或 `--ff_provider` 选择 `pi3x / solv3r / vggt_omega`，默认 Pi3X。
 SOLV3R 使用全图 Offline、默认64次更新，直接复用FFBA low，使用ray-fitting pose及共享内参；首版仅接 pose/K。
 SOLV3R没有独立预处理或long_side配置；输入由stage1_downscale_n/stage1_multiple控制，multiple须为14的倍数。
 low/high已裁切到相同视场，K仅按low→high比例映射，不能再重复扣crop偏移。
 原始 depth/confidence 仅保存在 `solv3r_initialization/` 供诊断，不进入 `state.raw_depth`、
 projected-overlap 或 BA 后 depth 后处理。VGGSfM 的分组回退必须明确记录。
 
-开始任务时先检查 `git status --short --branch`，保留用户已有改动。阅读 [README.md](README.md) 对应章节和 [config.yaml](config.yaml)，再查看本次涉及的模块与测试。当前代码和配置是实现事实；`docs/`、`.ai/plan/`、`.ai/summary/` 和旧交接记录用于理解背景，实验方案不能直接视为已实现功能。
+开始任务时先检查 `git status --short --branch`，保留用户已有改动。阅读 [README.md](README.md) 对应章节及对应的普通图片或双鱼眼默认配置，再查看本次涉及的模块与测试。当前代码和配置是实现事实；`docs/`、`.ai/plan/`、`.ai/summary/` 和旧交接记录用于理解背景，实验方案不能直接视为已实现功能。
 
 ## 环境与常用命令
 
@@ -39,17 +39,18 @@ python -u run.py \
 - S 固定为 SIFT，`prior.provider` 选择 `vggsfm` 或 `loma`。普通图片默认 `vggsfm + ordered`。
 - 新增 prior 时，在 `ffba.config.PRIOR_PROVIDERS` 注册名称，并在 `ffba/refinement.py` 接入对应的匹配实现。
 - `--prior_transforms_json /path/to/transforms.json` 导入 Nerfstudio pose/K 作为初值，跳过 Pi3X，不生成前馈 depth；BA 仍会更新相机。
-- 双鱼眼从 `configs/dualfisheye*.yaml` 选择输入类型和采集方案，使用 `loma + ordered`；具体命令见 README。
-- CUDA 前馈入口在导入 torch／GPU 管道前设置默认 `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:1024`，保留外部显式设置。维持 `run.py` 的导入顺序；自定义 Python 编排也应先调用 `ffba.runtime.configure_pi3x_cuda_allocator(args)`。
+- 双鱼眼从 `run_dualfisheye.py` 启动，默认双鱼眼图片和全景方案。通过 `--config configs/dualfisheye_insv.yaml` 等预设选择其他输入或采集方案。
+- CUDA 前馈入口在导入 torch／GPU 管道前设置默认 `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:1024`，保留外部显式设置。维持两个重建入口的导入顺序；自定义 Python 编排也应先调用 `ffba.runtime.configure_pi3x_cuda_allocator(args)`。
 - Pi3X 仍 OOM 时可在实验配置中增大 `input.stage1_downscale_n`，减少前馈尺寸；记录实际值，不能把分辨率改变隐藏在质量对照中。
 
 ## 正式入口与模块归属
 
 | 位置 | 职责 |
 | --- | --- |
-| `run.py` | 唯一正式重建入口；`run.sh` 只转发参数 |
+| `run.py`、`config.yaml` | 普通图片重建入口与默认配置，`run.sh` 向其转发参数 |
+| `run_dualfisheye.py`、`configs/dualfisheye.yaml` | 双鱼眼 rig 重建入口与默认配置 |
 | `run_depth.py`、`configs/depth.yaml`、`ffba/depth/` | 独立的 `postprocess` 和 `global` 深度管道及默认配置 |
-| `ffba/config.py`、`config.yaml`、`configs/` | 配置加载、schema、校验、默认值和局部覆盖 |
+| `ffba/config.py`、`ffba/dualfisheye/config.py`、`ffba/reconstruction_config.py` | 两个重建入口各自的 schema/CLI，以及共用字段、校验和审计输出 |
 | `ffba/pipeline.py` | 普通图片流程调度 |
 | `ffba/initialization/`、`ffba/types.py` | 图片与 DINO、Pi3X／pose 导入、子集划分、Sim3 对齐、Stage A 状态 |
 | `ffba/initialization/solv3r.py`、`feedforward/solv3r/` | SOLV3R全图初始化适配、复用low及low→high K映射、low网格诊断导出及固定版本推理源码 |
@@ -68,10 +69,10 @@ python -u run.py \
 
 ## 配置修改
 
-- 重建默认值来自根 `config.yaml`，深度默认值来自 `configs/depth.yaml`。各入口的 `--config` 接受对应的局部覆盖。重建 CLI 的 `prior_provider/input_order` 优先。
+- 普通图片、双鱼眼和深度默认值分别来自 `config.yaml`、`configs/dualfisheye.yaml` 和 `configs/depth.yaml`。各入口的 `--config` 接受对应的局部覆盖。普通图片 CLI 的 `ff_provider/prior_provider/input_order` 优先。
 - SOLV3R 参数位于 `initialization.feedforward.solv3r`，权重只读取明确本地文件或已有离线缓存；不要改回机器相关的源码路径。原始解码结果与共享 K 反投影点图不是同一几何，不得混称。SOLV3R模型内部编码器不能替代现有DINO检索。
-- `run.py` CLI 仅有 `--config`、`--dataset`、`--output_dir`、`--prior_transforms_json`、`--input_order`、`--prior_provider`。手动全局 depth CLI 仅暴露输入／输出路径、`--config` 和 `--stage`；算法使用 `global_depth`，设备复用 `runtime.device`。不恢复历史散落的算法 CLI 开关。
-- 新增重建配置时同步 `ffba/config.py` 的 `FIELD_MAP`、`FIELD_TYPES` 和必要校验，再接入相关配置适配（普通 refinement 为 `ffba/refinement_config.py`）及运行模块。补配置传递测试；避免新增独立硬编码默认值。
+- `run.py` CLI 包含 `--config`、`--dataset`、`--output_dir`、`--prior_transforms_json`、`--input_order`、`--ff_provider` 和 `--prior_provider`。双鱼眼 CLI 只接受 `--dataset`、`--output_dir` 和 `--config`。手动全局 depth CLI 仅暴露输入／输出路径、`--config` 和 `--stage`；算法使用 `global_depth`，设备复用 `runtime.device`。不恢复历史散落的算法 CLI 开关。
+- 新增重建配置时同步所属默认 YAML、配置模块的 `FIELDS` 和必要校验，两个入口共用的字段在 `SHARED_FIELDS` 定义，再接入相关配置适配（普通 refinement 为 `ffba/refinement_config.py`）及运行模块。补配置传递测试；避免新增独立硬编码默认值。
 - 未知字段、重复键、类型和范围错误应在模型加载前明确报错。`resolved_config.yaml` 是带运行元数据的审计输出，不作为输入覆盖文件。
 
 ## 数据与几何约定
@@ -91,7 +92,7 @@ python -u run.py \
 - 普通图片 `refinement.drop_zero_observation_frames` 默认关闭。开启后每轮 BA／该轮观测清理后永久移除零3D观测的单图 image/frame，再进入下一轮；保留仍有1条观测的帧。最终点过滤后不额外删帧，因此最终仍可能新产生零观测帧。
 - 双鱼眼当前默认 `pinhole_size: 1024`、固定工作 K、十视图绑定 rig；改变投影尺寸、FOV、源标定或外参优化范围会改变重建条件，需明确记录并使用对应测试。
 - SOLV3R仅用于普通图片初始化；双鱼眼要求Pi3X，手动全局depth入口不受该前馈来源选项影响。已有pose输入始终跳过前馈模型。Pi3X allocator默认值不注入其他前馈来源；OOM不得静默触发分块或降分辨率。
-- `person.enabled`、`sky.enabled` 默认关闭。深度处理由独立入口启动。具体默认值以当前 YAML 为准，修改默认行为时同步 README 和相关验证。
+- 普通图片默认关闭人物和天空分割，双鱼眼默认开启人物分割、关闭天空分割。深度处理由独立入口启动。具体默认值以当前 YAML 为准，修改默认行为时同步 README 和相关验证。
 
 ## Depth 后处理边界
 
@@ -117,6 +118,7 @@ python -u run.py \
 ```bash
 source /opt/conda/bin/activate
 python run.py --help
+python run_dualfisheye.py --help
 python -m pytest -q tests/test_pipeline_config.py  # 配置改动的针对性检查示例
 python -m pytest -q tests                         # 本项目完整回归
 ```

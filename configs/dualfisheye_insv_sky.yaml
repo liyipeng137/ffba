@@ -1,17 +1,4 @@
-pipeline:
-  input_order: ordered
-prior:
-  provider: loma
-input:
-  format: dualfisheye
 dualfisheye:
   input_type: insv
-  profile: panorama
-  max_frame_pairs: 200
 sky:
   enabled: true
-person:
-  enabled: true # Preserve person exclusion; set false to disable segmentation.
-bae:
-  optimize_intrinsics: false
-  huber_delta: 2.0

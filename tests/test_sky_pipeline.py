@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from ffba.config import DEFAULT_CONFIG, parse_args
+from ffba.config import parse_args
+from ffba.dualfisheye.config import parse_args as parse_rig_args
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -109,8 +110,7 @@ def test_work_image_masks_combine_options_and_cache(tmp_path, monkeypatch, perso
 def test_dualfisheye_sky_precedes_matching_and_keeps_ten_slots(tmp_path, monkeypatch, enabled):
     from ffba.dualfisheye import pipeline
 
-    args = parse_args(['--dataset', str(tmp_path / 'frames'), '--output_dir', str(tmp_path / 'run'),
-                       '--config', str(DEFAULT_CONFIG.parent / 'configs/dualfisheye.yaml')])
+    args = parse_rig_args(['--dataset', str(tmp_path / 'frames'), '--output_dir', str(tmp_path / 'run')])
     args.sky_enabled, args.person_enabled = enabled, False
     output = Path(args.output_dir)
     events = []

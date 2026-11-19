@@ -22,7 +22,7 @@ def override(tmp_path, values):
 
 def test_default_provider_and_solv3r_budget_are_from_yaml():
     args = parse_args(["--dataset", "images", "--output_dir", "out"])
-    assert args.feedforward_model == "pi3x"
+    assert args.ff_provider == args.feedforward_model == "pi3x"
     assert args.solv3r_calls == 64 and not hasattr(args, "solv3r_long_side")
     assert args.solv3r_checkpoint == "jgkwak/solv3r"
 
@@ -32,7 +32,7 @@ def test_solv3r_override_reaches_runtime_and_metadata(tmp_path):
         "model": "solv3r", "solv3r": {"checkpoint": "/missing/model.safetensors", "calls": 32},
     }}})
     args = parse_args(["--config", str(path), "--dataset", "images", "--output_dir", str(tmp_path)])
-    assert args.feedforward_model == "solv3r"
+    assert args.ff_provider == args.feedforward_model == "solv3r"
     assert args.solv3r_calls == 32 and not hasattr(args, "solv3r_long_side")
     assert args.solv3r_checkpoint == "/missing/model.safetensors"
     save_resolved_config(args, tmp_path)
@@ -77,11 +77,11 @@ def test_solv3r_uses_a_patch_compatible_ffba_low_grid(tmp_path, multiple, valid)
 
 @pytest.mark.parametrize("model", ["solv3r", "vggt_omega"])
 def test_dualfisheye_keeps_pi3x_initialization(tmp_path, model):
-    path = override(tmp_path, {"initialization": {"feedforward": {"model": model}},
-        "input": {"format": "dualfisheye", "stage1_multiple": 16 if model == "vggt_omega" else 14},
-        "prior": {"provider": "loma"}, "bae": {"optimize_intrinsics": False}})
+    from ffba.dualfisheye.config import load_config as load_rig_config
+
+    path = override(tmp_path, {"initialization": {"feedforward": {"model": model}}})
     with pytest.raises(ValueError, match="Dual-fisheye requires initialization.feedforward.model=pi3x"):
-        load_config(path)
+        load_rig_config(path)
 
 
 def test_omega_requires_explicit_sixteen_pixel_grid(tmp_path):
@@ -98,9 +98,9 @@ def test_omega_requires_explicit_sixteen_pixel_grid(tmp_path):
 @pytest.mark.parametrize("prior", [False, True])
 def test_solv3r_configuration_does_not_import_or_validate_model_dependencies(tmp_path, prior):
     path = override(tmp_path, {"initialization": {"feedforward": {
-        "model": "solv3r", "solv3r": {"checkpoint": "/does/not/exist/model.safetensors"},
+        "solv3r": {"checkpoint": "/does/not/exist/model.safetensors"},
     }}})
-    argv = ["--config", str(path), "--dataset", "images", "--output_dir", str(tmp_path)]
+    argv = ["--config", str(path), "--dataset", "images", "--output_dir", str(tmp_path), "--ff_provider", "solv3r"]
     if prior:
         argv += ["--prior_transforms_json", "transforms.json"]
     script = """
