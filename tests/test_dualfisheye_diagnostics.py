@@ -148,7 +148,7 @@ def test_pipeline_forwards_public_debug_switch(tmp_path, monkeypatch, debug_prin
     from ffba.dualfisheye import pipeline
 
     config = tmp_path / "test.yaml"
-    config.write_text("input:\n  format: dualfisheye\npipeline:\n  mode: lite\n"
+    config.write_text("input:\n  format: dualfisheye\nprior:\n  provider: loma\n"
                       "bae:\n  optimize_intrinsics: false\n")
     args = parse_args(["--config", str(config), "--dataset", str(tmp_path / "input"),
                        "--output_dir", str(tmp_path / "output")])

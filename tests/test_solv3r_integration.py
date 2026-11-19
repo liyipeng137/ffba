@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 
-@pytest.mark.parametrize("provider", ["vggsfm", "loma"], ids=["standard", "lite"])
+@pytest.mark.parametrize("provider", ["vggsfm", "loma"])
 def test_diagnostic_depth_does_not_enable_depth_matching(tmp_path, monkeypatch, provider):
     """Run real candidate/group scheduling, stopping at the learned matcher boundary."""
     torch = pytest.importorskip("torch")

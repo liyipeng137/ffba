@@ -13,26 +13,29 @@ from ffba.matching.scheduling import (
     select_sift_first_centers,
 )
 from ffba.matching.sift import build_sift_candidate_pairs
+from ffba.refinement_config import GluemapSpvRefineConfig, _make_refine_args
 
 
-@pytest.mark.parametrize("mode", ["standard", "lite"])
+@pytest.mark.parametrize("provider", ["vggsfm", "loma"])
 @pytest.mark.parametrize("input_order", ["ordered", "unordered"])
 @pytest.mark.parametrize("prior_pose", [False, True])
-def test_eight_workflows_share_one_config(mode, input_order, prior_pose):
+def test_eight_workflows_share_one_config(provider, input_order, prior_pose):
     argv = [
         "--dataset",
         "images",
         "--output_dir",
         "out",
-        "--mode",
-        mode,
+        "--prior_provider",
+        provider,
         "--input_order",
         input_order,
     ]
     if prior_pose:
         argv += ["--prior_transforms_json", "transforms.json"]
     args = parse_args(argv)
-    assert args.prior_provider == ("loma" if mode == "lite" else "vggsfm")
+    assert args.prior_provider == provider
+    backend = _make_refine_args(GluemapSpvRefineConfig.from_namespace(args))
+    assert (backend.s_database_mode, backend.prior_provider) == ("sift", provider)
     assert args.ba_backend == "bae"
     assert args.vggsfm_schedule_mode == "sift_first_sparse"
     assert args.sequence_type == "shortest_path"
@@ -44,7 +47,7 @@ def test_eight_workflows_share_one_config(mode, input_order, prior_pose):
 def test_overrides_do_not_mutate_defaults_and_cli_wins(tmp_path):
     path = tmp_path / "override.yaml"
     path.write_text(
-        "pipeline:\n  mode: standard\nprior:\n  loma:\n    match_batch_size: 3\nbae:\n  optimize_intrinsics: false\n"
+        "prior:\n  provider: vggsfm\n  loma:\n    match_batch_size: 3\nbae:\n  optimize_intrinsics: false\n"
     )
     args = parse_args(
         [
@@ -54,11 +57,12 @@ def test_overrides_do_not_mutate_defaults_and_cli_wins(tmp_path):
             "out",
             "--config",
             str(path),
-            "--mode",
-            "lite",
+            "--prior_provider",
+            "loma",
         ]
     )
-    assert args.mode == "lite"
+    assert args.prior_provider == "loma"
+    assert args.resolved_config["prior"]["provider"] == "loma"
     assert args.loma_match_batch_size == 3
     assert not args.bae_optimize_intrinsics
     assert flatten(load_config())["loma_match_batch_size"] == 2
@@ -68,14 +72,15 @@ def test_overrides_do_not_mutate_defaults_and_cli_wins(tmp_path):
     "text",
     [
         "ba_backend: ceres\n",
+        "prior:\n  provider: unsupported\n",
+        "pipeline:\n  mode: lite\n",
         "prior:\n  loma:\n    match_batch_size: 0\n",
         "prior:\n  vggsfm:\n    group_strategy: pose\n",
         "sift:\n  temporal_window: true\n",
         'bae:\n  optimize_intrinsics: "false"\n',
         'refinement:\n  drop_zero_observation_frames: "true"\n',
-        "bae:\n  huber_delta: .nan\n",
-        "pipeline:\n  mode: lite\nbae:\n  max_observations: 100\n",
-        "pipeline:\n  mode: lite\n  mode: standard\n",
+        "prior:\n  provider: loma\nbae:\n  max_observations: 100\n",
+        "prior:\n  provider: loma\n  provider: vggsfm\n",
     ],
 )
 def test_invalid_config_fails_early(tmp_path, text):
@@ -85,9 +90,15 @@ def test_invalid_config_fails_early(tmp_path, text):
         load_config(path)
 
 
-def test_zero_observation_frame_switch_reaches_refinement(tmp_path):
-    from ffba.refinement_config import GluemapSpvRefineConfig, _make_refine_args
+@pytest.mark.parametrize("value", [True, False, None, "1.0", float("nan"), float("inf"), -float("inf")])
+def test_float_settings_require_finite_numbers(tmp_path, value):
+    path = tmp_path / "invalid.yaml"
+    path.write_text(yaml.safe_dump({"bae": {"huber_delta": value}}))
+    with pytest.raises(ValueError, match=r"bae\.huber_delta"):
+        load_config(path)
 
+
+def test_zero_observation_frame_switch_reaches_refinement(tmp_path):
     assert not flatten(load_config())["drop_zero_observation_frames"]
     path = tmp_path / "drop_zero.yaml"
     path.write_text("refinement:\n  drop_zero_observation_frames: true\n")
@@ -113,7 +124,7 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     assert flatten(load_config())["input_format"] == "pinhole"
     args = parse_args(["--dataset", "images", "--output_dir", "out", "--config",
                        str(DEFAULT_CONFIG.parent / "configs/dualfisheye.yaml")])
-    assert args.input_format == "dualfisheye" and args.mode == "lite"
+    assert args.input_format == "dualfisheye" and args.prior_provider == "loma"
     assert args.dualfish_pinhole_size == 1024 and args.dualfish_bridge_pose_conditioning
     assert args.dualfish_source_max_side == 0
     assert args.dualfish_pinhole_max_size == 2048 and args.dualfish_pinhole_fov == 110
@@ -129,7 +140,7 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     for sequence_order in ("temporal", "appearance"):
         path = tmp_path / f"dualfish_{sequence_order}.yaml"
         path.write_text(
-            "pipeline:\n  mode: lite\ninput:\n  format: dualfisheye\n"
+            "prior:\n  provider: loma\ninput:\n  format: dualfisheye\n"
             f"dualfisheye:\n  sequence_order: {sequence_order}\n"
             "bae:\n  optimize_intrinsics: false\n"
         )
@@ -139,7 +150,7 @@ def test_dualfisheye_configuration_is_opt_in_and_requires_supported_workflow(tmp
     with pytest.raises(ValueError, match="dualfisheye.sequence_order"):
         load_config(path)
     for text in ("input:\n  format: dualfisheye\n",
-                 "pipeline:\n  mode: lite\n  input_order: unordered\ninput:\n  format: dualfisheye\n"):
+                 "prior:\n  provider: loma\npipeline:\n  input_order: unordered\ninput:\n  format: dualfisheye\n"):
         path = tmp_path / "unsupported.yaml"
         path.write_text(text)
         with pytest.raises(ValueError, match="requires"):
@@ -198,15 +209,14 @@ def test_dualfisheye_manual_size_cannot_silently_exceed_output_cap(tmp_path):
         load_config(path)
 
 
-@pytest.mark.parametrize("input_format,mode", [("pinhole", "standard"), ("pinhole", "lite"), ("dualfisheye", "lite")])
+@pytest.mark.parametrize("input_format,provider", [("pinhole", "vggsfm"), ("pinhole", "loma"), ("dualfisheye", "loma")])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_matrix_free_normal_is_a_shared_bae_option(tmp_path, input_format, mode, enabled):
+def test_matrix_free_normal_is_a_shared_bae_option(tmp_path, input_format, provider, enabled):
     from ffba.config import save_resolved_config
-    from ffba.refinement_config import GluemapSpvRefineConfig, _make_refine_args
 
     path = tmp_path / "matrix_free.yaml"
     path.write_text(yaml.safe_dump({
-        "pipeline": {"mode": mode}, "input": {"format": input_format},
+        "prior": {"provider": provider}, "input": {"format": input_format},
         "bae": {"matrix_free_normal": enabled, "optimize_intrinsics": False},
     }))
     args = parse_args(["--dataset", "images", "--output_dir", str(tmp_path), "--config", str(path)])
@@ -429,5 +439,6 @@ def test_help_does_not_require_torch():
         [sys.executable, "-c", code], check=False, cwd=root, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
-    assert "--mode" in result.stdout
+    assert "--prior_provider" in result.stdout
+    assert "--mode" not in result.stdout
     assert "--ba_backend" not in result.stdout

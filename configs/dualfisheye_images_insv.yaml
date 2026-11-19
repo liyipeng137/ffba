@@ -1,8 +1,9 @@
 # Existing synchronized frames, with calibration from the original video.
 # camera1/2 must retain original stream order and full-frame pixel orientation.
 pipeline:
-  mode: lite
   input_order: ordered
+prior:
+  provider: loma
 input:
   format: dualfisheye
 dualfisheye:

@@ -75,19 +75,22 @@ def save_intrinsics_artifacts(
     averaged_intrinsics,
     intrinsics_mapping,
     image_names,
+    initial_intrinsics_low=None,
 ):
     mapping_array = np.asarray(
         [intrinsics_mapping[idx] for idx in range(len(intrinsics_mapping))],
         dtype=np.int64,
     )
-    np.savez_compressed(
-        output_dir / "intrinsics_refine_inputs.npz",
+    arrays = dict(
         initial_intrinsics=initial_intrinsics.astype(np.float64, copy=False),
         averaged_intrinsics=averaged_intrinsics.astype(np.float64, copy=False),
         shared_global_intrinsic=averaged_intrinsics[0].astype(np.float64, copy=False),
         intrinsics_mapping=mapping_array,
         image_names=np.asarray(image_names),
     )
+    if initial_intrinsics_low is not None:
+        arrays["initial_intrinsics_low"] = initial_intrinsics_low
+    np.savez_compressed(output_dir / "intrinsics_refine_inputs.npz", **arrays)
 
 
 def summarize_numeric(values):

@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from types import SimpleNamespace
-from ffba.config import default_values
+from ffba.config import PRIOR_PROVIDERS, default_values
 import numpy as np
 
 CAMERA_MODEL = "SIMPLE_PINHOLE"
@@ -218,7 +218,7 @@ def _make_refine_args(config: GluemapSpvRefineConfig):
         and config.vggsfm_schedule_mode != "sift_first_sparse"
     ):
         raise ValueError("The formal VGGSfM pipeline always uses sparse centers")
-    if config.prior_provider not in {"vggsfm", "loma"}:
+    if config.prior_provider not in PRIOR_PROVIDERS:
         raise ValueError(f"Unsupported prior provider: {config.prior_provider}")
     if config.prior_provider == "loma":
         from ffba.matching.loma_execution import validate_execution

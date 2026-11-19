@@ -68,3 +68,7 @@ def main(argv=None):
     depth_dir = args.pop('depth')
     summary = run_correction(depth_dir=depth_dir, **args)
     print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

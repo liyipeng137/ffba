@@ -194,6 +194,7 @@ def run_pipeline(args):
         )
     summary = {
         "input_format": "dualfisheye",
+        "prior_provider": args.prior_provider,
         "input_type": args.dualfish_input_type,
         "profile": args.dualfish_profile,
         "input": input_report,

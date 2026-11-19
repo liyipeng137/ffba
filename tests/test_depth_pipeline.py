@@ -9,6 +9,7 @@ import pytest
 from PIL import Image
 
 from ffba.config import parse_args
+from ffba.depth.config import flatten, load_config
 from ffba.depth.pipeline import align_depth_to_work_image, run_depth_postprocess
 
 
@@ -35,8 +36,7 @@ def _scene(tmp_path):
     (model / "points3D.txt").write_text("\n".join(
         f"{pid} {x} {y} {z} 100 100 100 0 10 {pid-1} 30 {pid-1} 90 {pid-1}"
         for pid, (x, y, z) in enumerate(xyz, 1)) + "\n")
-    args = parse_args(["--dataset", str(images), "--output_dir", str(tmp_path / "out")])
-    args.depth_postprocess_enabled = True
+    args = SimpleNamespace(**flatten(load_config()))
     # These fixtures exercise the legacy correction/repair chain with only 16
     # anchors. The separate admission cases below enable the conservative gate.
     args.depth_postprocess_fusion_admission_enabled = False
@@ -182,9 +182,8 @@ def test_no_admitted_frames_fails_before_fusion_or_lingbot(tmp_path, monkeypatch
     assert json.loads((output / 'manifest.json').read_text())['status'] == 'failed'
 
 
-def test_ordinary_pipeline_runs_optional_stage_after_refinement(tmp_path, monkeypatch):
+def test_reconstruction_finishes_at_refinement(tmp_path, monkeypatch):
     from ffba import pipeline
-    import ffba.depth.pipeline as depth_pipeline
 
     args = parse_args(["--dataset", "frames", "--output_dir", str(tmp_path)])
     events = []
@@ -198,37 +197,52 @@ def test_ordinary_pipeline_runs_optional_stage_after_refinement(tmp_path, monkey
     monkeypatch.setattr(pipeline, "write_stage_a_summary", lambda *a: None)
     monkeypatch.setattr(pipeline, "run_merg3r_coarse_stage", lambda *a: (state, {"seconds": 0}))
     monkeypatch.setattr(pipeline, "run_gluemap_spv_refinement", lambda *a: (events.append("BA") or result))
-    monkeypatch.setattr(depth_pipeline, "validate_depth_postprocess_runtime", lambda *a: events.append("preflight"))
-    monkeypatch.setattr(depth_pipeline, "run_pipeline_depth_postprocess", lambda *a: (events.append("depth") or {"enabled": True}))
     pipeline.run_pipeline(args)
     assert events == ["BA"]
-    args.depth_postprocess_enabled = True
-    events.clear()
-    pipeline.run_pipeline(args)
-    assert events == ["preflight", "BA", "depth"]
-    assert json.loads((tmp_path / "pipeline_run_summary.json").read_text())["depth_postprocess"]["enabled"]
+    summary = json.loads((tmp_path / "pipeline_run_summary.json").read_text())
+    assert summary["prior_provider"] == "vggsfm"
+    assert "mode" not in summary and "depth_postprocess" not in summary
 
 
-def test_pipeline_wrapper_keeps_initial_geometry_with_dropped_and_reordered_frames(tmp_path, monkeypatch):
-    import ffba.depth.pipeline as pipeline
+@pytest.mark.parametrize("legacy", [False, True])
+def test_standalone_postprocess_reads_retained_camera_geometry_and_masks_by_name(tmp_path, monkeypatch, legacy):
+    from ffba.depth import pipeline
+    from ffba.reporting.statistics import save_intrinsics_artifacts
+    from run_depth import main
 
-    names = [f"frame_{i:06d}.png" for i in range(3)]
-    matrices = np.repeat(np.eye(3)[None], 3, axis=0)
-    matrices[:, 0, 0] = [10, 20, 30]
-    state = SimpleNamespace(raw_depth=np.ones((3, 2, 2)),
-                            intrinsic_low=matrices, intrinsic_high=matrices * 2)
-    result = SimpleNamespace(image_names=[names[2], names[0]], refined_dir=tmp_path / "final",
-        stats={"frame_filtering": {"kept_indices": [2, 0], "dropped_indices": [1]},
-               "work_images": {"image_names": names, "images_dir": str(tmp_path / "images")},
-               "feature_masks": {"mask_paths": [f"mask_{i}.png" for i in range(3)]}})
+    names = ["nested/b.png", "a.png"]
+    low = np.repeat(np.eye(3)[None], 2, axis=0)
+    low[:, 0, 0] = [30, 10]
+    high = low.copy()
+    high[:, :2] *= 2
+    save_intrinsics_artifacts(tmp_path, high, high, {0: 0, 1: 0}, names, None if legacy else low)
+    (tmp_path / "refine_stats.json").write_text(json.dumps({
+        "depth_export": {"enabled": True}, "feature_masks": {"status": "complete"},
+        "work_images": {"image_names": ["a.png", "dropped.png", "nested/b.png"],
+                        "image_pyramid": {"enabled": True, "stage2_scale_factor": 2},
+                        "low_image_size_hw": [3, 4], "high_image_size_hw": [6, 8]},
+    }))
     calls = []
-    monkeypatch.setattr(pipeline, "run_depth_postprocess", lambda *a, **k: calls.append((a, k)) or {})
-    pipeline.run_pipeline_depth_postprocess(SimpleNamespace(), state, result, tmp_path)
-    args, kwargs = calls[0]
-    assert args[1] == result.refined_dir
-    assert kwargs["source_geometry"][names[2]]["low_intrinsic"][0][0] == 30
-    assert kwargs["source_geometry"][names[0]]["low_intrinsic"][0][0] == 10
-    assert kwargs["feature_masks"][names[2]] == "mask_2.png"
+    monkeypatch.setattr(pipeline, "validate_depth_postprocess_runtime", lambda args: None)
+    monkeypatch.setattr(pipeline, "run_depth_postprocess", lambda args, **kw: calls.append(kw) or {"outputs": {}})
+    main(["postprocess", "--ffba_output", str(tmp_path), "--output", str(tmp_path / "post")])
+    inputs, = calls
+    assert inputs["refined_colmap"] == tmp_path / "refined_gluemap_aba"
+    assert inputs["coarse_colmap"] == tmp_path / "coarse"
+    assert inputs["depth_dir"] == tmp_path / "pred_depth" and inputs["image_dir"] == tmp_path / "images"
+    assert set(inputs["source_geometry"]) == set(names)
+    for name, k_low, k_high in zip(names, low, high, strict=True):
+        np.testing.assert_array_equal(inputs["source_geometry"][name]["low_intrinsic"], k_low)
+        np.testing.assert_array_equal(inputs["source_geometry"][name]["high_intrinsic"], k_high)
+        assert inputs["feature_masks"][name] == tmp_path / "feature_masks" / (name + ".png")
+
+
+def test_standalone_postprocess_rejects_run_without_exported_depth(tmp_path):
+    from ffba.depth.pipeline import ffba_depth_inputs
+
+    (tmp_path / "refine_stats.json").write_text('{"depth_export": {"enabled": false}}')
+    with pytest.raises(ValueError, match="no exported feedforward depth"):
+        ffba_depth_inputs(tmp_path)
 
 
 def test_model_weight_change_invalidates_completed_depth_cache(tmp_path):

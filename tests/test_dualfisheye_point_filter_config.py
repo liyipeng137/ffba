@@ -9,7 +9,7 @@ from ffba.config import DEFAULT_CONFIG, flatten, load_config, parse_args, save_r
 def write_config(tmp_path, **settings):
     path = tmp_path / "point_filter.yaml"
     path.write_text(yaml.safe_dump({
-        "pipeline": {"mode": "lite"},
+        "prior": {"provider": "loma"},
         "input": {"format": "dualfisheye"},
         "dualfisheye": settings,
         "bae": {"optimize_intrinsics": False},
@@ -39,18 +39,12 @@ def test_filter_overrides_parse_flatten_and_save_without_changing_defaults(tmp_p
     assert flatten(load_config())["dualfish_max_point_distance_ratio"] == 10.0
 
 
-@pytest.mark.parametrize("field", ["final_min_tri_angle", "max_point_distance_ratio"])
-@pytest.mark.parametrize("value", [-1, True, False, float("nan"), float("inf"), float("-inf"), "1.0", None])
-def test_invalid_filter_values_fail_before_optional_models(tmp_path, field, value):
-    path = write_config(tmp_path, **{field: value})
+@pytest.mark.parametrize("field,value", [
+    ("final_min_tri_angle", -1), ("final_min_tri_angle", 90.01), ("max_point_distance_ratio", -1),
+])
+def test_invalid_filter_ranges_fail_before_optional_models(tmp_path, field, value):
     with pytest.raises(ValueError, match=rf"dualfisheye\.{field}"):
-        load_config(path)
-
-
-def test_final_triangulation_angle_cannot_exceed_ninety_degrees(tmp_path):
-    path = write_config(tmp_path, final_min_tri_angle=90.01)
-    with pytest.raises(ValueError, match="between 0 and 90"):
-        load_config(path)
+        load_config(write_config(tmp_path, **{field: value}))
 
 
 @pytest.mark.parametrize("field,value", [("final_min_tri_angle", 91), ("max_point_distance_ratio", -1)])

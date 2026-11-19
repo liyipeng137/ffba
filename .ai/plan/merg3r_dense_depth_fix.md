@@ -12,7 +12,7 @@
 
 ### 工具（已落地）
 
-- `scripts/diagnose_depth_pose_consistency.py`：读 refined COLMAP + `pred_depth` + 可选 coarse，自包含解析 COLMAP（.bin/.txt，不依赖 pycolmap）。对每个 BA 点观测算 `r = z_ba / d_ff`，输出逐帧 ratio 统计、帧内 CV、空间平面 R²、错层 world spread、Sim3(coarse→refined) 形变，并给出 `global_scalar / per_frame_scalar / per_frame_smooth_field / model_based` 建议。
+- `python -m ffba.depth.diagnostics`：读 refined COLMAP + `pred_depth` + 可选 coarse，自包含解析 COLMAP（.bin/.txt，不依赖 pycolmap）。对每个 BA 点观测算 `r = z_ba / d_ff`，输出逐帧 ratio 统计、帧内 CV、空间平面 R²、错层 world spread、Sim3(coarse→refined) 形变，并给出 `global_scalar / per_frame_scalar / per_frame_smooth_field / model_based` 建议。
 - `scripts/apply_per_frame_scale.py`：`--mode {scalar,affine,inv_affine}`。每帧从锚点鲁棒拟合（scalar=median(z/d)；affine=z~a·d+b；inv_affine=1/z~a·(1/d)+b），带 clamp / 少锚点回退 / affine 病态（深度跨度不足）回退 scalar / 正性保护；打印 affine-vs-scalar 残差对比；输出三格式 depth（对齐 `MERG3R/algos/utils.py::export_prediction_depth_maps`：`depth_npy/ depth_u16/ depth_vis/`）。
 
 ### 诊断结果（原始 pred_depth；390 帧，refined = bae huber δ=1.0/gate=1.0）

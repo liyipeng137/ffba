@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image
 import yaml
 
-from ffba.config import DEFAULT_CONFIG, load_config
+from ffba.depth.config import DEFAULT_CONFIG, load_config
 from .storage import FileHasher, QualityFailure, StageStore, write_json
 
 
@@ -97,9 +97,8 @@ def _identity(config, scene, hasher, from_corrected=None):
     sources.extend(ROOT.joinpath('ffba/depth', name) for name in (
         'colmap.py', 'correction.py', 'correct.py', 'layering.py', 'admission.py',
         'fusion.py', 'projection.py'))
-    sources.extend((ROOT / 'config.yaml', ROOT / 'ffba/config.py'))
+    sources.extend((DEFAULT_CONFIG, ROOT / 'ffba/depth/config.py', ROOT / 'ffba/config_io.py'))
     correction = dict(config['depth_postprocess'])
-    correction.pop('enabled', None)
     if not config['global_depth']['repair']['enabled']:
         correction.pop('lingbot', None)
     result = dict(inputs_sha256=inputs, global_depth=config['global_depth'],
@@ -526,13 +525,13 @@ def run(refined, images, output, config_path=DEFAULT_CONFIG, stage='all', from_c
     return results[names[-1]]
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, *, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('--ffba_output', type=Path, help='FFBA output containing refined_gluemap_aba/ and images/')
     parser.add_argument('--refined', type=Path, help='Final pinhole COLMAP model, including points3D')
     parser.add_argument('--image', type=Path, help='Working RGB directory matching COLMAP names')
     parser.add_argument('--output', required=True, type=Path, help='New output directory')
-    parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG, help='Formal partial YAML override')
+    parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG, help='Partial override of configs/depth.yaml')
     parser.add_argument('--from_corrected', type=Path,
                         help='Reuse existing full-grid corrected depth_npy/ in a new output; no model/scale inference')
     parser.add_argument('--stage', choices=(*STAGES, 'all'), default='all', help='Run through this stage, reusing verified earlier stages')

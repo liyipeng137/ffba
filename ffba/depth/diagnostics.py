@@ -313,3 +313,7 @@ def main(argv=None):
     print(f"   {reason}")
     print(f"\n outputs: {out/'diag_summary.json'}, {out/'per_frame.csv'}")
     print("===========================================")
+
+
+if __name__ == "__main__":
+    main()

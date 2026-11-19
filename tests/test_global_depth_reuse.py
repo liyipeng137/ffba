@@ -145,6 +145,8 @@ def test_reuse_output_cannot_overwrite_or_live_inside_source(tmp_path, monkeypat
 
 
 def test_cli_forwards_explicit_corrected_source_without_model_setup(tmp_path, monkeypatch):
+    from run_depth import main
+
     model, images, corrected, config, _ = _fixture(tmp_path)
     captured = {}
 
@@ -155,9 +157,9 @@ def test_cli_forwards_explicit_corrected_source_without_model_setup(tmp_path, mo
 
     monkeypatch.setattr(pipeline, "run", run)
     output = tmp_path / "out"
-    assert pipeline.main(["--refined", str(model), "--image", str(images),
-                          "--output", str(output), "--config", str(config),
-                          "--stage", "correct", "--from_corrected", str(corrected)]) == {"fixture": True}
+    argv = ["--refined", str(model), "--image", str(images), "--output", str(output),
+            "--config", str(config), "--stage", "correct", "--from_corrected", str(corrected)]
+    assert main(["global", *argv]) == {"fixture": True}
     assert captured["from_corrected"] == corrected
     assert captured["stage"] == "correct"
 

@@ -1,18 +1,17 @@
-import argparse
-import ast
-from dataclasses import dataclass, field, fields
 import json
-import logging
-import os
+import runpy
 from pathlib import Path
 import sys
-import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
+import ffba
+from ffba.matching import sift
+from ffba.refinement_config import GluemapSpvRefineConfig, _make_refine_args
+from ffba.reporting import artifacts
 from utils import loma_prior as loma
 
 
@@ -382,60 +381,14 @@ def test_real_triangulation_builds_three_view_tracks(tmp_path):
     assert audit["by_sift_support_length_histogram"]["untried"] == {3: 100}
 
 
-def _load_definitions(filename, names, namespace):
-    """Exercise actual config functions without unrelated CUDA model imports."""
-    if names & {"GluemapSpvRefineConfig", "GluemapSpvRefineResult", "_make_refine_args"}:
-        config_names = names & {"GluemapSpvRefineConfig", "GluemapSpvRefineResult", "_make_refine_args"}
-        if filename != "ffba/refinement_config.py":
-            _load_definitions("ffba/refinement_config.py", config_names, namespace)
-            names = names - config_names
-    path = Path(__file__).resolve().parents[1] / filename
-    tree = ast.parse(path.read_text())
-    definitions = [
-        node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
-    ]
-    exec(
-        compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"),
-        namespace,
-    )
-    return namespace
-
-
-def _config_namespace():
-    ns = {
-        "__name__": __name__,
-        "dataclass": dataclass,
-        "field": field,
-        "fields": fields,
-        "default_values": __import__("ffba.config", fromlist=["default_values"]).default_values,
-        "SimpleNamespace": SimpleNamespace,
-        "Path": Path,
-        "np": np,
-        "CAMERA_MODEL": "SIMPLE_PINHOLE",
-        "S_DATABASE_MODE": "sift",
-        "QUERY_SOURCE": "aliked",
-        "GROUP_STRATEGY": "pose",
-        "TRACKER_INPUT": "1024",
-    }
-    return _load_definitions(
-        "ffba/refinement.py",
-        {"GluemapSpvRefineConfig", "_make_refine_args"},
-        ns,
-    )
-
-
 def test_provider_config_preserves_vggsfm_and_disallows_hidden_loma_cap():
-    ns = _config_namespace()
-    Config = ns["GluemapSpvRefineConfig"]
-    make = ns["_make_refine_args"]
-    legacy = make(Config(path_tracker="tracker", bae_max_observations=2_000_000))
+    legacy = _make_refine_args(GluemapSpvRefineConfig(path_tracker="tracker", bae_max_observations=2_000_000))
     assert legacy.prior_provider == "vggsfm"
     assert legacy.bae_max_observations == 2_000_000
+    assert legacy.bae_optimize_intrinsics
     assert not legacy.build_virtual_tracks
-    loma_args = make(
-        Config(path_tracker="not-used", prior_provider="loma", ba_backend="bae")
+    loma_args = _make_refine_args(
+        GluemapSpvRefineConfig(path_tracker="not-used", prior_provider="loma", ba_backend="bae")
     )
     assert loma_args.bae_max_observations == 0
     assert loma_args.loma_pair_selection == "sift_guided"
@@ -444,6 +397,9 @@ def test_provider_config_preserves_vggsfm_and_disallows_hidden_loma_cap():
         loma_args.loma_insufficient_neighbors,
         loma_args.loma_untried_neighbors,
     ) == (3, 5, 5)
+    assert (loma_args.loma_match_batch_size, loma_args.loma_extract_batch_size,
+            loma_args.loma_preprocess_workers, loma_args.loma_geometry_workers,
+            loma_args.loma_feature_cache) == (2, 4, 4, 4, "cuda")
     assert not loma_args.build_virtual_tracks
     settings = dict(
         loma_match_batch_size=8,
@@ -452,8 +408,8 @@ def test_provider_config_preserves_vggsfm_and_disallows_hidden_loma_cap():
         loma_geometry_workers=4,
         loma_feature_cache="cuda",
     )
-    configured = make(
-        Config(
+    configured = _make_refine_args(
+        GluemapSpvRefineConfig(
             path_tracker="",
             prior_provider="loma",
             ba_backend="bae",
@@ -463,8 +419,8 @@ def test_provider_config_preserves_vggsfm_and_disallows_hidden_loma_cap():
     )
     assert {name: getattr(configured, name) for name in settings} == settings
     with pytest.raises(ValueError, match="preprocess_workers"):
-        make(
-            Config(
+        _make_refine_args(
+            GluemapSpvRefineConfig(
                 path_tracker="",
                 prior_provider="loma",
                 ba_backend="bae",
@@ -472,8 +428,8 @@ def test_provider_config_preserves_vggsfm_and_disallows_hidden_loma_cap():
             )
         )
     with pytest.raises(ValueError, match="no observation cap"):
-        make(
-            Config(
+        _make_refine_args(
+            GluemapSpvRefineConfig(
                 path_tracker="",
                 prior_provider="loma",
                 ba_backend="bae",
@@ -481,25 +437,7 @@ def test_provider_config_preserves_vggsfm_and_disallows_hidden_loma_cap():
             )
         )
     with pytest.raises(ValueError, match="BAE only"):
-        make(Config(path_tracker="", ba_backend="ceres"))
-
-
-def test_cli_default_provider_and_intrinsics_can_be_disabled(tmp_path):
-    from ffba.config import parse_args
-    defaults = parse_args(["--dataset", "images", "--output_dir", "out"])
-    assert defaults.prior_provider == "vggsfm"
-    assert defaults.bae_optimize_intrinsics is True
-    assert (defaults.loma_match_batch_size, defaults.loma_extract_batch_size,
-            defaults.loma_preprocess_workers, defaults.loma_geometry_workers,
-            defaults.loma_feature_cache) == (2, 4, 4, 4, "cuda")
-    config = tmp_path / "config.yaml"
-    config.write_text("bae:\n  optimize_intrinsics: false\n")
-    args = parse_args(["--dataset", "images", "--output_dir", "out",
-                       "--mode", "lite", "--config", str(config)])
-    assert args.prior_provider == "loma"
-    assert args.loma_pair_selection == "sift_guided"
-    assert args.bae_max_observations == 0
-    assert args.bae_optimize_intrinsics is False
+        _make_refine_args(GluemapSpvRefineConfig(path_tracker="", ba_backend="ceres"))
 
 
 @pytest.mark.parametrize(
@@ -507,7 +445,7 @@ def test_cli_default_provider_and_intrinsics_can_be_disabled(tmp_path):
     [(False, False, False), (True, True, False), (False, False, True)],
 )
 def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
-    tmp_path, monkeypatch, has_depth, drop_middle, prune_pairs
+    tmp_path, monkeypatch, merge_databases, has_depth, drop_middle, prune_pairs
 ):
     """Actual orchestration/DB merge, synthetic inference and stubbed BA solver."""
     pycolmap = pytest.importorskip("pycolmap")
@@ -516,19 +454,10 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
     sift_features = [
         {"keypoints": feature["keypoints"][:10]} for feature in feature_data
     ]
-    ns = _config_namespace()
-    core_ns = {"np": np}
-    _load_definitions(
-        "ffba/matching/sift.py",
-        {
-            "canonicalize_pair_array",
-            "build_temporal_pairs",
-            "build_sift_candidate_pairs",
-        },
-        core_ns,
-    )
     ref = SimpleNamespace(
-        **{key: value for key, value in core_ns.items() if callable(value)}
+        canonicalize_pair_array=sift.canonicalize_pair_array,
+        build_temporal_pairs=sift.build_temporal_pairs,
+        build_sift_candidate_pairs=sift.build_sift_candidate_pairs,
     )
     ref._ensure_gluemap_imports = lambda: None
     ref._lazy_import_pycolmap = lambda: pycolmap
@@ -662,19 +591,8 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
         return original_run(*args, **kwargs, backend=SyntheticBackend(feature_data))
 
     monkeypatch.setattr(loma, "run_loma_prior", run)
-    native_merge = {
-        "pycolmap": pycolmap,
-        "os": os,
-        "np": np,
-        "logger": logging.getLogger(__name__),
-    }
-    _load_definitions(
-        "third_party/gluemap/gluemap/utils/colmap.py",
-        {"merge_colmap_databases", "_remap_matches_to_output_pair"},
-        native_merge,
-    )
     module = ModuleType("gluemap.utils.colmap")
-    module.merge_colmap_databases = native_merge["merge_colmap_databases"]
+    module.merge_colmap_databases = merge_databases
     monkeypatch.setitem(sys.modules, "gluemap.utils.colmap", module)
 
     def refine(args, _pycolmap, output, image_names, *_args, image_dir):
@@ -710,27 +628,16 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
         )
 
     ref.run_merg3r_augmented_refinement_loop = refine
-    ns.update(
-        build_scheduling_order=__import__("ffba.matching.scheduling", fromlist=["build_scheduling_order"]).build_scheduling_order,
-        resolve_group_strategy=__import__("ffba.matching.scheduling", fromlist=["resolve_group_strategy"]).resolve_group_strategy,
-        ref=ref,
-        time=time,
-        json=json,
-        _save_work_images=lambda *_args, **_kwargs: (tmp_path, names),
-        _write_json=__import__("ffba.reporting.artifacts", fromlist=["_write_json"])._write_json,
-        export_prediction_depth_maps=lambda *_args, **_kwargs: {"test_export": True},
-        _prepare_matching_masks=lambda *_args: (None, None, None),
-        torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
-    )
-    _load_definitions(
-        "ffba/refinement.py",
-        {
-            "GluemapSpvRefineResult",
-            "_debug",
-            "run_gluemap_spv_refinement",
-        },
-        ns,
-    )
+    # Exercise the real orchestration and SQLite merge in a process that may lack PyTorch.
+    with monkeypatch.context() as imports:
+        imports.setattr(ffba, "api", ref, raising=False)
+        imports.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+        imports.setitem(sys.modules, "ffba.reporting.depth", SimpleNamespace(
+            export_prediction_depth_maps=lambda *args, **kwargs: {"test_export": True},
+        ))
+        imports.setattr(artifacts, "_save_work_images", lambda *args, **kwargs: (tmp_path, names))
+        refinement_path = Path(ffba.__file__).with_name("refinement.py")
+        refine_pipeline = runpy.run_path(str(refinement_path))["run_gluemap_spv_refinement"]
     state = SimpleNamespace(
         high_images=np.zeros((3, 3, 480, 640)),
         high_image_size_hw=(480, 640),
@@ -746,7 +653,7 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
         high_image_names=names,
         image_pyramid=None,
     )
-    config = ns["GluemapSpvRefineConfig"](
+    config = GluemapSpvRefineConfig(
         path_tracker="DO_NOT_LOAD",
         prior_provider="loma",
         ba_backend="bae",
@@ -763,7 +670,7 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
         loma_geometry_workers=2 if has_depth else 1,
         loma_feature_cache="cpu",
     )
-    result = ns["run_gluemap_spv_refinement"](state, tmp_path, config)
+    result = refine_pipeline(state, tmp_path, config)
     assert events == ["sift", "loma", "refine"]
     assert result.image_names == selected_names
     assert result.stats["prior_provider"] == "loma"

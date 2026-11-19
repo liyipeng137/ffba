@@ -4,14 +4,14 @@
 
 ## 项目与阅读顺序
 
-FeedForwardWithBA（FFBA）将 Pi3X 前馈预测或已有相机初值，与 SIFT、VGGSfM／LoMa 和 BAE 结合，输出 COLMAP 稀疏模型。支持普通 pinhole 图片和双鱼眼输入；普通图片可选运行 BA 后 depth 校正与修复。已完成的 pinhole 模型另有手动 Pi3X 全局 depth 入口，不会由重建流程自动调用。
+FeedForwardWithBA（FFBA）将 Pi3X 前馈预测或已有相机初值，与 SIFT、VGGSfM／LoMa 和 BAE 结合，输出 COLMAP 稀疏模型。支持普通 pinhole 图片和双鱼眼输入；普通图片完成重建后，`run_depth.py` 提供前馈 depth 校正修复和手动 Pi3X 全局 depth 两条独立流程。
 
 普通图片的 `initialization.feedforward.model` 可选择 `pi3x / vggt_omega / solv3r`，默认 Pi3X。
 SOLV3R 使用全图 Offline、默认64次更新，直接复用FFBA low，使用ray-fitting pose及共享内参；首版仅接 pose/K。
 SOLV3R没有独立预处理或long_side配置；输入由stage1_downscale_n/stage1_multiple控制，multiple须为14的倍数。
 low/high已裁切到相同视场，K仅按low→high比例映射，不能再重复扣crop偏移。
 原始 depth/confidence 仅保存在 `solv3r_initialization/` 供诊断，不进入 `state.raw_depth`、
-projected-overlap 或 BA 后 depth 后处理。standard 的分组回退必须明确记录。
+projected-overlap 或 BA 后 depth 后处理。VGGSfM 的分组回退必须明确记录。
 
 开始任务时先检查 `git status --short --branch`，保留用户已有改动。阅读 [README.md](README.md) 对应章节和 [config.yaml](config.yaml)，再查看本次涉及的模块与测试。当前代码和配置是实现事实；`docs/`、`.ai/plan/`、`.ai/summary/` 和旧交接记录用于理解背景，实验方案不能直接视为已实现功能。
 
@@ -33,12 +33,13 @@ python run.py --help
 python -u run.py \
   --dataset /path/to/images \
   --output_dir /kiri/tmp/ffba/new_run \
-  --mode lite --input_order ordered
+  --prior_provider loma --input_order ordered
 ```
 
-- `standard`：SIFT + VGGSfM；`lite`：SIFT + LoMa。默认是 `standard + ordered`。
+- S 固定为 SIFT，`prior.provider` 选择 `vggsfm` 或 `loma`。普通图片默认 `vggsfm + ordered`。
+- 新增 prior 时，在 `ffba.config.PRIOR_PROVIDERS` 注册名称，并在 `ffba/refinement.py` 接入对应的匹配实现。
 - `--prior_transforms_json /path/to/transforms.json` 导入 Nerfstudio pose/K 作为初值，跳过 Pi3X，不生成前馈 depth；BA 仍会更新相机。
-- 双鱼眼从 `configs/dualfisheye*.yaml` 选择输入类型和采集方案，使用 `lite + ordered`；具体命令见 README。
+- 双鱼眼从 `configs/dualfisheye*.yaml` 选择输入类型和采集方案，使用 `loma + ordered`；具体命令见 README。
 - CUDA 前馈入口在导入 torch／GPU 管道前设置默认 `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:1024`，保留外部显式设置。维持 `run.py` 的导入顺序；自定义 Python 编排也应先调用 `ffba.runtime.configure_pi3x_cuda_allocator(args)`。
 - Pi3X 仍 OOM 时可在实验配置中增大 `input.stage1_downscale_n`，减少前馈尺寸；记录实际值，不能把分辨率改变隐藏在质量对照中。
 
@@ -47,7 +48,7 @@ python -u run.py \
 | 位置 | 职责 |
 | --- | --- |
 | `run.py` | 唯一正式重建入口；`run.sh` 只转发参数 |
-| `scripts/generate_global_depth.py`、`ffba/depth/generation/` | 已有最终 BA 模型的手动 Pi3X 全局 depth、有效 mask、可选TSDF；不自动接入 `run.py` |
+| `run_depth.py`、`configs/depth.yaml`、`ffba/depth/` | 独立的 `postprocess` 和 `global` 深度管道及默认配置 |
 | `ffba/config.py`、`config.yaml`、`configs/` | 配置加载、schema、校验、默认值和局部覆盖 |
 | `ffba/pipeline.py` | 普通图片流程调度 |
 | `ffba/initialization/`、`ffba/types.py` | 图片与 DINO、Pi3X／pose 导入、子集划分、Sim3 对齐、Stage A 状态 |
@@ -61,16 +62,16 @@ python -u run.py \
 | `ffba/reporting/` | 统计与产物导出 |
 | `tests/` | 本项目回归测试 |
 
-普通图片最终模型在 `<output_dir>/refined_gluemap_aba/`，主要报告为 `refine_stats.json`、`final_point_filter.json` 和 `pipeline_run_summary.json`；双鱼眼模型在 `<output_dir>/reconstruction/sparse/`，报告为 `reconstruction/refinement_report.json` 和顶层 `summary.json`。普通 depth 后处理产物在 `<output_dir>/depth_postprocess/`，以 manifest／summary 中的状态和来源为准。
+普通图片最终模型在 `<output_dir>/refined_gluemap_aba/`，主要报告为 `refine_stats.json`、`final_point_filter.json` 和 `pipeline_run_summary.json`；双鱼眼模型在 `<output_dir>/reconstruction/sparse/`，报告为 `reconstruction/refinement_report.json` 和顶层 `summary.json`。普通 depth 后处理产物在独立命令的 `--output` 目录，以 manifest／summary 中的状态和来源为准。
 
 新逻辑放进对应 `ffba/` 模块，保持现有代码风格与可选依赖的延迟加载。`ffba/api.py` 是已有能力的导出层。`scripts/`、部分 `utils/` 及 `algos/lingbot_depth_refine.py` 包含独立工具或兼容入口，不要在兼容脚本中重复实现正式算法。第三方适配优先放在本项目模块；确需修改 `third_party/` 时检查实际导入路径，避免改到未使用的副本。
 
 ## 配置修改
 
-- 默认值只来自根 `config.yaml`；`--config experiment.yaml` 可只写需要覆盖的字段。优先级为默认配置 → 实验 YAML → CLI 的 `mode/input_order`。
+- 重建默认值来自根 `config.yaml`，深度默认值来自 `configs/depth.yaml`。各入口的 `--config` 接受对应的局部覆盖。重建 CLI 的 `prior_provider/input_order` 优先。
 - SOLV3R 参数位于 `initialization.feedforward.solv3r`，权重只读取明确本地文件或已有离线缓存；不要改回机器相关的源码路径。原始解码结果与共享 K 反投影点图不是同一几何，不得混称。SOLV3R模型内部编码器不能替代现有DINO检索。
-- `run.py` CLI 仅有 `--config`、`--dataset`、`--output_dir`、`--prior_transforms_json`、`--input_order`、`--mode`。手动全局 depth CLI 仅暴露输入／输出路径、`--config` 和 `--stage`；算法使用 `global_depth`，设备复用 `runtime.device`。不恢复历史散落的算法 CLI 开关。
-- 新增配置时同步 `ffba/config.py` 的 `FIELD_MAP`、`FIELD_TYPES` 和必要校验，再接入相关配置适配（普通 refinement 为 `ffba/refinement_config.py`）及运行模块。补配置传递测试；避免新增独立硬编码默认值。
+- `run.py` CLI 仅有 `--config`、`--dataset`、`--output_dir`、`--prior_transforms_json`、`--input_order`、`--prior_provider`。手动全局 depth CLI 仅暴露输入／输出路径、`--config` 和 `--stage`；算法使用 `global_depth`，设备复用 `runtime.device`。不恢复历史散落的算法 CLI 开关。
+- 新增重建配置时同步 `ffba/config.py` 的 `FIELD_MAP`、`FIELD_TYPES` 和必要校验，再接入相关配置适配（普通 refinement 为 `ffba/refinement_config.py`）及运行模块。补配置传递测试；避免新增独立硬编码默认值。
 - 未知字段、重复键、类型和范围错误应在模型加载前明确报错。`resolved_config.yaml` 是带运行元数据的审计输出，不作为输入覆盖文件。
 
 ## 数据与几何约定
@@ -90,20 +91,20 @@ python -u run.py \
 - 普通图片 `refinement.drop_zero_observation_frames` 默认关闭。开启后每轮 BA／该轮观测清理后永久移除零3D观测的单图 image/frame，再进入下一轮；保留仍有1条观测的帧。最终点过滤后不额外删帧，因此最终仍可能新产生零观测帧。
 - 双鱼眼当前默认 `pinhole_size: 1024`、固定工作 K、十视图绑定 rig；改变投影尺寸、FOV、源标定或外参优化范围会改变重建条件，需明确记录并使用对应测试。
 - SOLV3R仅用于普通图片初始化；双鱼眼要求Pi3X，手动全局depth入口不受该前馈来源选项影响。已有pose输入始终跳过前馈模型。Pi3X allocator默认值不注入其他前馈来源；OOM不得静默触发分块或降分辨率。
-- `person.enabled`、`sky.enabled` 默认关闭；depth 后处理也默认关闭。具体默认值以当前 YAML 为准，修改默认行为时同步 README 和相关验证。
+- `person.enabled`、`sky.enabled` 默认关闭。深度处理由独立入口启动。具体默认值以当前 YAML 为准，修改默认行为时同步 README 和相关验证。
 
 ## Depth 后处理边界
 
-正式顺序为：最终稀疏模型 → 校正前馈 depth／错层检测 → 融合准入 → 可信帧 TSDF → 被排除帧回投 → LingBot 修复 → 合并最终 depth。统一独立入口为 `scripts/postprocess_depth.py`。
+正式顺序为：最终稀疏模型 → 校正前馈 depth／错层检测 → 融合准入 → 可信帧 TSDF → 被排除帧回投 → LingBot 修复 → 合并最终 depth。使用 `run_depth.py postprocess --ffba_output <run> --output <depth_out>`。
 
 - 准入状态为 `trusted/rejected/unknown`，只有 trusted 可以融合。默认8×8网格至少8格，即 `min_grid_coverage: 0.125`；其余锚点／残差阈值及 TSDF 参数见 YAML。
 - 准入开启时，实际融合／修复名单是 `admission/exclude_frames.txt`；`correction/layering_frames.txt` 只是原错层检测名单。不能混用；核对 TSDF 的实际融合名单和 `.fusion.json`。
 - 正式管道缺失几何引导、空几何或修复结果不完整时会报错；历史529实验的仓库外“跳过无引导帧”脚本不是已实现的正式能力。
 - 缓存绑定输入、模型、配置和实现身份。改变条件或有未完成产物时使用新目录，不能通过删除失败标记或伪造完成状态复用结果。
 
-手动全局 depth 使用 `scripts/generate_global_depth.py --ffba_output <run> --output <new_run>`，或显式 `--refined` 与 `--image`；具体见 [使用说明](docs/global_depth.md)。它读取最终 BA pose/K 和对应 RGB，按共视分块运行本仓库 vendored Pi3X，仅使用离线已有权重，不自动下载、不改变 SfM 结果。默认块大小64、context16、长边504；主交付是精校正后的 Pi3X 整图 depth，原始前馈块、尺度校正、诊断、可选mesh与导出有各自记录。
+手动全局 depth 使用 `run_depth.py global --ffba_output <run> --output <new_run>`，或显式 `--refined` 与 `--image`；具体见 [使用说明](docs/global_depth.md)。它读取最终 BA pose/K 和对应 RGB，按共视分块运行本仓库 vendored Pi3X，仅使用离线已有权重，不自动下载、不改变 SfM 结果。默认块大小64、context16、长边504；主交付是精校正后的 Pi3X 整图 depth，原始前馈块、尺度校正、诊断、可选mesh与导出有各自记录。
 
-- `global_depth` 默认值只来自根配置，并保持 `FIELD_MAP/FIELD_TYPES`、范围校验和测试同步。`depth_postprocess` 中的尺度校正和 LingBot 选项供其复用，但不会因此打开原重建管道的 depth 后处理。
+- `global_depth` 和 `depth_postprocess` 的默认值来自 `configs/depth.yaml`。字段及范围校验在 `ffba/depth/config.py`，全局 depth 复用其中的尺度校正和 LingBot 选项。
 - 质量检查以诊断为主：证据不足、低覆盖、局部边缘误差和较差P90仅 warning，保留该帧与全部有限正 depth。仅无任何有限正depth的空图与证据充分的大范围偏移可排除；两类都计入 `max_drop_ratio`，默认合计不超过注册帧数的5%。大范围检查默认相对偏差阈值0.20、异常比例0.60、最低广泛证据覆盖0.50；不得通过裁掉警告像素、忽略空图或静默丢帧来满足预算。
 - `pixel_threshold` 使用前馈网格像素，生产诊断根据 `global_depth.long_side` 换算；不按原始高分辨率图像直接套用2像素阈值。median/P90、support、coverage等保留为诊断参数。
 - `global_depth.tsdf.enabled` 默认 `true`，mesh是用于检查分层与形状的可选评估产物；不回投替换主depth，不执行强制二次QC或三轮重融合。关闭TSDF且关闭repair时，不应校验／加载Open3D。深度范围仅影响诊断与TSDF，不能截断主NPY。

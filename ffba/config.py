@@ -1,7 +1,6 @@
 """One configuration source for the formal pipeline, without GPU imports."""
 
 import argparse
-import math
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
@@ -9,72 +8,15 @@ from types import SimpleNamespace
 
 import yaml
 
+from ffba.config_io import lookup, read_config, validate_fields
+
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"
-
-
-class UniqueKeyLoader(yaml.SafeLoader):
-    """Reject duplicate keys instead of silently accepting the last value."""
-
-
-def _mapping(loader, node, deep=False):
-    result = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if not isinstance(key, str) or key in result:
-            raise ValueError(f"Configuration keys must be unique strings: {key!r}")
-        result[key] = loader.construct_object(value_node, deep=deep)
-    return result
-
-
-UniqueKeyLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping
-)
-
-
-def _read(path):
-    data = yaml.load(Path(path).read_text(), Loader=UniqueKeyLoader)
-    if not isinstance(data, dict):
-        raise ValueError("Configuration must be a YAML mapping")
-    return data
-
-
-def _merge(base, override, prefix=""):
-    for key, value in override.items():
-        path = f"{prefix}.{key}" if prefix else key
-        if key not in base:
-            raise ValueError(f"Unknown configuration field: {path}")
-        default = base[key]
-        if isinstance(default, dict):
-            if not isinstance(value, dict):
-                raise ValueError(f"{path} must be a mapping")
-            _merge(default, value, path)
-        else:
-            if value is None and path == "bae.final_huber_delta":
-                base[key] = value
-                continue
-            expected_type = FIELD_TYPES.get(path, type(default).__name__)
-            valid = type(value).__name__ == expected_type
-            if expected_type == "float":
-                valid = type(value) in (float, int)
-            if not valid:
-                raise ValueError(f"Invalid type for {path}: expected {expected_type}")
-            base[key] = value
-    return base
-
-
-def _lookup(config, path):
-    value = config
-    for key in path.split("."):
-        value = value[key]
-    return value
+PRIOR_PROVIDERS = ("vggsfm", "loma")
 
 
 def flatten(config):
-    values = {name: _lookup(config, path) for path, name in FIELD_MAP.items()}
+    values = {name: lookup(config, path) for path, name in FIELD_MAP.items()}
     values.update(FIXED)
-    values["input_order"] = config["pipeline"]["input_order"]
-    values["mode"] = config["pipeline"]["mode"]
-    values["prior_provider"] = {"standard": "vggsfm", "lite": "loma"}[values["mode"]]
     values["work_image_workers"] = values["image_pyramid_workers"]
     # Temporal settings are disabled by input semantics, not by DINO ordering.
     if values["input_order"] == "unordered":
@@ -83,30 +25,7 @@ def flatten(config):
 
 
 def validate(config):
-    leaves = {}
-
-    def walk(value, prefix=""):
-        if isinstance(value, dict):
-            for name, item in value.items():
-                walk(item, f"{prefix}.{name}" if prefix else name)
-        else:
-            leaves[prefix] = value
-
-    walk(config)
-    expected = set(FIELD_MAP) | {"pipeline.mode", "pipeline.input_order"}
-    if set(leaves) != expected:
-        raise ValueError(
-            f"Configuration schema mismatch: unknown={sorted(set(leaves) - expected)}, missing={sorted(expected - set(leaves))}"
-        )
-    for path, value in leaves.items():
-        kind = FIELD_TYPES[path]
-        if path == "bae.final_huber_delta" and value is None:
-            continue
-        valid = type(value).__name__ == kind
-        if kind == "float":
-            valid = type(value) in (int, float)
-        if not valid or (type(value) is float and not math.isfinite(value)):
-            raise ValueError(f"Invalid value/type for {path}: expected finite {kind}")
+    validate_fields(config, FIELD_TYPES, nullable=("bae.final_huber_delta",))
     choices = {
         "input.format": {"pinhole", "dualfisheye"},
         "dualfisheye.input_type": {"images", "insv"},
@@ -114,7 +33,7 @@ def validate(config):
         "dualfisheye.ground_camera": {"", "camera1", "camera2"},
         "dualfisheye.back_view": {"center", "left", "right", "up", "down"},
         "dualfisheye.sequence_order": {"temporal", "appearance"},
-        "pipeline.mode": {"standard", "lite"},
+        "prior.provider": PRIOR_PROVIDERS,
         "pipeline.input_order": {"ordered", "unordered"},
         "prior.vggsfm.group_strategy": {"projected_overlap", "sift_pose_dino"},
         "prior.loma.feature_cache": {"cpu", "cuda"},
@@ -128,12 +47,11 @@ def validate(config):
             "original_threshold",
         },
         "refinement.filter_reproj_error_type": {"angular", "pixel", "normalized"},
-        "depth_postprocess.mode": {"scalar", "affine", "inv_affine"},
         "bae.fix_gauge": {"none", "two_cams", "three_points", "two_cams_full"},
         "bae.robust_loss": {"none", "huber"},
     }
     for path, allowed in choices.items():
-        if _lookup(config, path) not in allowed:
+        if lookup(config, path) not in allowed:
             raise ValueError(f"{path} must be one of {sorted(allowed)}")
     values = flatten(config)
     positive = [
@@ -207,9 +125,9 @@ def validate(config):
         and values["final_bae_huber_delta"] <= 0
     ):
         raise ValueError("final_huber_delta must be positive or null")
-    if values["mode"] == "lite" and values["bae_max_observations"] > 0:
+    if values["prior_provider"] == "loma" and values["bae_max_observations"] > 0:
         raise ValueError(
-            "LoMa lite has no observation cap; set bae.max_observations to 0"
+            "LoMa has no observation cap; set bae.max_observations to 0"
         )
     if values["person_enabled"] and not values["person_detector"].strip():
         raise ValueError("person.detector must name a YOLO detector")
@@ -232,82 +150,6 @@ def validate(config):
         raise ValueError("refinement.final_min_tri_angle must be between 0 and 90 degrees (0 disables)")
     if values["max_point_distance_ratio"] < 0:
         raise ValueError("refinement.max_point_distance_ratio must be nonnegative (0 disables)")
-    for name in ("min_anchors", "detector_min_obs", "detector_min_observed",
-                 "detector_max_rounds", "projection_sparsify_stride"):
-        if values[f"depth_postprocess_{name}"] < 1:
-            raise ValueError(f"depth_postprocess.{name} must be positive")
-    for name in ("ratio_clip", "clamp"):
-        if values[f"depth_postprocess_{name}"] < 1:
-            raise ValueError(f"depth_postprocess.{name} must be at least 1")
-    for name in ("depth_min", "depth_max", "tsdf_voxel_length", "tsdf_sdf_trunc",
-                 "detector_outlier_rel", "detector_sep_ratio"):
-        if values[f"depth_postprocess_{name}"] <= 0:
-            raise ValueError(f"depth_postprocess.{name} must be positive")
-    for name in ("min_depth_span", "detector_k_sigma", "detector_per_round_cap"):
-        if values[f"depth_postprocess_{name}"] < 0:
-            raise ValueError(f"depth_postprocess.{name} must be nonnegative")
-    for name in ("detector_abs_floor", "detector_max_frac"):
-        if not 0 <= values[f"depth_postprocess_{name}"] <= 1:
-            raise ValueError(f"depth_postprocess.{name} must be between 0 and 1")
-    if values["depth_postprocess_depth_max"] <= values["depth_postprocess_depth_min"]:
-        raise ValueError("depth_postprocess.depth_max must exceed depth_min")
-    if values["depth_postprocess_detector_min_obs"] < 2:
-        raise ValueError("depth_postprocess.detector.min_obs must be at least 2")
-    if values["depth_postprocess_detector_sep_ratio"] < 1:
-        raise ValueError("depth_postprocess.detector.sep_ratio must be at least 1")
-    for name in ("min_anchors", "min_shared_anchors", "grid_size"):
-        if values[f"depth_postprocess_fusion_admission_{name}"] < 1:
-            raise ValueError(f"depth_postprocess.fusion_admission.{name} must be positive")
-    if values["depth_postprocess_fusion_admission_min_track_views"] < 2:
-        raise ValueError("depth_postprocess.fusion_admission.min_track_views must be at least 2")
-    if not 0 <= values["depth_postprocess_fusion_admission_min_grid_coverage"] <= 1:
-        raise ValueError("depth_postprocess.fusion_admission.min_grid_coverage must be between 0 and 1")
-    if not 0 <= values["depth_postprocess_fusion_admission_max_median_rel"] <= values["depth_postprocess_fusion_admission_max_p90_rel"]:
-        raise ValueError("depth_postprocess.fusion_admission requires 0 <= max_median_rel <= max_p90_rel")
-    if values["depth_postprocess_enabled"]:
-        if values["input_format"] != "pinhole":
-            raise ValueError("depth_postprocess.enabled is supported for pinhole input only")
-        if values["feedforward_model"] == "solv3r":
-            raise ValueError("SOLV3R depth is diagnostic-only; depth_postprocess.enabled is not supported")
-        if not values["depth_postprocess_lingbot_model"].strip():
-            raise ValueError("depth_postprocess.lingbot.model must name a model or local directory")
-    if not values["global_depth_checkpoint"].strip():
-        raise ValueError("global_depth.checkpoint must name an offline cached model or local checkpoint")
-    if values["global_depth_block_size"] < 2:
-        raise ValueError("global_depth.block_size must be at least 2")
-    if not 0 <= values["global_depth_context"] < values["global_depth_block_size"]:
-        raise ValueError("global_depth.context must be nonnegative and smaller than block_size")
-    if values["global_depth_long_side"] < 14 or values["global_depth_long_side"] % 14:
-        raise ValueError("global_depth.long_side must be a positive multiple of 14")
-    if not 0 <= values["global_depth_seed"] < 2**32:
-        raise ValueError("global_depth.seed must be between 0 and 2**32 - 1")
-    for name in ("min_anchors", "grid_size", "sample_long_side", "neighbors",
-                 "min_support_views", "min_overlap_pixels"):
-        if values[f"global_depth_quality_{name}"] < 1:
-            raise ValueError(f"global_depth.quality.{name} must be positive")
-    if not 2 <= values["global_depth_quality_min_support_views"] <= values["global_depth_quality_neighbors"]:
-        raise ValueError("global_depth.quality requires at least two independent support views and neighbors >= min_support_views")
-    for name in ("max_drop_ratio", "gross_rel_threshold", "gross_bad_ratio", "min_gross_coverage",
-                 "max_inconsistent_ratio"):
-        if not 0 <= values[f"global_depth_quality_{name}"] <= 1:
-            raise ValueError(f"global_depth.quality.{name} must be between 0 and 1")
-    for name in ("min_grid_coverage", "min_valid_ratio", "min_evaluated_ratio"):
-        if not 0 < values[f"global_depth_quality_{name}"] <= 1:
-            raise ValueError(f"global_depth.quality.{name} must be in (0, 1]")
-    if not 0 <= values["global_depth_quality_max_median_rel"] <= values["global_depth_quality_max_p90_rel"]:
-        raise ValueError("global_depth.quality requires 0 <= max_median_rel <= max_p90_rel")
-    for name in ("rel_threshold", "pixel_threshold"):
-        if values[f"global_depth_quality_{name}"] <= 0:
-            raise ValueError(f"global_depth.quality.{name} must be positive")
-    if values["global_depth_quality_rel_threshold"] >= 1:
-        raise ValueError("global_depth.quality.rel_threshold must be smaller than 1")
-    for name in ("voxel_length", "sdf_trunc", "depth_max", "min_valid_pixels"):
-        if values[f"global_depth_tsdf_{name}"] <= 0:
-            raise ValueError(f"global_depth.tsdf.{name} must be positive")
-    if not 0 <= values["global_depth_tsdf_depth_min"] < values["global_depth_tsdf_depth_max"]:
-        raise ValueError("global_depth.tsdf requires 0 <= depth_min < depth_max")
-    if values["global_depth_repair_enabled"] and not values["depth_postprocess_lingbot_model"].strip():
-        raise ValueError("global_depth.repair.enabled requires depth_postprocess.lingbot.model")
     if values["input_format"] == "dualfisheye":
         if values["feedforward_model"] != "pi3x":
             raise ValueError("Dual-fisheye requires initialization.feedforward.model=pi3x")
@@ -348,8 +190,8 @@ def validate(config):
             raise ValueError("Dual-fisheye currently requires bae.fix_gauge=two_cams and robust_loss=huber")
         if not values["device"].startswith("cuda"):
             raise ValueError("Dual-fisheye rig BAE currently requires a CUDA device")
-        if values["mode"] != "lite" or values["input_order"] != "ordered":
-            raise ValueError("Dual-fisheye currently requires pipeline.mode=lite and ordered synchronized captures")
+        if values["prior_provider"] != "loma" or values["input_order"] != "ordered":
+            raise ValueError("Dual-fisheye currently requires prior.provider=loma and ordered synchronized captures")
         for key in ("low_size", "bridge_batches", "bridge_captures", "pose_neighbors",
                     "sift_center_budget", "sift_side_budget", "loma_center_budget", "loma_side_budget"):
             if values[f"dualfish_{key}"] <= 0:
@@ -371,12 +213,10 @@ def validate(config):
     return config
 
 
-def load_config(path=None, *, mode=None, input_order=None):
-    config = _read(DEFAULT_CONFIG)
-    if path is not None and Path(path).resolve() != DEFAULT_CONFIG.resolve():
-        _merge(config, _read(path))
-    if mode is not None:
-        config["pipeline"]["mode"] = mode
+def load_config(path=None, *, prior_provider=None, input_order=None):
+    config = read_config(DEFAULT_CONFIG, path, FIELD_TYPES, nullable=("bae.final_huber_delta",))
+    if prior_provider is not None:
+        config["prior"]["provider"] = prior_provider
     if input_order is not None:
         config["pipeline"]["input_order"] = input_order
     return validate(config)
@@ -396,14 +236,13 @@ def parse_args(argv=None):
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--prior_transforms_json")
     parser.add_argument("--input_order", choices=["ordered", "unordered"])
-    parser.add_argument("--mode", choices=["standard", "lite"])
+    parser.add_argument("--prior_provider", choices=PRIOR_PROVIDERS,
+                        help="Feature matcher supplying the SPV prior alongside SIFT")
     cli = parser.parse_args(argv)
     try:
-        config = load_config(cli.config, mode=cli.mode, input_order=cli.input_order)
+        config = load_config(cli.config, prior_provider=cli.prior_provider, input_order=cli.input_order)
         if config["input"]["format"] == "dualfisheye" and cli.prior_transforms_json:
             raise ValueError("Dual-fisheye prior_transforms_json is not supported")
-        if config["depth_postprocess"]["enabled"] and cli.prior_transforms_json:
-            raise ValueError("depth_postprocess requires feedforward depth; prior_transforms_json does not provide it")
     except (ValueError, OSError, yaml.YAMLError) as exc:
         parser.error(str(exc))
     values = flatten(config)
@@ -467,6 +306,8 @@ def save_resolved_config(args, output_dir, *, group_resolution=None, projection_
 
 
 FIELD_MAP = {
+    "pipeline.input_order": "input_order",
+    "prior.provider": "prior_provider",
     "input.format": "input_format",
     "input.num_images": "num_images",
     "input.subsample": "subsample",
@@ -641,41 +482,9 @@ FIELD_TYPES = {
     "runtime.image_workers": "int",
     "runtime.debug_print": "bool",
     "runtime.device": "str",
-    "pipeline.mode": "str",
+    "prior.provider": "str",
     "pipeline.input_order": "str",
 }
-
-for _key, _kind in {
-    "enabled": "bool", "mode": "str", "min_anchors": "int", "ratio_clip": "float",
-    "clamp": "float", "min_depth_span": "float", "depth_min": "float", "depth_max": "float",
-    "detector.min_obs": "int", "detector.outlier_rel": "float", "detector.sep_ratio": "float",
-    "detector.min_observed": "int", "detector.k_sigma": "float", "detector.abs_floor": "float",
-    "detector.max_frac": "float", "detector.per_round_cap": "int", "detector.max_rounds": "int",
-    "fusion_admission.enabled": "bool", "fusion_admission.min_anchors": "int",
-    "fusion_admission.min_shared_anchors": "int", "fusion_admission.min_track_views": "int",
-    "fusion_admission.grid_size": "int", "fusion_admission.min_grid_coverage": "float",
-    "fusion_admission.max_median_rel": "float", "fusion_admission.max_p90_rel": "float",
-    "tsdf.voxel_length": "float", "tsdf.sdf_trunc": "float", "projection.sparsify_stride": "int",
-    "lingbot.model": "str", "lingbot.use_fp16": "bool", "lingbot.enable_depth_mask": "bool",
-}.items():
-    FIELD_MAP[f"depth_postprocess.{_key}"] = f"depth_postprocess_{_key.replace('.', '_')}"
-    FIELD_TYPES[f"depth_postprocess.{_key}"] = _kind
-
-for _key, _kind in {
-    "checkpoint": "str", "block_size": "int", "context": "int", "long_side": "int", "seed": "int",
-    "quality.max_drop_ratio": "float", "quality.gross_rel_threshold": "float",
-    "quality.gross_bad_ratio": "float", "quality.min_gross_coverage": "float",
-    "quality.min_anchors": "int", "quality.grid_size": "int",
-    "quality.min_grid_coverage": "float", "quality.max_median_rel": "float", "quality.max_p90_rel": "float",
-    "quality.sample_long_side": "int", "quality.neighbors": "int", "quality.min_support_views": "int",
-    "quality.min_valid_ratio": "float", "quality.min_evaluated_ratio": "float",
-    "quality.rel_threshold": "float", "quality.pixel_threshold": "float",
-    "quality.min_overlap_pixels": "int", "quality.max_inconsistent_ratio": "float",
-    "repair.enabled": "bool", "tsdf.enabled": "bool", "tsdf.voxel_length": "float", "tsdf.sdf_trunc": "float",
-    "tsdf.depth_min": "float", "tsdf.depth_max": "float", "tsdf.min_valid_pixels": "int",
-}.items():
-    FIELD_MAP[f"global_depth.{_key}"] = f"global_depth_{_key.replace('.', '_')}"
-    FIELD_TYPES[f"global_depth.{_key}"] = _kind
 
 for _key, _kind in {
     "input_type": "str", "max_frame_pairs": "int", "sampling_fps": "float",

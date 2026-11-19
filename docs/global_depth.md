@@ -1,9 +1,9 @@
 # 手动生成全局 depth
 
-`scripts/generate_global_depth.py` 用最终 BA 相机和对应 RGB，生成尺度校正后的 Pi3X 整图 depth、有效 mask 和三种输出格式。
+`run_depth.py global` 用最终 BA 相机和对应 RGB，生成尺度校正后的 Pi3X 整图 depth、有效 mask 和三种输出格式。
 它是独立手动流程，`run.py` 不自动调用，也不会修改输入相机、稀疏点或图片。
 主交付保留校正 depth 的完整有效区域；TSDF mesh 是可选的分层／形状评估产物。
-默认值统一来自根 `config.yaml` 的 `global_depth`。
+默认值来自 [configs/depth.yaml](../configs/depth.yaml) 的 `global_depth`。
 
 ## 输入与正常入口
 
@@ -12,7 +12,7 @@
 图片名允许相对子目录，不按文件序号或连续 image ID 关联。RGB 尺寸须与最终相机一致。
 
 ```bash
-python scripts/generate_global_depth.py \
+python run_depth.py global \
   --ffba_output /path/to/ffba_run \
   --output /path/to/new_global_depth_run
 ```
@@ -33,7 +33,7 @@ python scripts/generate_global_depth.py \
 本次245张数据可复用此前已完成的校正产物：
 
 ```bash
-python scripts/generate_global_depth.py \
+python run_depth.py global \
   --ffba_output /workspace/tmp/ffba/245_img_data_lite \
   --from_corrected /workspace/tmp/ffba/245_img_data_lite_global_depth/stages/correct/depth_scaled \
   --output /workspace/tmp/ffba/245_img_data_lite_global_depth_relaxed
@@ -60,7 +60,7 @@ TSDF与repair均关闭时不需要Open3D；外部精校正模式也不加载Pi3X
 
 ## 配置与尺度校正
 
-算法参数写入局部 YAML，通过 `--config` 合并到根配置。例如测试机正常前馈入口可使用：
+算法参数写入局部 YAML，通过 `--config` 合并到深度配置。例如测试机正常前馈入口可使用：
 
 ```yaml
 runtime:
@@ -95,7 +95,6 @@ global_depth:
 
 正常入口逐帧校正复用 `depth_postprocess.min_anchors/ratio_clip/clamp/min_depth_span`，要求 `depth_postprocess.mode: scalar`。
 外部精校正入口不再执行这一拟合，不要求 `depth_postprocess.mode: scalar`；该选项在复用模式无关。
-这些选项不会开启 `run.py` 的 `depth_postprocess.enabled`。
 
 `global_depth.tsdf.depth_min/max` 默认0.05–20，采用 BA 场景单位，没有外部尺度依据时不称为米。
 此范围仅用于诊断与TSDF，不截断主 NPY：例如有限正 depth 大于20时，仍保留其原值及有效 mask。

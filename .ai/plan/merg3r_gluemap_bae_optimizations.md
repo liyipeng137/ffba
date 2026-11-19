@@ -16,7 +16,7 @@
 | 3 | 关闭 filter 后的 re-BA | 速度 | bae | `augmented_bundle_adjustment.py`、`gluemap_refine_core.py` |
 | 4 | 跨轮 GPU 显存释放（OOM 修复） | 稳定性 | bae | `bae_solver.py` |
 | 5 | `refine_stats.json` 序列化健壮性修复 | bugfix | 全部 | `algos/utils.py`、`gluemap_spv_refine.py` |
-| — | depth-pose 一致性诊断脚本（独立调查） | 工具 | — | `scripts/diagnose_depth_pose_consistency.py` |
+| — | depth-pose 一致性诊断脚本（独立调查） | 工具 | — | `python -m ffba.depth.diagnostics` |
 
 ---
 
@@ -151,7 +151,7 @@ torch.cuda.empty_cache()     # 把块还给 CUDA
 
 ## 附：depth-pose 一致性诊断脚本（独立调查，未接入 pipeline）
 
-`scripts/diagnose_depth_pose_consistency.py`：针对"前馈 depth 与 BA 后 pose 不再尺度一致 → TSDF 局部错层"问题的**前置诊断**（不依赖 pycolmap，直读 COLMAP .bin/.txt）。
+`python -m ffba.depth.diagnostics`：针对"前馈 depth 与 BA 后 pose 不再尺度一致 → TSDF 局部错层"问题的**前置诊断**（不依赖 pycolmap，直读 COLMAP .bin/.txt）。
 
 输入：`refined_gluemap_aba`（BA 后 pose + points3D）、`pred_depth`（低分辨率 FF depth）、可选 `coarse`（BA 前 pose）。
 输出：逐帧尺度比 `r = z_ba / d_ff` 的统计 + 平面拟合 R²、错层世界离散度、Sim3(coarse→refined) 残差，给出 `global_scalar / per_frame_scalar / per_frame_smooth_field / model_based` 的建议。

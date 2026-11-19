@@ -309,3 +309,7 @@ def main(argv=None):
     options = {key:getattr(args,key) for key in DETECTOR_DEFAULTS}
     summary = run_layer_detection(args.refined, args.depth, args.output, **options)
     print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

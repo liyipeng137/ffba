@@ -75,25 +75,11 @@ def test_solv3r_uses_a_patch_compatible_ffba_low_grid(tmp_path, multiple, valid)
             load_config(path)
 
 
-def test_removed_long_side_does_not_change_manual_global_depth_config(tmp_path):
-    path = override(tmp_path, {"initialization": {"feedforward": {"model": "solv3r"}},
-                               "global_depth": {"long_side": 560}})
-    args = parse_args(["--config", str(path), "--dataset", "images", "--output_dir", "out"])
-    assert args.global_depth_long_side == 560
-
-
-def test_diagnostic_depth_cannot_enable_ba_depth_postprocess(tmp_path):
-    path = override(tmp_path, {"initialization": {"feedforward": {"model": "solv3r"}},
-                               "depth_postprocess": {"enabled": True}})
-    with pytest.raises(ValueError, match="SOLV3R depth is diagnostic-only"):
-        load_config(path)
-
-
 @pytest.mark.parametrize("model", ["solv3r", "vggt_omega"])
 def test_dualfisheye_keeps_pi3x_initialization(tmp_path, model):
     path = override(tmp_path, {"initialization": {"feedforward": {"model": model}},
         "input": {"format": "dualfisheye", "stage1_multiple": 16 if model == "vggt_omega" else 14},
-        "pipeline": {"mode": "lite"}, "bae": {"optimize_intrinsics": False}})
+        "prior": {"provider": "loma"}, "bae": {"optimize_intrinsics": False}})
     with pytest.raises(ValueError, match="Dual-fisheye requires initialization.feedforward.model=pi3x"):
         load_config(path)
 

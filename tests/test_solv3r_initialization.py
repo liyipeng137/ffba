@@ -132,7 +132,7 @@ def _stage_args(tmp_path):
         stage2_scale_factor=0, multi_dirs=True, image_pyramid_workers=1, subsample=1, num_images=-1,
         device="cpu", alpha=.7, feedforward_model="solv3r", solv3r_checkpoint=str(checkpoint),
         solv3r_calls=64, pair_k_pose=2, pair_pose_rotation_threshold=30,
-        input_order="ordered", prior_transforms_json=None, vggsfm_group_strategy="projected_overlap",
+        input_order="ordered", prior_transforms_json=None, prior_provider="loma", vggsfm_group_strategy="projected_overlap",
     )
 
 
@@ -242,6 +242,8 @@ def test_stage_keeps_work_images_order_and_diagnostics_out_of_backend(tmp_path, 
     stage.write_stage_a_summary(output, args, state, timing)
     summary = json.loads((output / "pipeline_stage_a_summary.json").read_text())
     assert summary["pipeline_defaults"]["model"] == "solv3r"
+    assert summary["pipeline_defaults"]["prior_provider"] == "loma"
+    assert summary["pipeline_defaults"]["vggsfm_query_source"] is None
     assert summary["stage"] == "solv3r_initial"
     assert not summary["raw_geometry"]["has_depth"]
     gc.collect()

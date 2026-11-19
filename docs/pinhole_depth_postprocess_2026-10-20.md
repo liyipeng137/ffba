@@ -8,11 +8,11 @@
 
 - 普通图片在所有 BA 和观测清理结束后调用一次公共最终点过滤，默认1°、10D；前馈和已有 pose 输入均生效。双鱼眼保留物理镜头光心去重和原有执行位置。
 - `depth_postprocess.enabled: true` 才运行 depth 后处理。该阶段使用最终相机与稀疏点，初始 low/high K 只用于将原始 depth 对齐到工作 RGB 网格，不改变最终 pose、K 或稀疏点。
-- 原有尺度校正、错层检测、TSDF、回投与 LingBot 逻辑统一到 `ffba/depth/`；旧脚本保留为薄 CLI，另提供 `scripts/postprocess_depth.py`。
+- 原有尺度校正、错层检测、TSDF、回投与 LingBot 逻辑统一到 `ffba/depth/`。
 - 未标记帧采用尺度校正 depth，标记帧采用 LingBot depth；没有坏帧时跳过 TSDF、回投及模型加载。缺失输入、空几何、无回投支持或不完整缓存均明确报错。
 - 输出 depth 为最终场景单位的 camera-Z。float32 NPY 是主输出，PNG 使用 depth×1000 编码，范围有限；没有外部尺度时并非绝对米制。
 
-完整用法见 [README](../README.md)，局部配置见 [configs/pinhole_depth.yaml](../configs/pinhole_depth.yaml)。本次未加入实验性的 BA 循环前置过滤，也未更改人物 mask。
+下文记录当时的实验配置。当前使用 `run_depth.py postprocess`，用法见 [README](../README.md)，默认参数见 [configs/depth.yaml](../configs/depth.yaml)。本次未加入实验性的 BA 循环前置过滤，也未更改人物 mask。
 
 ## 数据和配置
 

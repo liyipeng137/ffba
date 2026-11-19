@@ -397,3 +397,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     run_scale_correction(args.refined, args.depth, args.output, coarse=args.coarse, mode=args.mode, depth_min=args.depth_min, depth_max=args.depth_max, min_anchors=args.min_anchors, ratio_clip=args.ratio_clip, clamp=args.clamp, min_depth_span=args.min_depth_span)
+
+
+if __name__ == "__main__":
+    main()

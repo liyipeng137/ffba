@@ -586,7 +586,6 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
             ),
         }
     initial_intrinsics_high = initial_intrinsics_high_all[kept_indices]
-    initial_intrinsics_low_all[kept_indices]
     depth = (
         coarse_state.raw_depth[kept_indices]
         if coarse_state.raw_depth is not None
@@ -633,6 +632,7 @@ def run_gluemap_spv_refinement(coarse_state, output_dir, config):
         averaged_intrinsics,
         intrinsics_mapping,
         image_names,
+        initial_intrinsics_low_all[kept_indices] if depth is not None else None,
     )
     _debug(
         args,

@@ -390,6 +390,7 @@ def run_prior_pose_initial_stage(args, output_dir):
 def write_stage_a_summary(output_dir, args, state, timing):
     has_depth = state.raw_depth is not None
     feedforward_source = state.initial_geometry_source == "feedforward"
+    is_vggsfm = args.prior_provider == "vggsfm"
     provider = getattr(args, "feedforward_model", PIPELINE_MODEL) if feedforward_source else None
     timing_summary = {"initial_geometry_seconds": timing["seconds"]}
     if feedforward_source:
@@ -411,9 +412,10 @@ def write_stage_a_summary(output_dir, args, state, timing):
             "model": provider,
             "camera_model": PIPELINE_CAMERA_MODEL,
             "s_database_mode": PIPELINE_S_DATABASE_MODE,
-            "vggsfm_query_source": PIPELINE_QUERY_SOURCE,
-            "vggsfm_tracker_input": PIPELINE_TRACKER_INPUT,
-            "group_strategy": args.vggsfm_group_strategy,
+            "prior_provider": args.prior_provider,
+            "vggsfm_query_source": PIPELINE_QUERY_SOURCE if is_vggsfm else None,
+            "vggsfm_tracker_input": PIPELINE_TRACKER_INPUT if is_vggsfm else None,
+            "group_strategy": args.vggsfm_group_strategy if is_vggsfm else "pose_union_dino_union_temporal",
             "track_mode": PIPELINE_TRACK_MODE,
         },
         "low_image_names": state.low_image_names,

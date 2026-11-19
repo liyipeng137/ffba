@@ -22,11 +22,6 @@ PIPELINE_MODEL = "pi3x"
 
 def run_pipeline(args):
     pipeline_t_start = time.time()
-    depth_postprocess = None
-    if getattr(args, "depth_postprocess_enabled", False):
-        from ffba.depth.pipeline import validate_depth_postprocess_runtime
-
-        validate_depth_postprocess_runtime(args)
     if args.sky_enabled:
         from ffba.sky import validate_sky_runtime
 
@@ -91,7 +86,7 @@ def run_pipeline(args):
                     "vggsfm_schedule_mode": None
                     if is_loma
                     else args.vggsfm_schedule_mode,
-                    "track_mode": "SP" if is_loma else PIPELINE_TRACK_MODE,
+                    "track_mode": PIPELINE_TRACK_MODE,
                 },
                 "args": vars(args),
             },
@@ -116,10 +111,6 @@ def run_pipeline(args):
     )
     refine_config = GluemapSpvRefineConfig.from_namespace(args)
     refine_result = run_gluemap_spv_refinement(state, output_dir, refine_config)
-    if getattr(args, "depth_postprocess_enabled", False):
-        from ffba.depth.pipeline import run_pipeline_depth_postprocess
-
-        depth_postprocess = run_pipeline_depth_postprocess(args, state, refine_result, output_dir)
     save_resolved_config(
         args, output_dir, group_resolution=refine_result.stats.get("group_resolution")
     )
@@ -130,7 +121,6 @@ def run_pipeline(args):
         "feedforward_model": None if prior_pose_mode else getattr(args, "feedforward_model", PIPELINE_MODEL),
         "initialization": getattr(state, "source_metadata", None),
         "input_order": args.input_order,
-        "mode": args.mode,
         "group_resolution": refine_result.stats.get("group_resolution"),
         "prior_provider": args.prior_provider,
         "loma_execution": refine_result.stats.get("loma", {}).get("execution")
@@ -170,7 +160,6 @@ def run_pipeline(args):
         "sky": refine_result.stats.get("sky"),
         "feature_masks": refine_result.stats.get("feature_masks"),
         "final_point_filter": refine_result.stats.get("augmented_refinement", {}).get("final_point_filter"),
-        "depth_postprocess": depth_postprocess,
     }
     with open(output_dir / "pipeline_run_summary.json", "w") as f:
         json.dump(pipeline_summary, f, indent=2)

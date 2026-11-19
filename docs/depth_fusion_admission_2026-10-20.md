@@ -18,7 +18,7 @@
 
 管道中的 `depth_postprocess.fusion_admission.enabled` 默认true，仅在depth后处理本身开启时生效；设为false恢复原peer名单行为。新准入名单用于融合排除和后续修复。无准入帧时保留诊断并明确报错。原 `correction/layering_frames.txt` 仍只记录peer检测，实际名单见 `admission/exclude_frames.txt` 和顶层 `outputs.fusion_exclude_frames`。
 
-独立入口 `scripts/select_depth_fusion_frames.py` 仅读取已有矫正depth，输出名单与诊断，不加载Open3D或LingBot。命令与配置见 [README](../README.md)。
+独立入口 `python -m ffba.depth.admission` 仅读取已有矫正depth，输出名单与诊断，不加载Open3D或LingBot。命令与配置见 [README](../README.md)。
 
 ## 181固定输入实验：历史16格版
 

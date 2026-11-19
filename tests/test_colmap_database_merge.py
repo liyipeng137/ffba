@@ -1,27 +1,9 @@
 """Real SQLite/PyCOLMAP regressions without unrelated GPU tracker imports."""
 
-import ast
-import logging
-import os
-from pathlib import Path
-
 import numpy as np
 import pytest
 
 pycolmap = pytest.importorskip("pycolmap")
-
-
-@pytest.fixture
-def merge_databases():
-    # Execute the production functions, isolating only the module's GPU imports.
-    path = Path(__file__).resolve().parents[1] / "third_party/gluemap/gluemap/utils/colmap.py"
-    functions = {"_remap_matches_to_output_pair", "merge_colmap_databases"}
-    tree = ast.parse(path.read_text())
-    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in functions]
-    namespace = {"np": np, "pycolmap": pycolmap, "os": os,
-                 "logger": logging.getLogger(__name__)}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
-    return namespace["merge_colmap_databases"]
 
 
 def write_source(path, ids, keypoints, matches):

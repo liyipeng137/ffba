@@ -1,6 +1,7 @@
 pipeline:
-  mode: lite
   input_order: ordered
+prior:
+  provider: loma
 input:
   format: dualfisheye
 dualfisheye:

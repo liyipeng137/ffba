@@ -84,7 +84,7 @@ def invoke_entry(tmp_path, *, environment=None, device="cuda", prior=False,
     config = tmp_path / "entry_config.yaml"
     config.write_text(
         f"runtime:\n  device: {device}\n"
-        + ("pipeline:\n  mode: lite\ninput:\n  format: dualfisheye\nbae:\n  optimize_intrinsics: false\n" if dual else "")
+        + ("prior:\n  provider: loma\ninput:\n  format: dualfisheye\nbae:\n  optimize_intrinsics: false\n" if dual else "")
         + f"initialization:\n  feedforward:\n    model: {model}\n"
         + ("input:\n  stage1_multiple: 16\n" if model == "vggt_omega" else "")
     )

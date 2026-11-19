@@ -6,7 +6,3 @@ initialization:
     model: solv3r
     solv3r:
       calls: 64
-
-# Depth is exported for diagnosis only, not consumed by matching or refinement.
-depth_postprocess:
-  enabled: false

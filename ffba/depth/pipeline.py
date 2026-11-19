@@ -1,4 +1,4 @@
-"""Optional depth repair after ordinary-image reconstruction has finished."""
+"""Correct and repair exported feedforward depth using a final pinhole reconstruction."""
 
 import hashlib
 import importlib.util
@@ -61,11 +61,9 @@ def _external_implementation(model_name):
 
 
 def validate_depth_postprocess_runtime(args):
-    """Fail before initialization when the requested stage cannot run."""
-    if not getattr(args, "depth_postprocess_enabled", False):
-        return
-    if args.input_format != "pinhole" or args.prior_transforms_json:
-        raise ValueError("Depth postprocessing requires pinhole feedforward depth")
+    """Check the runtime for the standalone correction and repair workflow."""
+    if not args.depth_postprocess_lingbot_model.strip():
+        raise ValueError("depth_postprocess.lingbot.model must name a model or local directory")
     if importlib.util.find_spec("open3d") is None:
         raise RuntimeError("Depth postprocessing requires Open3D; install the optional dependency")
     checkout = Path(__file__).resolve().parents[2] / "third_party" / "lingbot-depth"
@@ -330,21 +328,72 @@ def run_depth_postprocess(args, refined_colmap, depth_dir, image_dir, output_dir
         raise
 
 
-def run_pipeline_depth_postprocess(args, state, result, output_dir):
-    """Use exported confidence-masked FF depths and retained COLMAP names."""
-    if state.raw_depth is None:
-        raise ValueError("Depth postprocessing requires feedforward depth")
-    work = result.stats["work_images"]
-    names = work["image_names"]
-    if len(names) != len(state.intrinsic_low) or len(names) != len(state.intrinsic_high):
-        raise ValueError("Initial depth geometry and working-image identities differ")
-    geometry = {name: {"low_intrinsic": np.asarray(low).tolist(),
-                       "high_intrinsic": np.asarray(high).tolist()}
-                for name, low, high in zip(names, state.intrinsic_low, state.intrinsic_high, strict=True)}
-    masks = result.stats.get("feature_masks")
-    mask_paths = dict(zip(names, masks["mask_paths"], strict=True)) if masks else None
-    output_dir = Path(output_dir)
-    return run_depth_postprocess(
-        args, result.refined_dir, output_dir / "pred_depth", work["images_dir"],
-        output_dir / "depth_postprocess", coarse_colmap=output_dir / "coarse",
-        source_geometry=geometry, feature_masks=mask_paths)
+def ffba_depth_inputs(root):
+    """Resolve the exported pinhole depth, initial intrinsics and masks by COLMAP name."""
+    root = Path(root)
+    report = root / "refine_stats.json"
+    if not report.is_file():
+        raise ValueError(f"Expected a completed pinhole FFBA reconstruction with {report}")
+    stats = json.loads(report.read_text())
+    if not stats["depth_export"]["enabled"]:
+        raise ValueError("This reconstruction has no exported feedforward depth; use the global workflow")
+    with np.load(root / "intrinsics_refine_inputs.npz", allow_pickle=False) as archive:
+        names = archive["image_names"].tolist()
+        high = archive["initial_intrinsics"]
+        if "initial_intrinsics_low" in archive:
+            low = archive["initial_intrinsics_low"]
+        else:
+            # Older runs stored only the initial high K and the common pyramid scale.
+            work = stats["work_images"]
+            pyramid = work["image_pyramid"]
+            scale = pyramid["stage2_scale_factor"] if pyramid and pyramid["enabled"] else 1
+            if scale <= 0 or [n * scale for n in work["low_image_size_hw"]] != work["high_image_size_hw"]:
+                raise ValueError("Recovering this depth grid requires explicit inputs and --source_geometry")
+            low = high.copy()
+            low[:, 0, [0, 2]] /= scale
+            low[:, 1, [1, 2]] /= scale
+    geometry = {name: {"low_intrinsic": k_low.tolist(), "high_intrinsic": k_high.tolist()}
+                for name, k_low, k_high in zip(names, low, high, strict=True)}
+    masks = ({name: root / "feature_masks" / (name + ".png") for name in names}
+             if stats.get("feature_masks") else None)
+    return dict(refined_colmap=root / "refined_gluemap_aba", coarse_colmap=root / "coarse",
+                depth_dir=root / "pred_depth", image_dir=root / "images",
+                source_geometry=geometry, feature_masks=masks)
+
+
+def main(argv=None, *, prog=None):
+    import argparse
+    from types import SimpleNamespace
+
+    import yaml
+
+    from .config import flatten, load_config
+
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
+    parser.add_argument("--ffba_output", type=Path, help="Completed FFBA pinhole reconstruction with exported depth")
+    parser.add_argument("--refined", type=Path, help="Final filtered COLMAP model")
+    parser.add_argument("--depth", type=Path, help="Directory containing camera-Z depth maps")
+    parser.add_argument("--image", type=Path, help="Working RGB directory used by COLMAP")
+    parser.add_argument("--coarse", type=Path, help="Optional pre-BA COLMAP model for explicit inputs")
+    parser.add_argument("--source_geometry", type=Path, help="Initial low/high intrinsics by image name for explicit inputs")
+    parser.add_argument("--output", required=True, type=Path, help="Depth-postprocess output directory")
+    parser.add_argument("--config", type=Path, help="Partial override of configs/depth.yaml")
+    cli = parser.parse_args(argv)
+    try:
+        args = SimpleNamespace(**flatten(load_config(cli.config)))
+        if cli.ffba_output:
+            if any((cli.refined, cli.depth, cli.image, cli.coarse, cli.source_geometry)):
+                parser.error("Choose --ffba_output or explicit model/depth/image inputs")
+            inputs = ffba_depth_inputs(cli.ffba_output)
+        else:
+            if not all((cli.refined, cli.depth, cli.image)):
+                parser.error("Provide --ffba_output or all of --refined, --depth and --image")
+            inputs = dict(refined_colmap=cli.refined, depth_dir=cli.depth, image_dir=cli.image,
+                          coarse_colmap=cli.coarse, source_geometry=(
+                              json.loads(cli.source_geometry.read_text()) if cli.source_geometry else None))
+    except (ValueError, OSError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
+    validate_depth_postprocess_runtime(args)
+    report = run_depth_postprocess(args, output_dir=cli.output, **inputs)
+    print(json.dumps(report["outputs"], indent=2))
+    return report

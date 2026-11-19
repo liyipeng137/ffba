@@ -181,3 +181,7 @@ def main(argv=None):
     args['depth_dir'] = args.pop('depth')
     summary = run_fusion_admission(**args)
     print(json.dumps({key: value for key, value in summary.items() if key != 'frames'}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -30,7 +30,7 @@ SelectTrack 是按 pair 覆盖去冗余，不是几何质量排序，也不保�
 | no_two_view | True | SIFT 优先 |
 | all_sources | True | 全来源共同筛选 |
 
-脚本 `scripts/replay_track_selection.py` 在同一后端中回放三个版本。对照只恢复源快照
+该实验使用当时的后端和回放脚本运行三个版本。回放脚本已退役。对照只恢复源快照
 中的原三角化和 SelectTrack 函数，每组写入有效策略、输入哈希和完整 refinement 统计。
 coarse 相机经历存取，三角化存在运行差异；原先全流程日志仅作参考，新的 baseline
 才是这次比较基线。耗时仅代表后端回放，不能报告为端到端提速。
@@ -110,7 +110,7 @@ SelectTrack 开始。没有为速度重新匹配、减少 LoMa pairs 或调整 B
 1. 首轮回放脚本直接用 PyCOLMAP 打开源 DB。它即使只 open/close 也会改变 SQLite
    文件字节哈希。独立副本实验确认所有 13 张表的行数与内容哈希相同，而物理哈希改变。
    所以本轮不声称源 DB 字节完全未变；匹配没有重新生成，相机初值文件哈希相同。
-   原执行脚本保存在远程 `replay_track_selection_used.py`；当前脚本已修订为每组
+   原执行脚本保存在远程 `replay_track_selection_used.py`；当时的后续修订改为每组
    使用 SQLite backup 副本，防止将 PyCOLMAP 写入行为作用于源 DB。
 2. 既有 `merge_colmap_databases` 将输出图像 ID 排序后，没有在 ID 顺序反转时交换
    matches 的两列。本数据有 14 个 SIFT pairs / 8,404 个已验证对应受影响；源对应
