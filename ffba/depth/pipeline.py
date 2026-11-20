@@ -21,6 +21,9 @@ from .depth_pro2 import (
 from .projection import camera_matrix
 
 
+LAYERING_FRAMES_FILE = "layering_frames.txt"
+
+
 def _predict_raw_depth(cameras, images, image, raw, model_name, device):
     image = Path(image).expanduser().resolve()
     names = [row["name"] for row in images.values()]
@@ -78,24 +81,31 @@ def _cached_prediction_metadata(output):
 
 def _publish_alignment(stage, output):
     """Replace the derived outputs while leaving the raw predictions in place."""
-    destination = output / "final_depth"
-    backup = stage / "previous_final_depth"
-    new_depth = stage / "final_depth"
+    derived_paths = ("final_depth", LAYERING_FRAMES_FILE)
     new_summary = stage / "summary.json"
+    for name in (*derived_paths, new_summary.name):
+        (stage / name).stat()
+    backup = stage / "previous_alignment"
+    backup.mkdir()
     directory_fd = os.open(output, os.O_RDONLY)
     try:
         fcntl.flock(directory_fd, fcntl.LOCK_EX)
         try:
-            if destination.exists() or destination.is_symlink():
-                destination.rename(backup)
-            new_depth.rename(destination)
+            for name in derived_paths:
+                destination = output / name
+                if destination.exists() or destination.is_symlink():
+                    destination.rename(backup / name)
+                (stage / name).rename(destination)
             new_summary.replace(output / "summary.json")
         except BaseException:
             if new_summary.exists():
-                if not new_depth.exists():
-                    destination.rename(new_depth)
-                if backup.exists() or backup.is_symlink():
-                    backup.rename(destination)
+                for name in reversed(derived_paths):
+                    destination = output / name
+                    if not (stage / name).exists():
+                        destination.rename(stage / name)
+                    previous = backup / name
+                    if previous.exists() or previous.is_symlink():
+                        previous.rename(destination)
             raise
     finally:
         os.close(directory_fd)
@@ -105,6 +115,7 @@ def run_monocular_depth(refined, image, output, *, model_name=DEFAULT_DEPTH_PRO2
                         device="cuda", align_only=False, per_frame_align=False):
     """Align cached or newly predicted camera-Z to the final sparse model."""
     from .correction import run_scene_scale_correction
+    from .layering import detect_layering
 
     refined, output = (Path(path).expanduser().resolve() for path in (refined, output))
     cached_raw = output / "raw_depth" / "depth_npy"
@@ -135,11 +146,18 @@ def run_monocular_depth(refined, image, output, *, model_name=DEFAULT_DEPTH_PRO2
             prediction = _predict_raw_depth(cameras, images, image, raw, model_name, device)
 
         print("[DEPTH] Aligning to the final COLMAP tracks", flush=True)
+        final_depth = stage / "final_depth"
         report = run_scene_scale_correction(
-            cameras, images, points, raw, stage / "final_depth", per_frame_align=per_frame_align
+            cameras, images, points, raw, final_depth, per_frame_align=per_frame_align
+        )
+        layering = detect_layering(cameras, images, points, final_depth / "depth_npy")
+        flagged_frames = layering["flagged_frames"]
+        (stage / LAYERING_FRAMES_FILE).write_text(
+            "".join(f"{key}\n" for key in flagged_frames), encoding="utf-8"
         )
         report.update(
             prediction,
+            layering=layering,
             alignment_mode="align_only" if align_only else "predict_and_align",
             refined_model=str(refined),
             final_depth_units="COLMAP scene units",
@@ -151,7 +169,8 @@ def run_monocular_depth(refined, image, output, *, model_name=DEFAULT_DEPTH_PRO2
         else:
             stage.rename(output)
 
-    print(f"[DEPTH] Saved aligned depth to {output}", flush=True)
+    print(f"[DEPTH] Saved aligned depth to {output}. LayerV2 flagged {len(flagged_frames)} frames in "
+          f"{output / LAYERING_FRAMES_FILE}", flush=True)
     return report
 
 

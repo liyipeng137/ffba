@@ -131,7 +131,7 @@ python run_depth.py --ffba_output /path/to/ffba_run --output /path/to/new_depth_
 注册图按完整 COLMAP 图片名排序，图片名的顺序应对应实际采集顺序。工作图上的最终 BA `fx` 以像素为单位传给 Depth Pro 2。
 默认模型为 `depthpro2-h`，默认设备为 CUDA，可用 `--model` 和 `--device` 指定。
 
-已有原始预测时，可对同一个输出目录加 `--align-only`。它读取 `raw_depth/depth_npy/`，重新生成 `final_depth/` 和 `summary.json`，保留原始 NPY。此模式使用 `--refined` 时可以省略 `--image`。
+已有原始预测时，可对同一个输出目录加 `--align-only`。它读取 `raw_depth/depth_npy/`，重新生成 `final_depth/`、`layering_frames.txt` 和 `summary.json`，保留原始 NPY。此模式使用 `--refined` 时可以省略 `--image`。
 
 ```bash
 python run_depth.py --refined /path/to/final_colmap --output /path/to/depth_run --align-only --per-frame-align
@@ -146,9 +146,10 @@ Depth Pro 2 按 16 帧窗口和 4 帧重叠推理。最终稀疏点在各自相�
 - `final_depth/depth_npy/` 保存 float32 camera-Z，采用最终 BA 场景单位。无效像素写 0。
 - `final_depth/depth_u16/` 是深度乘 1000 的兼容 PNG，大于 65.535 个场景单位时饱和。
   `final_depth/depth_vis/` 是逐帧 TURBO 预览。
-- `summary.json` 记录全局尺度、参与拟合的帧数，以及按完整 COLMAP 图片名记录的逐帧统计。
+- 两种模式都在最终对齐的 `final_depth/depth_npy/` 上运行 LayerV2 错层检测。`layering_frames.txt` 保存命中帧，键为去掉扩展名的 COLMAP 相对图名，每行一个。没有命中时写出空文件。所有注册帧的对齐深度均保留。
+- `summary.json` 记录全局尺度、参与拟合的帧数和逐帧统计。`layering` 段记录错层帧及各轮检测统计。
 
-可单独用 [`scripts/tsdf_colmap.py`](scripts/tsdf_colmap.py) 融合 `final_depth/`。默认体素边长为 `0.01`，SDF 截断距离为 `0.03`，均为场景单位。输出 mesh 按共享三角形边分组，按三角面数保留最大的三个连通分量。点云从 TSDF 体提取。mesh 同目录的 `.fusion.json` 记录实际融合名单和保留分量统计。[Open3D 依赖](requirements-depth.txt)
+可单独用 [`scripts/tsdf_colmap.py`](scripts/tsdf_colmap.py) 融合 `final_depth/`，传 `--exclude_frames /path/to/depth_run/layering_frames.txt` 可跳过名单中的帧。默认体素边长为 `0.01`，SDF 截断距离为 `0.03`，均为场景单位。输出 mesh 按共享三角形边分组，按三角面数保留最大的三个连通分量。点云从 TSDF 体提取。mesh 同目录的 `.fusion.json` 记录实际融合名单和保留分量统计。[Open3D 依赖](requirements-depth.txt)
 
 ### 双鱼眼输入
 

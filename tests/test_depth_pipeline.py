@@ -7,8 +7,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from ffba.depth import depth_pro2, pipeline
+from ffba.depth import depth_pro2, layering, pipeline
 from run_depth import main
+from scripts.tsdf_colmap import _frame_list
 
 
 def _scene(root):
@@ -61,6 +62,8 @@ def test_cli_predicts_in_name_order_and_applies_one_scale_to_all_frames(tmp_path
     assert report["alignment_mode"] == "predict_and_align"
     assert report["model_source"] == str(Path(__file__).resolve().parents[1] / "third_party" / "ml-depth-pro-2")
     assert json.loads((output / "summary.json").read_text()) == report
+    assert report["layering"]["flagged_frames"] == []
+    assert (output / "layering_frames.txt").read_text() == ""
     assert [row["image_name"] for row in report["frames"]] == names
     rows = {row["image_name"]: row for row in report["frames"]}
     assert rows[names[2]]["candidate_scale"] == pytest.approx(4)
@@ -112,6 +115,16 @@ def test_align_only_reuses_raw_depths_and_replaces_previous_alignment(tmp_path, 
     output = tmp_path / "depth"
     raw_root = output / "raw_depth" / "depth_npy"
     monkeypatch.setattr(pipeline, "predict_depth_sequence", lambda *a, **k: pytest.fail("Loaded model"))
+
+    checked_depths = []
+
+    def detect_layering(cameras, images, points, depths):
+        assert depths.parts[-2:] == ("final_depth", "depth_npy")
+        frame = np.load(depths / Path(names[2]).with_suffix(".npy"))
+        checked_depths.append(float(frame[0, 0]))
+        return {"flagged_frames": ["seq/0005"] if len(checked_depths) == 1 else []}
+
+    monkeypatch.setattr(layering, "detect_layering", detect_layering)
     for name, depth in zip(names, (2, 2, 1, 3), strict=True):
         path = raw_root / Path(name).with_suffix(".npy")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -123,6 +136,9 @@ def test_align_only_reuses_raw_depths_and_replaces_previous_alignment(tmp_path, 
     assert baseline["alignment_mode"] == "align_only"
     assert baseline["depth_source"] == "existing_raw_depth"
     assert baseline["global_scale"] == pytest.approx(2)
+    exclusion = output / "layering_frames.txt"
+    assert exclusion.read_text() == "seq/0005\n"
+    assert _frame_list(str(exclusion)) == baseline["layering"]["flagged_frames"]
     mesh = output / "mesh.ply"
     mesh.write_text("unrelated artifact")
     aligned_root = output / "final_depth" / "depth_npy"
@@ -134,6 +150,8 @@ def test_align_only_reuses_raw_depths_and_replaces_previous_alignment(tmp_path, 
     assert per_frame["global_scale"] == baseline["global_scale"]
     assert per_frame["per_frame_align"] is True
     assert json.loads((output / "summary.json").read_text()) == per_frame
+    assert _frame_list(str(exclusion)) == per_frame["layering"]["flagged_frames"] == []
+    assert checked_depths == pytest.approx([2, 4])
     np.testing.assert_allclose(np.load(adjusted), 4)
     np.testing.assert_allclose(np.load(aligned_root / Path(names[3]).with_suffix(".npy")), 6)
     assert {path: path.read_bytes() for path in raw_root.rglob("*.npy")} == before
@@ -168,7 +186,10 @@ def test_publish_restores_old_alignment_if_summary_replace_fails(tmp_path, monke
     (stage / "final_depth" / "new.npy").write_bytes(b"new alignment")
     summary = output / "summary.json"
     summary.write_text('{"global_scale": 2.0}')
+    exclusions = output / "layering_frames.txt"
+    exclusions.write_text("seq/old\n")
     (stage / "summary.json").write_text('{"global_scale": 4.0}')
+    (stage / "layering_frames.txt").write_text("seq/new\n")
 
     def fail_replace(self, target):
         assert (self, target) == (stage / "summary.json", summary)
@@ -181,3 +202,4 @@ def test_publish_restores_old_alignment_if_summary_replace_fails(tmp_path, monke
     assert list((output / "final_depth").iterdir()) == [previous]
     assert previous.read_bytes() == b"previous alignment"
     assert summary.read_text() == '{"global_scale": 2.0}'
+    assert exclusions.read_text() == "seq/old\n"

@@ -98,10 +98,11 @@ python -u run.py \
 使用 `run_depth.py --ffba_output <run> --output <depth_out>`，或显式提供 `--refined` 与 `--image`。默认运行推理和对齐，使用新目录或空目录。输入为最终 COLMAP 稀疏模型和同网格、同尺寸、共享横向焦距的无畸变针孔工作图。完整 COLMAP 图名排序须对应实际采集顺序。
 
 - 深度入口从 `third_party/ml-depth-pro-2` 加载固定版本。首次执行推理前运行 `git submodule update --init third_party/ml-depth-pro-2`，再在兼容环境中执行 `python -m pip install ./third_party/ml-depth-pro-2`。
-- Depth Pro 2 使用最终的像素焦距 `fx`，默认 H+、16 帧窗口和 4 帧重叠。`--align-only` 复用 `<output>/raw_depth/depth_npy/`，重新生成 `final_depth/` 和 `summary.json`。此模式下 `--refined` 可省略 `--image`。
+- Depth Pro 2 使用最终的像素焦距 `fx`，默认 H+、16 帧窗口和 4 帧重叠。`--align-only` 复用 `<output>/raw_depth/depth_npy/`，重新生成 `final_depth/`、`layering_frames.txt` 和 `summary.json`。此模式下 `--refined` 可省略 `--image`。
 - 两种模式都用最终稀疏 tracks 的 camera-Z 拟合全局正尺度，默认统一应用到所有注册帧。`--per-frame-align` 对至少有 8 个有效锚点的帧直接应用本帧候选尺度，其余帧应用全局尺度。终端打印全局尺度、逐帧锚点数和候选／应用尺度。
 - 原始预测保存在 `raw_depth/depth_npy/`。主输出 `final_depth/depth_npy/` 为最终 BA 场景单位的 float32 camera-Z，无效值置 0。兼容 uint16 与可视化分别使用 `depth_u16/` 和 `depth_vis/`。
-- `summary.json` 记录全局尺度和逐帧支持及误差。TSDF 和回投是独立的几何工具。`scripts/tsdf_colmap.py` 默认体素边长 `0.01`、SDF 截断距离 `0.03`，均采用 BA 场景单位。输出 mesh 按共享三角形边分组，按三角面数保留最大的三个连通分量。点云从 TSDF 体提取。
+- 两种模式都在 `final_depth/depth_npy/` 上运行 LayerV2。`layering_frames.txt` 写入去掉扩展名的相对图名，未命中时为空。全部对齐深度均保留。`summary.json` 记录尺度、逐帧支持和误差，并在 `layering` 中记录错层帧及各轮检测统计。
+- TSDF 和回投是独立的几何工具。手动运行 `scripts/tsdf_colmap.py` 时，可用 `--exclude_frames <depth_out>/layering_frames.txt` 跳过错层帧。默认体素边长 `0.01`、SDF 截断距离 `0.03`，均采用 BA 场景单位。输出 mesh 按共享三角形边分组，按三角面数保留最大的三个连通分量。点云从 TSDF 体提取。
 
 ## 验证与实验
 
