@@ -127,8 +127,7 @@ def test_point_zbuffer_uses_nearest_camera_z_and_filters_nonfinite():
     assert depth[4, 7] == 2
 
 
-@pytest.mark.parametrize('script', ['tsdf_colmap.py', 'reproject_bad_frames_lingbot_depth.py'])
-def test_legacy_help_does_not_import_optional_runtimes(script):
+def test_tsdf_help_does_not_import_optional_runtimes():
     root = Path(__file__).resolve().parents[1]
     code = """
 import builtins, runpy, sys
@@ -141,7 +140,7 @@ builtins.__import__ = guarded
 sys.argv = [sys.argv[1], '--help']
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
-    result = subprocess.run([sys.executable, '-c', code, str(root / 'scripts' / script)],
+    result = subprocess.run([sys.executable, '-c', code, str(root / 'scripts/tsdf_colmap.py')],
                             cwd='/tmp', text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
     assert 'usage:' in result.stdout

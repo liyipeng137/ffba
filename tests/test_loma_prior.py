@@ -633,11 +633,12 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
 
     ref.run_merg3r_augmented_refinement_loop = refine
     # Exercise the real orchestration and SQLite merge in a process that may lack PyTorch.
+    export_depth = Mock(return_value={"test_export": True})
     with monkeypatch.context() as imports:
         imports.setattr(ffba, "api", ref, raising=False)
         imports.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
         imports.setitem(sys.modules, "ffba.reporting.depth", SimpleNamespace(
-            export_prediction_depth_maps=lambda *args, **kwargs: {"test_export": True},
+            export_prediction_depth_maps=export_depth,
         ))
         imports.setattr(artifacts, "_save_work_images", lambda *args, **kwargs: (tmp_path, names))
         refinement_path = Path(ffba.__file__).with_name("refinement.py")
@@ -692,15 +693,11 @@ def test_refinement_routes_loma_through_sift_merge_and_shared_backend(
     assert result.stats["vggsfm_schedule_mode"] is None
     assert result.stats["depth_export"]["enabled"] == (depth_source is not None)
     if depth_source == "solv3r":
-        from ffba.depth.pipeline import ffba_depth_inputs
-
-        inputs = ffba_depth_inputs(tmp_path)
-        assert inputs["depth_dir"] == tmp_path / "pred_depth"
-        assert set(inputs["source_geometry"]) == set(selected_names)
-        for i in kept:
-            geometry = inputs["source_geometry"][names[i]]
-            np.testing.assert_array_equal(geometry["low_intrinsic"], state.intrinsic_low[i])
-            np.testing.assert_array_equal(geometry["high_intrinsic"], state.intrinsic_high[i])
+        assert export_depth.call_args.args[1:] == (selected_names, tmp_path / "pred_depth")
+        with np.load(tmp_path / "intrinsics_refine_inputs.npz", allow_pickle=False) as inputs:
+            assert inputs["image_names"].tolist() == selected_names
+            np.testing.assert_array_equal(inputs["initial_intrinsics_low"], state.intrinsic_low[kept])
+            np.testing.assert_array_equal(inputs["initial_intrinsics"], state.intrinsic_high[kept])
     assert not (tmp_path / "database_vggsfm_prior.db").exists()
     assert not (tmp_path / "vggsfm_schedule.json").exists()
     assert (tmp_path / "prior_loma_pairs.json").exists()

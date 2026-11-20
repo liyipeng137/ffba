@@ -1,5 +1,7 @@
 # 独立实验：MoGe-3 → 尺度对齐 → TSDF
 
+> 历史实验。本文命令和依赖对应实验时的代码。当前入口见 [Depth Pro 2 单目深度对齐](../README.md#depth-pro-2-单目深度对齐)。
+
 `scripts/moge_depth_tsdf.py` 读取已有的最终 COLMAP 模型和对应工作 RGB，逐帧运行 MoGe-3，
 用稀疏点的相机 Z 对齐每帧 depth，再仅融合通过准入的帧。它是独立实验入口，
 不接入 `run.py`，不重跑匹配或 BA，也不修改现有 depth 后处理的行为。
