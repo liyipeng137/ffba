@@ -11,6 +11,22 @@ from PIL import Image
 import pytest
 
 
+@pytest.mark.parametrize(('voxel_args', 'expected_voxel'), [([], .01), (['--voxel_size', '.02'], .02)])
+def test_tsdf_cli_passes_fixed_defaults_and_mesh_filter(tmp_path, monkeypatch, voxel_args, expected_voxel):
+    from ffba.depth import fusion
+    from scripts.tsdf_colmap import main
+
+    def fake_fusion(*args, **kwargs):
+        assert kwargs['voxel_length'] == expected_voxel
+        assert kwargs['sdf_trunc'] == .03
+        assert kwargs['keep_largest_three'] is True
+        return {'num_integrated': 1, 'num_excluded': 0}
+
+    monkeypatch.setattr(fusion, 'fuse_depths', fake_fusion)
+    main(['--colmap', 'model', '--depth', 'depth', '--image', 'images',
+          '--output', str(tmp_path / 'mesh.ply'), *voxel_args])
+
+
 @pytest.mark.parametrize('exclude_option', ['--exclude_frame', '--exclude_frames'])
 def test_real_tsdf_cli_excludes_named_frame_and_records_invocation(tmp_path, exclude_option):
     pytest.importorskip('open3d')
@@ -51,6 +67,8 @@ def test_real_tsdf_cli_excludes_named_frame_and_records_invocation(tmp_path, exc
     summary = json.loads(mesh.with_suffix('.fusion.json').read_text())
     assert mesh.is_file() and summary['vertices'] > 100 and summary['triangles'] > 100
     assert summary['num_integrated'] == 2 and summary['num_excluded'] == 1
+    assert (summary['voxel_length'], summary['sdf_trunc']) == (.04, .12)
+    assert 1 <= summary['mesh_components']['after'] <= 3
     assert summary['integrated_frames'] == ['rig_a/frame_000500', 'rig_c/frame_000003']
     assert summary['excluded_frames'] == ['rig_b/frame_000007']
     assert {row['key'] for row in summary['frame_stats']} == set(summary['integrated_frames'])

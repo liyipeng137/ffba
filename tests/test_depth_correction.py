@@ -61,6 +61,7 @@ def test_one_scene_scale_uses_equal_frame_weights_and_preserves_all_positive_dep
     output = tmp_path / "out"
     report = run_scene_scale_correction(cameras, images, points, depths, output)
     assert report["global_scale"] == pytest.approx(4.)
+    assert report["per_frame_align"] is False
     assert report["scale_fit_frames"] == 2
     assert report["registered_frames"] == 4
     json.dumps(report, allow_nan=False)
@@ -80,6 +81,10 @@ def test_one_scene_scale_uses_equal_frame_weights_and_preserves_all_positive_dep
         assert frame["n_candidate_anchors"] == 16
         assert frame["n_anchors"] == support
         assert frame["used_for_scale"] is used
+        assert frame["applied_scale"] == report["global_scale"]
+        assert frame["applied_signed_median_rel"] == frame["signed_median_rel"]
+        assert frame["applied_median_rel"] == frame["median_rel"]
+        assert frame["applied_p90_rel"] == frame["p90_rel"]
         assert frame["valid_pixels"] == np.count_nonzero(valid)
         if scale is None:
             assert frame["candidate_scale"] is None
@@ -92,6 +97,42 @@ def test_one_scene_scale_uses_equal_frame_weights_and_preserves_all_positive_dep
             assert frame["signed_median_rel"] == pytest.approx(relative)
             assert frame["median_rel"] == pytest.approx(abs(relative))
             assert frame["p90_rel"] == pytest.approx(abs(relative))
+
+
+def test_optional_per_frame_alignment_keeps_global_fallback_and_raw_depth(tmp_path, capsys):
+    model, depths, inputs, _, names = scene(tmp_path, [2., 8., 16., 2.], [16, 8, 7, 0])
+    output = tmp_path / "out"
+    report = run_scene_scale_correction(*read_colmap_model(model), depths, output,
+                                        per_frame_align=True)
+
+    assert report["per_frame_align"] is True
+    assert report["global_scale"] == pytest.approx(4.)
+    assert report["scale_fit_frames"] == 2
+    assert [frame["candidate_scale"] for frame in report["frames"][:3]] == pytest.approx([2., 8., 16.])
+    assert report["frames"][3]["candidate_scale"] is None
+    assert [frame["applied_scale"] for frame in report["frames"]] == pytest.approx([2., 8., 4., 4.])
+    for frame, expected_scale in zip(report["frames"], (2., 8., 4., 4.), strict=True):
+        key = frame["depth_key"]
+        raw = inputs[key]
+        np.testing.assert_array_equal(np.load(depths / (key + ".npy")), raw)
+        expected = np.where(np.isfinite(raw) & (raw > 0), raw * expected_scale, 0.)
+        np.testing.assert_allclose(np.load(output / "depth_npy" / (key + ".npy")),
+                                   expected, rtol=1e-6)
+
+    first, second, insufficient, unsupported = report["frames"]
+    assert first["p90_rel"] == pytest.approx(1.)
+    assert second["p90_rel"] == pytest.approx(.5)
+    for frame in (first, second):
+        assert frame["applied_p90_rel"] == pytest.approx(0., abs=1e-7)
+    assert insufficient["n_anchors"] == 7
+    assert insufficient["applied_p90_rel"] == insufficient["p90_rel"] == pytest.approx(.75)
+    assert unsupported["applied_p90_rel"] is None
+
+    logged = capsys.readouterr().out
+    assert "Global scale 4 from 2/4 frames" in logged
+    assert f"{names[2]}: anchors=7/16 eligible=False" in logged
+    assert f"{names[3]}: anchors=0/16 eligible=False candidate_scale=n/a applied_scale=4" in logged
+    json.dumps(report, allow_nan=False)
 
 
 def test_scale_anchors_apply_reciprocal_track_and_reprojection_checks(tmp_path):

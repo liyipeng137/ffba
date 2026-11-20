@@ -14,12 +14,13 @@ def fuse_depths(refined_colmap, depth_dir, image_dir, output_mesh, *,
                 excluded_frames=(), voxel_length=.01, sdf_trunc=None,
                 depth_min=.1, depth_max=5., depth_scale=1000., max_frames=0,
                 min_valid_pixels=1000, pcd_output=None, sampled_pcd_output=None,
-                num_points=200_000, random_seed=42):
+                num_points=200_000, random_seed=42, keep_largest_three=False):
     """Fuse good frames only; NPY floating Z is authoritative over PNG.
 
     PNG values are divided by depth_scale (legacy default millimetres). NPY
     values are never rescaled or quantized. Excluded frames are resolved before
     reading their images/depths and cannot enter the integrator.
+    The optional component filter applies to the triangle mesh only.
     """
     from .colmap import depth_key, load_ff_depth, read_colmap_model
 
@@ -82,6 +83,16 @@ def fuse_depths(refined_colmap, depth_dir, image_dir, output_mesh, *,
     mesh.remove_duplicated_vertices()
     if len(mesh.vertices) < 3 or not len(mesh.triangles):
         raise RuntimeError('Trusted TSDF fusion produced an empty mesh; adjust geometry/depth support or voxel settings')
+    component_stats = None
+    if keep_largest_three:
+        labels, counts, _ = mesh.cluster_connected_triangles()
+        counts = np.asarray(counts)
+        # Break ties by Open3D component index.
+        keep = np.argsort(-counts, kind='stable')[:3]
+        mesh.remove_triangles_by_mask(~np.isin(np.asarray(labels), keep))
+        mesh.remove_unreferenced_vertices()
+        component_stats = {'before': len(counts), 'after': len(keep),
+                           'retained_triangle_counts': counts[keep].tolist()}
     mesh.compute_vertex_normals()
     output = Path(output_mesh)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -116,5 +127,7 @@ def fuse_depths(refined_colmap, depth_dir, image_dir, output_mesh, *,
                'voxel_length': voxel_length, 'sdf_trunc': sdf_trunc,
                'depth_min': depth_min, 'depth_max': depth_max,
                'depth_convention': 'camera_Z', 'depth_dir': str(depth_dir)}
+    if component_stats is not None:
+        summary['mesh_components'] = component_stats
     output.with_suffix('.fusion.json').write_text(json.dumps(summary, indent=2))
     return summary

@@ -118,7 +118,7 @@ refinement:
 ### Depth Pro 2 单目深度对齐
 
 `run_depth.py` 从 `third_party/ml-depth-pro-2` 加载 [Depth Pro 2 fork](https://github.com/liyipeng137/ml-depth-pro-2)。
-首次使用时先初始化子模块，再在兼容的 Python 环境安装其依赖。
+首次执行推理前先初始化子模块，再在兼容的 Python 环境安装其依赖。
 
 ```bash
 git submodule update --init third_party/ml-depth-pro-2
@@ -126,15 +126,21 @@ python -m pip install ./third_party/ml-depth-pro-2
 python run_depth.py --ffba_output /path/to/ffba_run --output /path/to/new_depth_run
 ```
 
-`--ffba_output` 读取最终 `refined_gluemap_aba/` 和与其匹配的 `images/`。已有最终 COLMAP 模型可用
+默认执行推理和对齐，使用新目录或空目录。`--ffba_output` 读取最终 `refined_gluemap_aba/` 和与其匹配的 `images/`。已有最终 COLMAP 模型可用
 `--refined /path/to/final_colmap --image /path/to/working_rgb`。使用同尺寸、共享横向焦距的无畸变针孔工作图，
 注册图按完整 COLMAP 图片名排序，图片名的顺序应对应实际采集顺序。工作图上的最终 BA `fx` 以像素为单位传给 Depth Pro 2。
 默认模型为 `depthpro2-h`，默认设备为 CUDA，可用 `--model` 和 `--device` 指定。
 
+已有原始预测时，可对同一个输出目录加 `--align-only`。它读取 `raw_depth/depth_npy/`，重新生成 `final_depth/` 和 `summary.json`，保留原始 NPY。此模式使用 `--refined` 时可以省略 `--image`。
+
+```bash
+python run_depth.py --refined /path/to/final_colmap --output /path/to/depth_run --align-only --per-frame-align
+```
+
 Depth Pro 2 按 16 帧窗口和 4 帧重叠推理。最终稀疏点在各自相机中的 Z 提供尺度锚点。
 锚点要求至少 3 个注册视图的双向轨迹支持，本帧重投影误差至多 4 像素。
-每张至少有 8 个有效锚点的图贡献一个 `log(Z_BA / Z_pred)` 中位数，整体取中位数并还原为一个正尺度，
-统一乘到所有注册图的预测。逐帧候选尺度、锚点数量与相对误差用于诊断。
+两种运行模式都拟合全局尺度。每张至少有 8 个有效锚点的图贡献一个 `log(Z_BA / Z_pred)` 中位数，
+整体取中位数并还原为一个正尺度。默认每帧使用全局尺度。加 `--per-frame-align` 后，锚点充足的帧直接用本帧候选尺度乘原始深度，其余帧使用全局尺度。终端打印全局尺度，以及各帧锚点数、候选尺度和实际应用的尺度。
 
 - `raw_depth/depth_npy/` 保存 Depth Pro 2 预测的浮点 camera-Z，采用模型的米制单位。
 - `final_depth/depth_npy/` 保存 float32 camera-Z，采用最终 BA 场景单位。无效像素写 0。
@@ -142,9 +148,7 @@ Depth Pro 2 按 16 帧窗口和 4 帧重叠推理。最终稀疏点在各自相�
   `final_depth/depth_vis/` 是逐帧 TURBO 预览。
 - `summary.json` 记录全局尺度、参与拟合的帧数，以及按完整 COLMAP 图片名记录的逐帧统计。
 
-GPU 推理和对齐使用独立输出目录。若需检查 mesh，可单独用
-[`scripts/tsdf_colmap.py`](scripts/tsdf_colmap.py) 融合 `final_depth/`，并在
-mesh 同目录读取 `.fusion.json` 中的实际融合名单。[Open3D 依赖](requirements-depth.txt)
+可单独用 [`scripts/tsdf_colmap.py`](scripts/tsdf_colmap.py) 融合 `final_depth/`。默认体素边长为 `0.01`，SDF 截断距离为 `0.03`，均为场景单位。输出 mesh 按共享三角形边分组，按三角面数保留最大的三个连通分量。点云从 TSDF 体提取。mesh 同目录的 `.fusion.json` 记录实际融合名单和保留分量统计。[Open3D 依赖](requirements-depth.txt)
 
 ### 双鱼眼输入
 

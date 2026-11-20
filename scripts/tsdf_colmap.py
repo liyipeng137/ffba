@@ -25,8 +25,10 @@ def main(argv=None):
     parser.add_argument('--pcd_output', default='')
     parser.add_argument('--sampled_pcd_output', default='')
     parser.add_argument('--num_points', type=int, default=200_000)
-    parser.add_argument('--voxel_size', '--voxel_length', dest='voxel_length', type=float, default=0.1)
-    parser.add_argument('--sdf_trunc', type=float, default=None, help='Defaults to 3 * voxel length')
+    parser.add_argument('--voxel_size', '--voxel_length', dest='voxel_length', type=float,
+                        default=0.01, help='Voxel length in scene units (default 0.01)')
+    parser.add_argument('--sdf_trunc', type=float, default=0.03,
+                        help='Signed distance truncation in scene units (default 0.03)')
     parser.add_argument('--depth_scale', type=float, default=1000., help='PNG divisor; NPY values stay unchanged')
     parser.add_argument('--depth_min', type=float, default=.1)
     parser.add_argument('--depth_max', type=float, default=20.)
@@ -64,7 +66,8 @@ def main(argv=None):
         sdf_trunc=args.sdf_trunc, depth_min=args.depth_min, depth_max=args.depth_max,
         depth_scale=args.depth_scale, max_frames=args.max_frames,
         min_valid_pixels=args.min_valid_pixels, pcd_output=args.pcd_output,
-        sampled_pcd_output=args.sampled_pcd_output, num_points=args.num_points)
+        sampled_pcd_output=args.sampled_pcd_output, num_points=args.num_points,
+        keep_largest_three=True)
     summary['cli_invocation'] = invocation
     summary_path = Path(args.output).with_suffix('.fusion.json')
     temporary = summary_path.with_suffix(summary_path.suffix + '.tmp')

@@ -65,9 +65,20 @@ def _load_work_depth(path, shape):
     return depth
 
 
+def _relative_residual_stats(log_ratios, log_scale):
+    if not log_ratios.size:
+        return None, None, None
+    with np.errstate(over="ignore", invalid="ignore"):
+        signed_rel = np.expm1(log_scale - log_ratios)
+        abs_rel = np.abs(signed_rel)
+        stats = np.median(signed_rel), np.median(abs_rel), np.percentile(abs_rel, 90)
+    return tuple(float(value) if np.isfinite(value) else None for value in stats)
+
+
 def run_scene_scale_correction(cameras, images, points, depth_dir, output, *, min_anchors=8,
-                               max_reprojection_error=4.0, min_track_views=3):
-    """Fit an equal-frame scene scale and write all registered depths from a direct NPY root."""
+                               max_reprojection_error=4.0, min_track_views=3,
+                               per_frame_align: bool = False):
+    """Fit one scene scale, then optionally apply each supported frame's total scale."""
     if isinstance(min_anchors, bool) or not isinstance(min_anchors, (int, np.integer)) or min_anchors < 1:
         raise ValueError("min_anchors must be a positive integer")
     if (isinstance(min_track_views, bool) or not isinstance(min_track_views, (int, np.integer))
@@ -130,33 +141,45 @@ def run_scene_scale_correction(cameras, images, points, depth_dir, output, *, mi
         raise ValueError("Cannot estimate depth scale: no registered frame has sufficient valid sparse anchors")
     global_log_scale = float(np.median(fit_log_scales))
     global_scale = float(np.exp(global_log_scale))
+    print(f"[DEPTH] Global scale {global_scale:.8g} from {len(fit_log_scales)}/{len(images)} frames",
+          flush=True)
 
     reports = []
     for path, shape, log_ratios, report in frames:
+        candidate = report["candidate_scale"]
+        use_candidate = per_frame_align and report["used_for_scale"]
+        # Applying candidate/global after global scaling is equivalent to one multiplication.
+        applied_scale = candidate if use_candidate else global_scale
         depth = _load_work_depth(path, shape)
         valid = np.isfinite(depth) & (depth > 0)
         scaled = np.zeros(depth.shape, dtype=np.float32)
         with np.errstate(over="ignore", under="ignore"):
-            np.multiply(depth, global_scale, dtype=np.float64, out=scaled, where=valid)
+            np.multiply(depth, applied_scale, dtype=np.float64, out=scaled, where=valid)
         if np.any(valid & (~np.isfinite(scaled) | (scaled <= 0))):
             raise ValueError(f"Aligned depth cannot be represented as positive finite float32: {path}")
 
-        stats = (None, None, None)
-        if log_ratios.size:
-            with np.errstate(over="ignore", invalid="ignore"):
-                signed_rel = np.expm1(global_log_scale - log_ratios)
-                abs_rel = np.abs(signed_rel)
-                stats = np.median(signed_rel), np.median(abs_rel), np.percentile(abs_rel, 90)
-            stats = tuple(float(value) if np.isfinite(value) else None for value in stats)
-        signed_median_rel, median_rel, p90_rel = stats
+        global_stats = _relative_residual_stats(log_ratios, global_log_scale)
+        signed_median_rel, median_rel, p90_rel = global_stats
+        applied_stats = (_relative_residual_stats(log_ratios, np.log(applied_scale))
+                         if use_candidate else global_stats)
+        applied_signed_median_rel, applied_median_rel, applied_p90_rel = applied_stats
         report.update(
+            applied_scale=applied_scale,
             signed_median_rel=signed_median_rel,
             median_rel=median_rel,
             p90_rel=p90_rel,
+            applied_signed_median_rel=applied_signed_median_rel,
+            applied_median_rel=applied_median_rel,
+            applied_p90_rel=applied_p90_rel,
             valid_pixels=int(np.count_nonzero(valid)),
         )
         save_depth_three_formats(scaled, report["depth_key"], output)
+        candidate_label = f"{candidate:.8g}" if candidate is not None else "n/a"
+        print(f"[DEPTH] {report['image_name']}: anchors={report['n_anchors']}/"
+              f"{report['n_candidate_anchors']} eligible={report['used_for_scale']} "
+              f"candidate_scale={candidate_label} applied_scale={applied_scale:.8g}", flush=True)
         reports.append(report)
 
-    return {"global_scale": global_scale, "scale_fit_frames": len(fit_log_scales),
+    return {"global_scale": global_scale, "per_frame_align": per_frame_align,
+            "scale_fit_frames": len(fit_log_scales),
             "registered_frames": len(images), "frames": reports}

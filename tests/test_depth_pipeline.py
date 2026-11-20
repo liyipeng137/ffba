@@ -58,6 +58,7 @@ def test_cli_predicts_in_name_order_and_applies_one_scale_to_all_frames(tmp_path
 
     assert report["global_scale"] == pytest.approx(2)
     assert report["scale_fit_frames"] == 3
+    assert report["alignment_mode"] == "predict_and_align"
     assert report["model_source"] == str(Path(__file__).resolve().parents[1] / "third_party" / "ml-depth-pro-2")
     assert json.loads((output / "summary.json").read_text()) == report
     assert [row["image_name"] for row in report["frames"]] == names
@@ -104,3 +105,79 @@ def test_backend_requires_the_submodule(tmp_path, monkeypatch):
     monkeypatch.setattr(depth_pro2, "DEPTH_PRO2_SOURCE", tmp_path)
     with pytest.raises(FileNotFoundError, match="git submodule update --init third_party/ml-depth-pro-2"):
         depth_pro2._load_backend()
+
+
+def test_align_only_reuses_raw_depths_and_replaces_previous_alignment(tmp_path, monkeypatch):
+    model, _, names = _scene(tmp_path / "sfm")
+    output = tmp_path / "depth"
+    raw_root = output / "raw_depth" / "depth_npy"
+    monkeypatch.setattr(pipeline, "predict_depth_sequence", lambda *a, **k: pytest.fail("Loaded model"))
+    for name, depth in zip(names, (2, 2, 1, 3), strict=True):
+        path = raw_root / Path(name).with_suffix(".npy")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(path, np.full((6, 8), depth, np.float32))
+    before = {path: path.read_bytes() for path in raw_root.rglob("*.npy")}
+    argv = ["--refined", str(model), "--output", str(output), "--align-only"]
+
+    baseline = main(argv)
+    assert baseline["alignment_mode"] == "align_only"
+    assert baseline["depth_source"] == "existing_raw_depth"
+    assert baseline["global_scale"] == pytest.approx(2)
+    mesh = output / "mesh.ply"
+    mesh.write_text("unrelated artifact")
+    aligned_root = output / "final_depth" / "depth_npy"
+    adjusted = aligned_root / Path(names[2]).with_suffix(".npy")
+    np.testing.assert_allclose(np.load(adjusted), 2)
+
+    per_frame = main([*argv, "--per-frame-align"])
+
+    assert per_frame["global_scale"] == baseline["global_scale"]
+    assert per_frame["per_frame_align"] is True
+    assert json.loads((output / "summary.json").read_text()) == per_frame
+    np.testing.assert_allclose(np.load(adjusted), 4)
+    np.testing.assert_allclose(np.load(aligned_root / Path(names[3]).with_suffix(".npy")), 6)
+    assert {path: path.read_bytes() for path in raw_root.rglob("*.npy")} == before
+    assert mesh.read_text() == "unrelated artifact"
+
+
+def test_align_only_preserves_existing_output_on_missing_raw_frame(tmp_path):
+    model, _, names = _scene(tmp_path / "sfm")
+    output = tmp_path / "depth"
+    (output / "raw_depth" / "depth_npy").mkdir(parents=True)
+    final_depth = output / "final_depth"
+    final_depth.mkdir()
+    original = final_depth / "existing.npy"
+    original.write_bytes(b"previous alignment")
+    summary = output / "summary.json"
+    summary.write_text('{"global_scale": 2.0}')
+
+    with pytest.raises(FileNotFoundError, match=names[0]):
+        main(["--refined", str(model), "--output", str(output), "--align-only"])
+
+    assert original.read_bytes() == b"previous alignment"
+    assert summary.read_text() == '{"global_scale": 2.0}'
+    assert list(output.glob(".depth-*")) == []
+
+
+def test_publish_restores_old_alignment_if_summary_replace_fails(tmp_path, monkeypatch):
+    output, stage = tmp_path / "depth", tmp_path / "staging"
+    for directory in (output, stage):
+        (directory / "final_depth").mkdir(parents=True)
+    previous = output / "final_depth" / "previous.npy"
+    previous.write_bytes(b"previous alignment")
+    (stage / "final_depth" / "new.npy").write_bytes(b"new alignment")
+    summary = output / "summary.json"
+    summary.write_text('{"global_scale": 2.0}')
+    (stage / "summary.json").write_text('{"global_scale": 4.0}')
+
+    def fail_replace(self, target):
+        assert (self, target) == (stage / "summary.json", summary)
+        raise PermissionError("summary is read-only")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(PermissionError, match="summary is read-only"):
+        pipeline._publish_alignment(stage, output)
+
+    assert list((output / "final_depth").iterdir()) == [previous]
+    assert previous.read_bytes() == b"previous alignment"
+    assert summary.read_text() == '{"global_scale": 2.0}'
