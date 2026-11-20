@@ -10,14 +10,14 @@ from ffba.depth.colmap import DepthStore, depth_key, load_ff_depth, read_colmap_
 from ffba.depth.correction import run_scene_scale_correction, save_depth_three_formats
 
 
-def scene(tmp_path, scales, valid_anchors=None):
+def scene(tmp_path, scales, valid_anchors=None, *, dense=False):
     model, depths = tmp_path / "sparse", tmp_path / "raw_depth" / "depth_npy"
     model.mkdir()
     depths.mkdir(parents=True)
     (model / "cameras.txt").write_text("17 SIMPLE_PINHOLE 64 64 40 32 32\n")
-    pixels = np.asarray([(u, v) for v in (16.5, 24.5, 32.5, 40.5)
-                         for u in (16.5, 24.5, 32.5, 40.5)])
-    z = np.linspace(3.0, 8.0, len(pixels))
+    coordinates = np.arange(8.5, 48.5, 4) if dense else (16.5, 24.5, 32.5, 40.5)
+    pixels = np.asarray([(u, v) for v in coordinates for u in coordinates])
+    z = np.full(len(pixels), 4.) if dense else np.linspace(3., 8., len(pixels))
     points = np.column_stack(((pixels[:, 0] - 32) * z / 40,
                               (pixels[:, 1] - 32) * z / 40, z))
     ids = [3_000_000_007, 7, 103, 41][:len(scales)]
@@ -26,7 +26,7 @@ def scene(tmp_path, scales, valid_anchors=None):
     for index, (image_id, scale) in enumerate(zip(ids, scales, strict=True)):
         name = f"camera{index}/same frame.png"
         names.append(name)
-        center = np.array([index * .03, 0., index * .04])
+        center = np.array([index * .03, 0., 0. if dense else index * .04])
         camera_points = points - center
         xy = camera_points[:, :2] / camera_points[:, 2, None] * 40 + 32
         depth = np.full((64, 64), 5. / scale, np.float32)
@@ -82,6 +82,7 @@ def test_one_scene_scale_uses_equal_frame_weights_and_preserves_all_positive_dep
         assert frame["n_anchors"] == support
         assert frame["used_for_scale"] is used
         assert frame["applied_scale"] == report["global_scale"]
+        assert frame["scale_status"] == "global"
         assert frame["applied_signed_median_rel"] == frame["signed_median_rel"]
         assert frame["applied_median_rel"] == frame["median_rel"]
         assert frame["applied_p90_rel"] == frame["p90_rel"]
@@ -100,7 +101,7 @@ def test_one_scene_scale_uses_equal_frame_weights_and_preserves_all_positive_dep
 
 
 def test_optional_per_frame_alignment_keeps_global_fallback_and_raw_depth(tmp_path, capsys):
-    model, depths, inputs, _, names = scene(tmp_path, [2., 8., 16., 2.], [16, 8, 7, 0])
+    model, depths, inputs, _, names = scene(tmp_path, [2., 8., 16., 2.], [50, 50, 7, 0], dense=True)
     output = tmp_path / "out"
     report = run_scene_scale_correction(*read_colmap_model(model), depths, output,
                                         per_frame_align=True)
@@ -108,6 +109,10 @@ def test_optional_per_frame_alignment_keeps_global_fallback_and_raw_depth(tmp_pa
     assert report["per_frame_align"] is True
     assert report["global_scale"] == pytest.approx(4.)
     assert report["scale_fit_frames"] == 2
+    assert report["per_frame_policy"]["scale_bounds"] == pytest.approx([2., 8.])
+    assert [frame["scale_status"] for frame in report["frames"]] == [
+        "per_frame", "per_frame", "fallback_insufficient_anchors", "fallback_insufficient_anchors",
+    ]
     assert [frame["candidate_scale"] for frame in report["frames"][:3]] == pytest.approx([2., 8., 16.])
     assert report["frames"][3]["candidate_scale"] is None
     assert [frame["applied_scale"] for frame in report["frames"]] == pytest.approx([2., 8., 4., 4.])
@@ -130,9 +135,42 @@ def test_optional_per_frame_alignment_keeps_global_fallback_and_raw_depth(tmp_pa
 
     logged = capsys.readouterr().out
     assert "Global scale 4 from 2/4 frames" in logged
-    assert f"{names[2]}: anchors=7/16 eligible=False" in logged
-    assert f"{names[3]}: anchors=0/16 eligible=False candidate_scale=n/a applied_scale=4" in logged
+    assert f"{names[2]}: anchors=7/100 eligible=False" in logged
+    assert f"{names[3]}: anchors=0/100 eligible=False candidate_scale=n/a applied_scale=4" in logged
     json.dumps(report, allow_nan=False)
+
+
+@pytest.mark.parametrize(("min_anchors", "global_scale", "fit_frames", "supported_status"), [
+    (8, np.sqrt(24.), 4, "per_frame"),
+    (51, 4., 2, "fallback_insufficient_anchors"),
+])
+def test_per_frame_alignment_falls_back_for_extreme_scales_even_with_100_anchors(
+        tmp_path, min_anchors, global_scale, fit_frames, supported_status):
+    candidates = [.25, 4., 6., 64.]
+    support = [100, 50, 49, 100]
+    model, depths, inputs, _, _ = scene(tmp_path, candidates, support, dense=True)
+    output = tmp_path / "out"
+    report = run_scene_scale_correction(*read_colmap_model(model), depths, output,
+                                        min_anchors=min_anchors, per_frame_align=True)
+
+    assert report["global_scale"] == pytest.approx(global_scale)
+    assert report["scale_fit_frames"] == fit_frames
+    frames = report["frames"]
+    assert [frame["n_anchors"] for frame in frames] == support
+    assert [frame["candidate_scale"] for frame in frames] == pytest.approx(candidates)
+    assert frames[-1]["candidate_scale"] > 10 * report["global_scale"]
+    assert frames[0]["candidate_scale"] < report["global_scale"] / 10
+    for frame, scale in zip(frames, [global_scale, 4., global_scale, global_scale], strict=True):
+        assert frame["applied_scale"] == pytest.approx(scale)
+        key = frame["depth_key"]
+        raw = inputs[key]
+        expected = np.where(np.isfinite(raw) & (raw > 0), raw * scale, 0.)
+        np.testing.assert_allclose(np.load(output / "depth_npy" / (key + ".npy")), expected, rtol=1e-6)
+    assert report["per_frame_policy"]["min_anchors"] == max(50, min_anchors)
+    assert [frame["scale_status"] for frame in frames] == [
+        "fallback_scale_out_of_range", supported_status, "fallback_insufficient_anchors",
+        "fallback_scale_out_of_range",
+    ]
 
 
 def test_scale_anchors_apply_reciprocal_track_and_reprojection_checks(tmp_path):

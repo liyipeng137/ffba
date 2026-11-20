@@ -21,9 +21,6 @@ from .depth_pro2 import (
 from .projection import camera_matrix
 
 
-LAYERING_FRAMES_FILE = "layering_frames.txt"
-
-
 def _predict_raw_depth(cameras, images, image, raw, model_name, device):
     image = Path(image).expanduser().resolve()
     names = [row["name"] for row in images.values()]
@@ -81,7 +78,7 @@ def _cached_prediction_metadata(output):
 
 def _publish_alignment(stage, output):
     """Replace the derived outputs while leaving the raw predictions in place."""
-    derived_paths = ("final_depth", LAYERING_FRAMES_FILE)
+    derived_paths = ("final_depth",)
     new_summary = stage / "summary.json"
     for name in (*derived_paths, new_summary.name):
         (stage / name).stat()
@@ -115,7 +112,6 @@ def run_monocular_depth(refined, image, output, *, model_name=DEFAULT_DEPTH_PRO2
                         device="cuda", align_only=False, per_frame_align=False):
     """Align cached or newly predicted camera-Z to the final sparse model."""
     from .correction import run_scene_scale_correction
-    from .layering import detect_layering
 
     refined, output = (Path(path).expanduser().resolve() for path in (refined, output))
     cached_raw = output / "raw_depth" / "depth_npy"
@@ -150,14 +146,9 @@ def run_monocular_depth(refined, image, output, *, model_name=DEFAULT_DEPTH_PRO2
         report = run_scene_scale_correction(
             cameras, images, points, raw, final_depth, per_frame_align=per_frame_align
         )
-        layering = detect_layering(cameras, images, points, final_depth / "depth_npy")
-        flagged_frames = layering["flagged_frames"]
-        (stage / LAYERING_FRAMES_FILE).write_text(
-            "".join(f"{key}\n" for key in flagged_frames), encoding="utf-8"
-        )
+        # LayerV2 is temporarily disabled in the depth workflow.
         report.update(
             prediction,
-            layering=layering,
             alignment_mode="align_only" if align_only else "predict_and_align",
             refined_model=str(refined),
             final_depth_units="COLMAP scene units",
@@ -169,8 +160,7 @@ def run_monocular_depth(refined, image, output, *, model_name=DEFAULT_DEPTH_PRO2
         else:
             stage.rename(output)
 
-    print(f"[DEPTH] Saved aligned depth to {output}. LayerV2 flagged {len(flagged_frames)} frames in "
-          f"{output / LAYERING_FRAMES_FILE}", flush=True)
+    print(f"[DEPTH] Saved aligned depth to {output}", flush=True)
     return report
 
 
@@ -184,7 +174,7 @@ def main(argv=None):
     parser.add_argument("--align-only", action="store_true",
                         help="Reuse raw_depth/depth_npy/ under --output and regenerate aligned depth")
     parser.add_argument("--per-frame-align", action="store_true",
-                        help="After fitting the global scale, apply a per-frame scale where anchors suffice")
+                        help="Apply per-frame scales that pass anchor-count and global-scale ratio checks")
     parser.add_argument("--model", default=DEFAULT_DEPTH_PRO2_MODEL, help="Depth Pro 2 model preset")
     parser.add_argument("--device", default="cuda", help="PyTorch inference device")
     args = parser.parse_args(argv)

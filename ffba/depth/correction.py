@@ -9,6 +9,10 @@ from .colmap import depth_key
 from .monocular_alignment import build_sparse_anchor_index
 
 
+PER_FRAME_MIN_ANCHORS = 50
+PER_FRAME_MAX_SCALE_RATIO = 2.0
+
+
 def save_depth_three_formats(depth, stem, out_dir):
     out_dir = Path(out_dir)
     key = Path(str(stem))
@@ -78,7 +82,7 @@ def _relative_residual_stats(log_ratios, log_scale):
 def run_scene_scale_correction(cameras, images, points, depth_dir, output, *, min_anchors=8,
                                max_reprojection_error=4.0, min_track_views=3,
                                per_frame_align: bool = False):
-    """Fit one scene scale, then optionally apply each supported frame's total scale."""
+    """Fit one scene scale, then optionally apply credible per-frame scales."""
     if isinstance(min_anchors, bool) or not isinstance(min_anchors, (int, np.integer)) or min_anchors < 1:
         raise ValueError("min_anchors must be a positive integer")
     if (isinstance(min_track_views, bool) or not isinstance(min_track_views, (int, np.integer))
@@ -141,13 +145,26 @@ def run_scene_scale_correction(cameras, images, points, depth_dir, output, *, mi
         raise ValueError("Cannot estimate depth scale: no registered frame has sufficient valid sparse anchors")
     global_log_scale = float(np.median(fit_log_scales))
     global_scale = float(np.exp(global_log_scale))
+    per_frame_min_anchors = max(int(min_anchors), PER_FRAME_MIN_ANCHORS)
+    scale_min = global_scale / PER_FRAME_MAX_SCALE_RATIO
+    scale_max = global_scale * PER_FRAME_MAX_SCALE_RATIO
     print(f"[DEPTH] Global scale {global_scale:.8g} from {len(fit_log_scales)}/{len(images)} frames",
           flush=True)
 
     reports = []
     for path, shape, log_ratios, report in frames:
         candidate = report["candidate_scale"]
-        use_candidate = per_frame_align and report["used_for_scale"]
+        scale_status = "global"
+        if per_frame_align:
+            if report["n_anchors"] < per_frame_min_anchors:
+                scale_status = "fallback_insufficient_anchors"
+            elif candidate is None:
+                scale_status = "fallback_invalid_scale"
+            elif not scale_min <= candidate <= scale_max:
+                scale_status = "fallback_scale_out_of_range"
+            else:
+                scale_status = "per_frame"
+        use_candidate = scale_status == "per_frame"
         # Applying candidate/global after global scaling is equivalent to one multiplication.
         applied_scale = candidate if use_candidate else global_scale
         depth = _load_work_depth(path, shape)
@@ -165,6 +182,7 @@ def run_scene_scale_correction(cameras, images, points, depth_dir, output, *, mi
         applied_signed_median_rel, applied_median_rel, applied_p90_rel = applied_stats
         report.update(
             applied_scale=applied_scale,
+            scale_status=scale_status,
             signed_median_rel=signed_median_rel,
             median_rel=median_rel,
             p90_rel=p90_rel,
@@ -177,9 +195,13 @@ def run_scene_scale_correction(cameras, images, points, depth_dir, output, *, mi
         candidate_label = f"{candidate:.8g}" if candidate is not None else "n/a"
         print(f"[DEPTH] {report['image_name']}: anchors={report['n_anchors']}/"
               f"{report['n_candidate_anchors']} eligible={report['used_for_scale']} "
-              f"candidate_scale={candidate_label} applied_scale={applied_scale:.8g}", flush=True)
+              f"candidate_scale={candidate_label} applied_scale={applied_scale:.8g} "
+              f"scale_status={scale_status}", flush=True)
         reports.append(report)
 
     return {"global_scale": global_scale, "per_frame_align": per_frame_align,
+            "per_frame_policy": {"min_anchors": per_frame_min_anchors,
+                                 "max_scale_ratio": PER_FRAME_MAX_SCALE_RATIO,
+                                 "scale_bounds": [scale_min, scale_max]},
             "scale_fit_frames": len(fit_log_scales),
             "registered_frames": len(images), "frames": reports}

@@ -131,7 +131,7 @@ python run_depth.py --ffba_output /path/to/ffba_run --output /path/to/new_depth_
 注册图按完整 COLMAP 图片名排序，图片名的顺序应对应实际采集顺序。工作图上的最终 BA `fx` 以像素为单位传给 Depth Pro 2。
 默认模型为 `depthpro2-h`，默认设备为 CUDA，可用 `--model` 和 `--device` 指定。
 
-已有原始预测时，可对同一个输出目录加 `--align-only`。它读取 `raw_depth/depth_npy/`，重新生成 `final_depth/`、`layering_frames.txt` 和 `summary.json`，保留原始 NPY。此模式使用 `--refined` 时可以省略 `--image`。
+已有原始预测时，可对同一个输出目录加 `--align-only`。它读取 `raw_depth/depth_npy/`，重新生成 `final_depth/` 和 `summary.json`，保留原始 NPY。此模式使用 `--refined` 时可以省略 `--image`。
 
 ```bash
 python run_depth.py --refined /path/to/final_colmap --output /path/to/depth_run --align-only --per-frame-align
@@ -140,16 +140,19 @@ python run_depth.py --refined /path/to/final_colmap --output /path/to/depth_run 
 Depth Pro 2 按 16 帧窗口和 4 帧重叠推理。最终稀疏点在各自相机中的 Z 提供尺度锚点。
 锚点要求至少 3 个注册视图的双向轨迹支持，本帧重投影误差至多 4 像素。
 两种运行模式都拟合全局尺度。每张至少有 8 个有效锚点的图贡献一个 `log(Z_BA / Z_pred)` 中位数，
-整体取中位数并还原为一个正尺度。默认每帧使用全局尺度。加 `--per-frame-align` 后，锚点充足的帧直接用本帧候选尺度乘原始深度，其余帧使用全局尺度。终端打印全局尺度，以及各帧锚点数、候选尺度和实际应用的尺度。
+收集完所有候选后，整体取中位数并还原为一个正的全局尺度，再写出对齐深度。
+加 `--per-frame-align` 后，有效锚点至少 50 个且候选尺度在全局尺度的 `0.5×–2×` 范围内的帧使用本帧候选尺度，其余帧回退到全局尺度。
+终端和 `summary.json` 记录各帧的候选尺度、应用尺度和回退原因。
 
 - `raw_depth/depth_npy/` 保存 Depth Pro 2 预测的浮点 camera-Z，采用模型的米制单位。
 - `final_depth/depth_npy/` 保存 float32 camera-Z，采用最终 BA 场景单位。无效像素写 0。
 - `final_depth/depth_u16/` 是深度乘 1000 的兼容 PNG，大于 65.535 个场景单位时饱和。
-  `final_depth/depth_vis/` 是逐帧 TURBO 预览。
-- 两种模式都在最终对齐的 `final_depth/depth_npy/` 上运行 LayerV2 错层检测。`layering_frames.txt` 保存命中帧，键为去掉扩展名的 COLMAP 相对图名，每行一个。没有命中时写出空文件。所有注册帧的对齐深度均保留。
-- `summary.json` 记录全局尺度、参与拟合的帧数和逐帧统计。`layering` 段记录错层帧及各轮检测统计。
+`final_depth/depth_vis/` 是逐帧 TURBO 预览。
+- `summary.json` 记录全局尺度、参与拟合的帧数和逐帧统计。
 
-可单独用 [`scripts/tsdf_colmap.py`](scripts/tsdf_colmap.py) 融合 `final_depth/`，传 `--exclude_frames /path/to/depth_run/layering_frames.txt` 可跳过名单中的帧。默认体素边长为 `0.01`，SDF 截断距离为 `0.03`，均为场景单位。输出 mesh 按共享三角形边分组，按三角面数保留最大的三个连通分量。点云从 TSDF 体提取。mesh 同目录的 `.fusion.json` 记录实际融合名单和保留分量统计。[Open3D 依赖](requirements-depth.txt)
+`run_depth.py` 暂停 LayerV2 错层检测。旧运行生成的 `layering_frames.txt` 是历史名单。
+
+可单独用 [`scripts/tsdf_colmap.py`](scripts/tsdf_colmap.py) 融合 `final_depth/`，传 `--exclude_frames /path/to/excluded_frames.txt` 可跳过指定名单中的帧。默认体素边长为 `0.01`，SDF 截断距离为 `0.03`，均为场景单位。输出 mesh 按共享三角形边分组，按三角面数保留最大的三个连通分量。点云从 TSDF 体提取。mesh 同目录的 `.fusion.json` 记录实际融合名单和保留分量统计。[Open3D 依赖](requirements-depth.txt)
 
 ### 双鱼眼输入
 
@@ -364,13 +367,14 @@ dualfisheye:
 两组均比较同一模型过滤前后；不以不同 BA 重放之间的变化评价过滤效果。
 独立核验确认两组相机/rig/内参、保留点 XYZ/track 及全部 2D 坐标精确不变，原有
 4,912,836 条固定 SIFT 对应的角误差也逐条相同。新重放的 <1° 点由 5,995 变为 0，
->10D 点由 34 变为 0；观测减少 0.942%，没有新增零锚点或少于 10 锚点的视图，
-单视图锚点损失最多 8.10%，8×8 覆盖网格最多少 2 格。主 sparse、PLY 和携带人物/天空 mask
-的 2000 张下游图片一致性验证通过。旧历史模型与新 BA 重放的固定匹配 P90 分别为
-0.55774° / 0.58216°，各自过滤前后均不变；这两个不同优化结果之间的差异不是过滤的配对对照。
-本次未重跑 MoGe 深度对齐或高斯渲染；稀疏锚点数检查不保证深度拟合通过，固定已有匹配也不是
-独立留出或物理真值。完整输入冻结、恢复边界、日志和配对评价在
-`/kiri/tmp/ffba_dualfish/final_filter03_1020/`。
+
+> 10D 点由 34 变为 0；观测减少 0.942%，没有新增零锚点或少于 10 锚点的视图，
+> 单视图锚点损失最多 8.10%，8×8 覆盖网格最多少 2 格。主 sparse、PLY 和携带人物/天空 mask
+> 的 2000 张下游图片一致性验证通过。旧历史模型与新 BA 重放的固定匹配 P90 分别为
+> 0.55774° / 0.58216°，各自过滤前后均不变；这两个不同优化结果之间的差异不是过滤的配对对照。
+> 本次未重跑 MoGe 深度对齐或高斯渲染；稀疏锚点数检查不保证深度拟合通过，固定已有匹配也不是
+> 独立留出或物理真值。完整输入冻结、恢复边界、日志和配对评价在
+> `/kiri/tmp/ffba_dualfish/final_filter03_1020/`。
 
 另在 03 上完成五组 BA loop 对照，保持 1024、人物/天空 mask、初始化和匹配不变，10D 仅用于最终输出。
 仅加每轮前置 1° 未见改善；每轮清理后额外短 BA5 的整套方案，固定原始鱼眼对应的极线角中位数
