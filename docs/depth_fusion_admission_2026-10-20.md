@@ -1,5 +1,7 @@
 # 普通图片粗 mesh 融合准入与181对照
 
+> 历史实验。当前深度入口见 [Depth Pro 2 单目深度对齐](../README.md#depth-pro-2-单目深度对齐)。
+
 2026-10-20，main 工作区实现；本轮验证止于粗 mesh，供检查分层及覆盖变化。未重跑前馈、匹配或 BA，也未执行新增排除帧的回投与 LingBot。529 仍暂停。
 
 ## 实现
@@ -18,7 +20,7 @@
 
 管道中的 `depth_postprocess.fusion_admission.enabled` 默认true，仅在depth后处理本身开启时生效；设为false恢复原peer名单行为。新准入名单用于融合排除和后续修复。无准入帧时保留诊断并明确报错。原 `correction/layering_frames.txt` 仍只记录peer检测，实际名单见 `admission/exclude_frames.txt` 和顶层 `outputs.fusion_exclude_frames`。
 
-独立入口 `python -m ffba.depth.admission` 仅读取已有矫正depth，输出名单与诊断，不加载Open3D或LingBot。命令与配置见 [README](../README.md)。
+当时的独立入口 `python -m ffba.depth.admission` 读取已有矫正 depth，输出名单与诊断。
 
 ## 181固定输入实验：历史16格版
 

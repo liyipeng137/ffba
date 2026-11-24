@@ -1,9 +1,11 @@
 # 手动生成全局 depth
 
+> 历史记录。本文保留旧 Pi3X 流程的命令、配置和评估约定。当前入口见 [Depth Pro 2 单目深度对齐](../README.md#depth-pro-2-单目深度对齐)。
+
 `run_depth.py global` 用最终 BA 相机和对应 RGB，生成尺度校正后的 Pi3X 整图 depth、有效 mask 和三种输出格式。
 它是独立手动流程，`run.py` 不自动调用，也不会修改输入相机、稀疏点或图片。
 主交付保留校正 depth 的完整有效区域；TSDF mesh 是可选的分层／形状评估产物。
-默认值来自 [configs/depth.yaml](../configs/depth.yaml) 的 `global_depth`。
+当时的默认值来自 `configs/depth.yaml` 的 `global_depth`。
 
 ## 输入与正常入口
 

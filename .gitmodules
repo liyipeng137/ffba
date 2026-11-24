@@ -1,0 +1,3 @@
+[submodule "third_party/ml-depth-pro-2"]
+	path = third_party/ml-depth-pro-2
+	url = https://github.com/liyipeng137/ml-depth-pro-2.git

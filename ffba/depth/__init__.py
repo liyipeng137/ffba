@@ -1,1 +1,1 @@
-"""Depth correction, consistency diagnosis and geometry repair."""
+"""Monocular depth alignment and standalone COLMAP geometry tools."""
