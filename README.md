@@ -723,9 +723,22 @@ Pi3X、匹配和 BAE 统一使用当前源标定生成的透视图。
 
 ## 环境与验证
 
-复用已有 `gluemap-merg3r` GPU 环境。新配置加载需要 `PyYAML`；LoMa 的依赖见
-[third_party/LoMa/pyproject.toml](third_party/LoMa/pyproject.toml)，首次加载按上游机制下载权重。
+复用已有 `gluemap-merg3r` GPU 环境。新配置加载需要 `PyYAML`。LoMa 的依赖见
+[third_party/LoMa/pyproject.toml](third_party/LoMa/pyproject.toml)。
 VGGSfM 权重位置在 `prior.vggsfm.weights` 配置。
+
+普通图片和双鱼眼的 LoMa-B 使用以下三份权重。
+
+| 文件 | 用途 |
+| --- | --- |
+| `dad.pth` | DaD 关键点检测器 |
+| `dinov2_vitl14_pretrain.pth` | DeDoDe-G 描述子的冻结 DINOv2 ViT-L/14 骨干 |
+| `loma_B.pt` | LoMa-B 模型 checkpoint |
+
+缓存路径为 `torch.hub.get_dir()/checkpoints`，默认是 `~/.cache/torch/hub/checkpoints`。
+如需换目录，可设置 `TORCH_HOME`，权重存放在 `$TORCH_HOME/hub/checkpoints`。
+LoMa 对已存在的文件走本地加载并打印路径，只有缺失的文件才会下载。
+DINOv3 图像检索使用独立的模型和缓存，普通图片的本地配置见 [DINOv3 检索权重](#dinov3-检索权重)。
 
 FFBA 默认构建的 `pygluemap` 只包含 C++ SelectTrack，使用 CMake、C++17 和 pybind11。
 新建 FFBA 环境可直接安装 vendored GlueMap，无需单独安装 `ceres-solver` 或 `pyceres`。

@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import torchvision.models as tvm
 from PIL import Image
 
+from loma.checkpoints import load_checkpoint
 from loma.device import device, amp_dtype
 from loma.types import Model
 
@@ -255,7 +256,7 @@ class FrozenDINOv2(nn.Module):
     def __init__(self, amp=True, amp_dtype=amp_dtype, dinov2_weights=None):
         super().__init__()
         if dinov2_weights is None:
-            dinov2_weights = torch.hub.load_state_dict_from_url(
+            dinov2_weights = load_checkpoint(
                 "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitl14/dinov2_vitl14_pretrain.pth",
                 map_location="cpu",
             )
