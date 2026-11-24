@@ -258,6 +258,8 @@ class ShortestPath(Sequence):
         save_path="",
         alpha=0.3,
         splitting_type="interleave",
+        *,
+        dinov3_model_dir=None,
     ):
         super().__init__(image_list, image_names)
 
@@ -279,7 +281,9 @@ class ShortestPath(Sequence):
             print("SUBSET SIZES: ", [len(i) for i in self.image_split])
             return
 
-        self.sim_matrix = get_sim_matrix(self.images, alpha=alpha)
+        self.sim_matrix = get_sim_matrix(
+            self.images, alpha=alpha, dinov3_model_dir=dinov3_model_dir,
+        )
         self.retrieval_sim_matrix = self.sim_matrix.detach().cpu()
         self.path = most_similar_path(self.sim_matrix)
         self.split()
@@ -527,6 +531,8 @@ def create_sequence(
     save_path="",
     alpha=0.7,
     splitting_type="interleave",
+    *,
+    dinov3_model_dir=None,
 ):
     if sequence_type != "shortest_path":
         raise ValueError("The formal pipeline uses shortest_path partitioning")
@@ -538,4 +544,5 @@ def create_sequence(
         save_path=save_path,
         alpha=alpha,
         splitting_type=splitting_type,
+        dinov3_model_dir=dinov3_model_dir,
     )

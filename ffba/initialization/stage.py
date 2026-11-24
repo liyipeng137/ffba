@@ -189,6 +189,7 @@ def run_merg3r_coarse_stage(args, output_dir):
         high_image_size_hw = low_image_size_hw
         image_pyramid_metadata = None
 
+    dinov3_model_dir = getattr(args, "dinov3_model_dir", None)
     sequence = create_sequence(
         low_images,
         low_image_names,
@@ -198,6 +199,7 @@ def run_merg3r_coarse_stage(args, output_dir):
         save_path=str(output_dir),
         alpha=args.alpha,
         splitting_type=args.splitting_type,
+        dinov3_model_dir=dinov3_model_dir,
     )
     retrieval_sim_matrix = getattr(sequence, "retrieval_sim_matrix", None)
     if retrieval_sim_matrix is not None:
@@ -211,7 +213,12 @@ def run_merg3r_coarse_stage(args, output_dir):
             flush=True,
         )
         retrieval_sim_matrix = (
-            get_sim_matrix(low_images, alpha=args.alpha, device=args.device)
+            get_sim_matrix(
+                low_images,
+                alpha=args.alpha,
+                device=args.device,
+                dinov3_model_dir=dinov3_model_dir,
+            )
             .detach()
             .cpu()
             .numpy()
@@ -333,6 +340,7 @@ def run_prior_pose_initial_stage(args, output_dir):
             alpha=args.alpha,
             device=args.device,
             subset_size=args.prior_dino_batch_size,
+            dinov3_model_dir=getattr(args, "dinov3_model_dir", None),
         )
         .detach()
         .cpu()

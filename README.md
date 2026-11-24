@@ -41,6 +41,25 @@ SOLV3R 与 VGGT-Omega 不注入 Pi3X 的 allocator 设置。
 已在 RTX 4090 上用181张普通图片验证：`n=4`、120+66帧分批，自动设置1024后 Pi3X 前馈通过；
 公开 allocator 统计确认设置生效，峰值 allocated 22.23 GiB、reserved 22.98 GiB。
 
+### DINOv3 检索权重
+
+将模型下载到本地目录后，可让 `run.py` 离线加载 DINOv3。
+
+```bash
+hf download facebook/dinov3-vitb16-pretrain-lvd1689m \
+  --local-dir /data/models/dinov3-vitb16
+```
+
+在 `config.yaml` 或 `--config` 指定的覆盖文件中设置目录。
+
+```yaml
+retrieval:
+  dinov3_model_dir: /data/models/dinov3-vitb16
+```
+
+配置目录时，Transformers 只从本地加载。目录不存在或模型文件不完整时直接报错。
+默认值 `null` 沿用 Hugging Face 缓存和下载机制，模型 ID 仍可用 `MERG3R_DINOV3_MODEL_ID` 覆盖。
+
 ### SOLV3R 前馈初始化（普通图片）
 
 `initialization.feedforward.model` 支持 `pi3x`、`vggt_omega` 和 `solv3r`，默认仍为 `pi3x`。

@@ -210,7 +210,10 @@ def run_solv3r_initial_stage(args, output_dir):
         if any(size < 14 or size % 14 for size in model_size_hw):
             raise ValueError(f"SOLV3R requires low image dimensions divisible by 14, got {model_size_hw}")
         image_metadata["retrieval_size_hw"] = list(retrieval_images.shape[-2:])
-        retrieval = get_sim_matrix(retrieval_images, alpha=args.alpha, device=args.device)
+        retrieval = get_sim_matrix(
+            retrieval_images, alpha=args.alpha, device=args.device,
+            dinov3_model_dir=getattr(args, "dinov3_model_dir", None),
+        )
         retrieval = retrieval.detach().cpu().numpy().astype(np.float32, copy=False)
         if args.image_pyramid:
             pyramid.low_images = None

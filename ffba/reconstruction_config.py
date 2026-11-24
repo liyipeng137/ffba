@@ -63,7 +63,7 @@ SHARED_FIELDS = {
 }
 
 
-def read_reconstruction_config(default_path, override_path, field_types, implicit):
+def read_reconstruction_config(default_path, override_path, field_types, implicit, *, nullable=NULLABLE):
     config = _read(default_path)
     # Accept older overrides that spell out the settings fixed by the entry point.
     for path, value in implicit.items():
@@ -75,7 +75,7 @@ def read_reconstruction_config(default_path, override_path, field_types, implici
                 raise ValueError(f"{parent} must be a mapping")
         section.setdefault(key, value)
     if override_path is not None and Path(override_path).resolve() != default_path.resolve():
-        _merge(config, _read(override_path), field_types, NULLABLE)
+        _merge(config, _read(override_path), field_types, nullable)
     return config
 
 
