@@ -17,7 +17,7 @@ sky:
   process_res: 960
   threshold: 0.5
 retrieval:
-  dinov3_model_dir: null # Optional offline DINOv3 model directory. Null uses Hugging Face.
+  dinov3_model_dir: /data/models/dinov3-vitb16 # Optional offline DINOv3 model directory. Null uses Hugging Face.
   long_side: 512
   batch_size: 16
   alpha: 0.7
