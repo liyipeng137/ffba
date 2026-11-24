@@ -706,7 +706,24 @@ Pi3X、匹配和 BAE 统一使用当前源标定生成的透视图。
 
 复用已有 `gluemap-merg3r` GPU 环境。新配置加载需要 `PyYAML`；LoMa 的依赖见
 [third_party/LoMa/pyproject.toml](third_party/LoMa/pyproject.toml)，首次加载按上游机制下载权重。
-VGGSfM 权重位置在 `prior.vggsfm.weights` 配置；GlueMap、BAE、Pi3X 的安装需求与整理前相同。
+VGGSfM 权重位置在 `prior.vggsfm.weights` 配置。
+
+FFBA 默认构建的 `pygluemap` 只包含 C++ SelectTrack，使用 CMake、C++17 和 pybind11。
+新建 FFBA 环境可直接安装 vendored GlueMap，无需单独安装 `ceres-solver` 或 `pyceres`。
+在仓库根目录运行下面的安装命令。
+
+```bash
+python -m pip install -e ./third_party/gluemap
+```
+
+已有 GPU 环境可用下面的命令重新构建扩展，同时保留已装依赖的版本。
+
+```bash
+python -m pip install --force-reinstall --no-deps -e ./third_party/gluemap
+```
+
+PyCOLMAP 使用 `pycolmap-cuda12==4.1.0`，该 wheel 自带 Ceres，可用于双鱼眼位姿跳变修复中的 PnP 精修。
+独立 GlueMap demo 和 benchmark 的 Ceres 构建见 [GlueMap 安装说明](third_party/gluemap/INSTALL.md)。
 
 ```bash
 python run.py --help

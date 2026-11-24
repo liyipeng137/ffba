@@ -13,7 +13,6 @@ dependencies:
   - pytorch-gpu=2.8.0
   - metis=5.1.0
   - compilers
-  - ceres-solver=2.2.0
   - cuda-version=12.8
   - transformers=5.0.0
   - pybind11

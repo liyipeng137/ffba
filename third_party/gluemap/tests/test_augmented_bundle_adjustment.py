@@ -10,9 +10,14 @@ import logging
 
 import numpy as np
 import pycolmap
+import pygluemap
+import pytest
 
-from gluemap.estimators.augmented_bundle_adjustment import bundle_adjustment
-from tests.helpers import create_synthetic_reconstruction, perturb_points3D
+if hasattr(pygluemap, "solve_cuda"):
+    from gluemap.estimators.augmented_bundle_adjustment import bundle_adjustment
+    from tests.helpers import create_synthetic_reconstruction, perturb_points3D
+else:
+    pytest.skip("Requires the optional Ceres bindings", allow_module_level=True)
 
 logger = logging.getLogger(__name__)
 

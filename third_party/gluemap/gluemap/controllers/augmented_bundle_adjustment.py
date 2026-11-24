@@ -13,7 +13,6 @@ from dataclasses import dataclass
 import numpy as np
 import pycolmap
 
-from gluemap.estimators.augmented_bundle_adjustment import bundle_adjustment
 from gluemap.math.reprojection_error import (
     ReprojectionErrorType,
     compute_point_error,
@@ -604,6 +603,10 @@ def iterative_bundle_adjustment(
 
         # Run BA via the selected backend.
         if options.ba_backend == "ceres":
+            from gluemap.estimators.augmented_bundle_adjustment import (  # noqa: PLC0415
+                bundle_adjustment,
+            )
+
             (
                 reconstruction,
                 virtual_reconstruction,
