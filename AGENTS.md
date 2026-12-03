@@ -8,7 +8,7 @@ FeedForwardWithBA（FFBA）将前馈预测或已有相机初值与 SIFT、VGGSfM
 
 普通图片通过 `initialization.feedforward.model` 或 `--ff_provider` 选择 `pi3x / solv3r / vggt_omega`，默认 Pi3X。
 SOLV3R 使用全图 Offline、默认64次更新，直接复用FFBA low，稀疏重建使用 ray-fitting pose 和共享内参。
-SOLV3R没有独立预处理或long_side配置；输入由stage1_downscale_n/stage1_multiple控制，multiple须为14的倍数。
+SOLV3R没有独立预处理或long_side配置；输入由stage1_downscale_n/stage1_multiple控制，multiple须为14的倍数。VGGT-Omega必须使用`input.stage1_multiple: 16`。
 low/high已裁切到相同视场，K仅按low→high比例映射，不能再重复扣crop偏移。
 原始 depth/confidence 保存在 `solv3r_initialization/`。筛帧后用保留工作图名将初始化诊断深度导出到 `pred_depth/{depth_npy,depth_u16,depth_vis}/`。
 用于匹配的 `state.raw_depth` 仍为空，VGGSfM 的分组回退必须明确记录。
@@ -17,30 +17,28 @@ low/high已裁切到相同视场，K仅按low→high比例映射，不能再重�
 
 ## 环境与常用命令
 
-本机仓库为 `/kiri/ffba`，默认按用户约定激活已有环境：
+在当前仓库根目录工作。完整 GPU 流程复用已配置的 Pi3X、DINO、PyCOLMAP／pygluemap、PyPose／BAE，不要改用另一套环境。主流程的 `pygluemap` 只提供 SelectTrack，不依赖 `ceres-solver` 或 `pyceres`；独立 GlueMap demo 的 Ceres 构建不要接回这两个重建入口。根 `requirements.txt` 保留有较旧的 torch 固定版本；先检查实际环境和所需组件，不要用它直接覆盖现有 GPU 环境。可选依赖另见 `requirements-depth.txt`、`requirements-dualfisheye.txt`、`requirements-sky.txt` 和对应第三方目录。
 
 ```bash
-source /opt/conda/bin/activate
-cd /kiri/ffba
 python run.py --help
 ```
 
-`--help` 只解析配置，不加载 torch 或模型。完整 GPU 流程复用已配置的 Pi3X、DINO、PyCOLMAP／pygluemap、PyPose／BAE 等依赖。根 `requirements.txt` 保留有较旧的 torch 固定版本；先检查实际环境和所需组件，不要用它直接覆盖现有 GPU 环境。可选依赖另见 `requirements-depth.txt`、`requirements-dualfisheye.txt`、`requirements-sky.txt` 和对应第三方目录。
+`--help` 只解析配置，不加载 torch 或模型。
 
-普通图片运行示例（执行重建任务时替换输入和输出路径）：
+普通图片运行示例（执行重建任务时替换输入和输出路径，输出放在仓库外）：
 
 ```bash
 python -u run.py \
   --dataset /path/to/images \
-  --output_dir /kiri/tmp/ffba/new_run \
+  --output_dir /path/to/new_run \
   --prior_provider loma --input_order ordered
 ```
 
 - S 固定为 SIFT，`prior.provider` 选择 `vggsfm` 或 `loma`。普通图片默认 `vggsfm + ordered`。
 - 新增 prior 时，在 `ffba.config.PRIOR_PROVIDERS` 注册名称，并在 `ffba/refinement.py` 接入对应的匹配实现。
-- `--prior_transforms_json /path/to/transforms.json` 导入 Nerfstudio pose/K 作为初值，跳过 Pi3X，不生成前馈 depth；BA 仍会更新相机。
+- `--prior_transforms_json /path/to/transforms.json` 导入 Nerfstudio pose/K 作为初值，跳过所选前馈模型，不生成前馈 depth；BA 仍会更新相机。
 - 双鱼眼从 `run_dualfisheye.py` 启动，默认双鱼眼图片和全景方案。通过 `--config configs/dualfisheye_insv.yaml` 等预设选择其他输入或采集方案。
-- CUDA 前馈入口在导入 torch／GPU 管道前设置默认 `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:1024`，保留外部显式设置。维持两个重建入口的导入顺序；自定义 Python 编排也应先调用 `ffba.runtime.configure_pi3x_cuda_allocator(args)`。
+- 仅 Pi3X 的 CUDA 入口在导入 torch／GPU 管道前设置默认 `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:1024`，保留外部显式设置。SOLV3R、VGGT-Omega、CPU 和已有 pose 输入不注入。维持两个重建入口的导入顺序；自定义 Python 编排也应先调用 `ffba.runtime.configure_pi3x_cuda_allocator(args)`。
 - Pi3X 仍 OOM 时可在实验配置中增大 `input.stage1_downscale_n`，减少前馈尺寸；记录实际值，不能把分辨率改变隐藏在质量对照中。
 
 ## 正式入口与模块归属
@@ -70,6 +68,7 @@ python -u run.py \
 
 - 普通图片和双鱼眼重建默认值分别来自 `config.yaml` 和 `configs/dualfisheye.yaml`。两个重建入口的 `--config` 接受对应的局部覆盖。普通图片 CLI 的 `ff_provider/prior_provider/input_order` 优先。
 - SOLV3R 参数位于 `initialization.feedforward.solv3r`，权重只读取明确本地文件或已有离线缓存；不要改回机器相关的源码路径。原始解码结果与共享 K 反投影点图不是同一几何，不得混称。SOLV3R模型内部编码器不能替代现有DINO检索。
+- 默认 YAML 里的 `retrieval.dinov3_model_dir`、`prior.vggsfm.weights` 和 `sky.model_dir` 是本地路径。换机器时改成实际文件或目录；`dinov3_model_dir: null` 才使用 Hugging Face。不要把这些路径当成可移植默认值。
 - `run.py` CLI 包含 `--config`、`--dataset`、`--output_dir`、`--prior_transforms_json`、`--input_order`、`--ff_provider` 和 `--prior_provider`。双鱼眼 CLI 只接受 `--dataset`、`--output_dir` 和 `--config`。深度入口接受最终模型和工作 RGB、输出路径及 Depth Pro 2 运行参数。
 - 新增重建配置时同步所属默认 YAML、配置模块的 `FIELDS` 和必要校验，两个入口共用的字段在 `SHARED_FIELDS` 定义，再接入相关配置适配（普通 refinement 为 `ffba/refinement_config.py`）及运行模块。补配置传递测试；避免新增独立硬编码默认值。
 - 未知字段、重复键、类型和范围错误应在模型加载前明确报错。`resolved_config.yaml` 是带运行元数据的审计输出，不作为输入覆盖文件。
@@ -98,7 +97,7 @@ python -u run.py \
 使用 `run_depth.py --ffba_output <run> --output <depth_out>`，或显式提供 `--refined` 与 `--image`。默认运行推理和对齐，使用新目录或空目录。输入为最终 COLMAP 稀疏模型和同网格、同尺寸、共享横向焦距的无畸变针孔工作图。完整 COLMAP 图名排序须对应实际采集顺序。
 
 - 深度入口从 `third_party/ml-depth-pro-2` 加载固定版本。首次执行推理前运行 `git submodule update --init third_party/ml-depth-pro-2`，再在兼容环境中执行 `python -m pip install ./third_party/ml-depth-pro-2`。
-- Depth Pro 2 使用最终的像素焦距 `fx`，默认 H+、16 帧窗口和 4 帧重叠。`--align-only` 复用 `<output>/raw_depth/depth_npy/`，重新生成 `final_depth/` 和 `summary.json`。此模式下 `--refined` 可省略 `--image`。
+- Depth Pro 2 使用最终的像素焦距 `fx`，默认模型 `depthpro2-h`、16 帧窗口和 4 帧重叠。`--align-only` 复用 `<output>/raw_depth/depth_npy/`，重新生成 `final_depth/` 和 `summary.json`。此模式下 `--refined` 可省略 `--image`。
 - 两种模式都从至少有 8 个有效锚点的帧收集候选尺度，按 log 尺度中位数拟合全局正尺度，再应用到深度图。`--per-frame-align` 要求至少 50 个有效锚点且候选尺度在全局尺度的 `0.5×–2×` 范围内，其余帧回退到全局尺度。终端打印全局尺度、逐帧锚点数、候选／应用尺度和回退原因。
 - 原始预测保存在 `raw_depth/depth_npy/`。主输出 `final_depth/depth_npy/` 为最终 BA 场景单位的 float32 camera-Z，无效值置 0。兼容 uint16 与可视化分别使用 `depth_u16/` 和 `depth_vis/`。
 - `summary.json` 记录尺度、逐帧支持和误差。`run_depth.py` 暂停 LayerV2 错层检测，旧运行生成的 `layering_frames.txt` 是历史名单。
@@ -107,16 +106,16 @@ python -u run.py \
 ## 验证与实验
 
 ```bash
-source /opt/conda/bin/activate
 python run.py --help
 python run_dualfisheye.py --help
+python run_depth.py --help
 python -m pytest -q tests/test_pipeline_config.py  # 配置改动的针对性检查示例
 python -m pytest -q tests                         # 本项目完整回归
 ```
 
 根据改动选择 `tests/test_depth_*`、`test_dualfisheye_*`、`test_bae_*`、`test_zero_observation_*` 等针对性测试；影响公共几何、配置或后端时完成完整回归。单纯文档改动检查事实、路径、命令和 `git diff --check` 即可，不必为此启动 GPU 全流程。不要从仓库根不加范围运行 pytest，以免混入第三方自带的独立测试环境。CPU 单测不能替代真实 GPU 流程或质量验证；报告实际命令及范围，不在本文件固化测试总数。
 
-真实实验使用新的仓库外输出目录（如 `/kiri/tmp/ffba/<experiment>`），保留输入、基线、配置、日志、失败状态和关键快照。先检查已有进程，避免重叠占用 GPU 或误停其他任务；清理仅针对任务明确涉及的产物。数据集、模型权重、缓存和重建输出不提交到仓库。
+真实实验使用新的仓库外输出目录，保留输入、基线、配置、日志、失败状态和关键快照。先检查已有进程，避免重叠占用 GPU 或误停其他任务；清理仅针对任务明确涉及的产物。数据集、模型权重、缓存和重建输出不提交到仓库。
 
 质量对照固定输入、初始化、匹配、mask、分辨率和 BA 预算，明确唯一实验变量；同输入 BAE 重复运行也可能波动。按图片名／观测身份比较，不用 Point3D ID 假定同一点；同时看覆盖、误差、位姿及局部变化。参与拟合的残差是自一致性指标，不能当作独立真值或高斯训练质量保证。
 
