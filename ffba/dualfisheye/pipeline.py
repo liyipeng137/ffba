@@ -4,8 +4,6 @@ import json
 import time
 from pathlib import Path
 
-import numpy as np
-
 from ffba.masks import combine_feature_masks
 from ffba.reconstruction_config import save_resolved_config
 
@@ -23,7 +21,7 @@ def run_pipeline(args):
     if args.sky_enabled:
         from ffba.sky import validate_sky_runtime
 
-        validate_sky_runtime(args.sky_model_dir, args.sky_source_dir, args.device)
+        validate_sky_runtime(args.sky_model_dir, args.device)
     output.mkdir(parents=True, exist_ok=True)
     save_resolved_config(args, output)
     started = time.time()
@@ -99,25 +97,15 @@ def run_pipeline(args):
     sky_report = None
     sky_paths = None
     if args.sky_enabled:
-        from .sky import generate_prepared_sky_masks
+        from ffba.sky import generate_image_sky_masks
 
-        sky_report = generate_prepared_sky_masks(
-            prepared,
-            output / "sky",
-            np.asarray(initial["back_from_rig"])[:3, :3],
-            model_dir=args.sky_model_dir,
-            da3_source_dir=args.sky_source_dir,
-            device=args.device,
-            eq_width=args.sky_erp_width,
-            process_res=args.sky_process_res,
-            threshold=args.sky_threshold,
-            # Feature-mask paths cover the complete prepared manifest, even
-            # when an initialization caller selects only part of the sequence.
-            capture_indices=sorted({r["capture_index"] for r in manifest["images"]}),
+        image_names = [r["image_name"] for r in manifest["images"]]
+        sky_report = generate_image_sky_masks(
+            prepared / "images", image_names, output / "skymasks",
+            model_dir=args.sky_model_dir, device=args.device, threshold=args.sky_threshold,
         )
-        sky_report["rotation_source"] = "initial_rig"
-        sky_paths = [str(Path(sky_report["view_masks"]) / Path(r["image_name"]).with_suffix(".png"))
-                     for r in manifest["images"]]
+        sky_paths = [str(Path(sky_report["mask_dir"]) / Path(name).with_suffix(".png"))
+                     for name in image_names]
     feature_report = combine_feature_masks(
         prepared / "images", [r["image_name"] for r in manifest["images"]],
         output / "feature_masks",
@@ -187,7 +175,7 @@ def run_pipeline(args):
         from .export import export_downstream_dataset
         refinement_report["downstream_dataset"] = export_downstream_dataset(
             reconstruction, prepared, output / "reconstruction" / "downstream",
-            sky_dir=sky_report["view_masks"], sky_fingerprint=sky_report["fingerprint"],
+            sky_dir=sky_report["mask_dir"], sky_fingerprint=sky_report["fingerprint"],
         )
         (output / "reconstruction" / "refinement_report.json").write_text(
             json.dumps(refinement_report, indent=2, default=str)

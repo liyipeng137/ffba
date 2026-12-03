@@ -114,8 +114,6 @@ def test_dualfisheye_sky_precedes_matching_and_keeps_ten_slots(tmp_path, monkeyp
     args.sky_enabled, args.person_enabled = enabled, False
     output = Path(args.output_dir)
     events = []
-    monkeypatch.setitem(sys.modules, 'ffba.sky', SimpleNamespace(
-        validate_sky_runtime=lambda *a: events.append('preflight')))
     monkeypatch.setattr(pipeline, 'resolve_input', lambda *a: (tmp_path, None, {}, {}))
     monkeypatch.setattr(pipeline, 'PortraitMasker', lambda **k: pytest.fail('Person disabled'))
     records = [{'capture_index': 0, 'image_name': f'camera{lens}/{view}/capture_000000.jpg',
@@ -152,18 +150,23 @@ def test_dualfisheye_sky_precedes_matching_and_keeps_ten_slots(tmp_path, monkeyp
 
     monkeypatch.setattr(pipeline, 'refine_rig_database', refine)
 
-    def generate(prepared, destination, rotation, **options):
+    def generate(images_dir, image_names, destination, **options):
         events.append('sky')
-        np.testing.assert_array_equal(rotation, initial['back_from_rig'][:3, :3])
-        assert options['capture_indices'] == [0]
-        return {'view_masks': str(destination / 'skymasks'), 'fingerprint': 'sky'}
+        assert list(image_names) == [r['image_name'] for r in records]
+        assert Path(images_dir) == output / 'prepared' / 'images'
+        assert options['model_dir'] == args.sky_model_dir
+        return {'mask_dir': str(destination), 'fingerprint': 'sky'}
 
     def export(scene, prepared, destination, **options):
         events.append('export')
         assert scene is reconstruction and options['sky_fingerprint'] == 'sky'
+        assert options['sky_dir'] == str(output / 'skymasks')
         return {'output': str(destination)}
 
-    monkeypatch.setitem(sys.modules, 'ffba.dualfisheye.sky', SimpleNamespace(generate_prepared_sky_masks=generate))
+    monkeypatch.setitem(sys.modules, 'ffba.sky', SimpleNamespace(
+        validate_sky_runtime=lambda *a: events.append('preflight'),
+        generate_image_sky_masks=generate,
+    ))
     monkeypatch.setattr('ffba.dualfisheye.export.export_downstream_dataset', export)
     summary = pipeline.run_pipeline(args)
     assert events == (['preflight', 'sky', 'combine', 'sift', 'loma', 'refinement', 'export'] if enabled

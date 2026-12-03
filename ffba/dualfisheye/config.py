@@ -26,7 +26,6 @@ FIXED_FIELDS = {
 
 FIELDS = {
     **SHARED_FIELDS,
-    "sky.erp_width": ("sky_erp_width", "int"),
     "dualfisheye.input_type": ("dualfish_input_type", "str"),
     "dualfisheye.max_frame_pairs": ("dualfish_max_frame_pairs", "int"),
     "dualfisheye.sampling_fps": ("dualfish_sampling_fps", "float"),
@@ -80,8 +79,6 @@ def validate(config):
     })
     values = flatten(config)
     validate_shared(config, values)
-    if values["sky_enabled"] and (values["sky_erp_width"] < 16 or values["sky_erp_width"] % 2):
-        raise ValueError("sky.erp_width must be even and at least 16")
     if not 0 <= values["dualfish_final_min_tri_angle"] <= 90:
         raise ValueError("dualfisheye.final_min_tri_angle must be between 0 and 90 degrees (0 disables)")
     if values["dualfish_max_point_distance_ratio"] < 0:

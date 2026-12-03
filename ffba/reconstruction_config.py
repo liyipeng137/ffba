@@ -24,8 +24,6 @@ SHARED_FIELDS = {
     "person.detector": ("person_detector", "str"),
     "sky.enabled": ("sky_enabled", "bool"),
     "sky.model_dir": ("sky_model_dir", "str"),
-    "sky.source_dir": ("sky_source_dir", "str"),
-    "sky.process_res": ("sky_process_res", "int"),
     "sky.threshold": ("sky_threshold", "float"),
     "initialization.feedforward.model": ("feedforward_model", "str"),
     "initialization.feedforward.subset_size": ("subset_size", "int"),
@@ -115,12 +113,8 @@ def validate_shared(config, values):
     if values["person_enabled"] and not values["person_detector"].strip():
         raise ValueError("person.detector must name a YOLO detector")
     if values["sky_enabled"]:
-        if not values["device"].startswith("cuda"):
-            raise ValueError("sky.enabled requires a CUDA runtime.device")
         if not values["sky_model_dir"].strip():
-            raise ValueError("sky.model_dir must name a local DA3 model directory")
-        if values["sky_process_res"] <= 0:
-            raise ValueError("sky.process_res must be positive")
+            raise ValueError("sky.model_dir must name a local skyseg ONNX file")
         if not 0 <= values["sky_threshold"] <= 1:
             raise ValueError("sky.threshold must be between 0 and 1")
 

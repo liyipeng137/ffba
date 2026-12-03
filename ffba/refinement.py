@@ -67,8 +67,7 @@ def _prepare_matching_masks(config, images_dir, image_names, output_dir):
 
         sky_report = generate_image_sky_masks(
             images_dir, image_names, output_dir / "skymasks",
-            model_dir=config.sky_model_dir, source_dir=config.sky_source_dir,
-            device=config.device, process_res=config.sky_process_res,
+            model_dir=config.sky_model_dir, device=config.device,
             threshold=config.sky_threshold,
         )
     feature_report = combine_feature_masks(

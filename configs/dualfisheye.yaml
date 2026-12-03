@@ -37,11 +37,8 @@ person:
   detector: yolov8n.pt
 sky:
   enabled: false # Exclude sky from matching and export semantic masks for downstream depth.
-  model_dir: /data/models/depth-anything/DA3NESTED-GIANT-LARGE-1.1
-  source_dir: "" # Optional DA3 src directory; empty uses the installed depth-anything-3 package.
-  process_res: 960
-  threshold: 0.5
-  erp_width: 2048 # Temporary panorama width before sky detection.
+  model_dir: skyseg.onnx # Local skyseg ONNX file. Required when enabled; not downloaded.
+  threshold: 0.12549019607843137 # Stretched score cutoff, equal to the published 32/255.
 initialization:
   feedforward:
     subset_size: 120

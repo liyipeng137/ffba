@@ -25,7 +25,7 @@ def run_pipeline(args):
     if args.sky_enabled:
         from ffba.sky import validate_sky_runtime
 
-        validate_sky_runtime(args.sky_model_dir, args.sky_source_dir, args.device)
+        validate_sky_runtime(args.sky_model_dir, args.device)
     if args.device.startswith("cuda") and (not torch.cuda.is_available()):
         raise RuntimeError("CUDA is required unless --device cpu is used.")
     prior_pose_mode = args.prior_transforms_json is not None
