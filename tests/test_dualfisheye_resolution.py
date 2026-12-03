@@ -169,31 +169,6 @@ def test_sampling_policy_and_native_calibration_invalidate_preparation_cache(tmp
         prepare_dataset(source, output, size=32, **changed)
 
 
-def test_person_dilation_is_scaled_before_backend_identity_without_double_scaling(tmp_path):
-    source = source_pair(tmp_path)
-
-    class Masker:
-        dilation = 10
-
-        @property
-        def configuration(self):
-            return {"dilation_work_pixels": self.dilation}
-
-        def mask_views(self, views):
-            return [np.zeros(image.shape[:2], np.uint8) for image in views]
-
-    masker = Masker()
-    output = tmp_path / "prepared"
-    first = prepare_dataset(source, output, size=512, fov=90, masker=masker)
-    expected = round(10 * projection_pixel_scale(first))
-    assert masker.dilation == expected
-    assert first["configuration"]["mask"]["dilation_reference_pixels"] == 10
-    assert first["configuration"]["mask"]["backend"]["dilation_work_pixels"] == expected
-    assert prepare_dataset(source, output, size=512, fov=90, masker=masker) == first
-    assert masker.dilation == expected
-    assert json.loads((output / "prepared_manifest.json").read_text()) == first
-
-
 def test_old_preparation_cache_is_rejected_without_mutation(tmp_path):
     source = source_pair(tmp_path)
     output = tmp_path / "prepared"

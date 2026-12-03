@@ -13,7 +13,6 @@ from .geometry import (
     FisheyeCalibration,
     build_projection_maps,
     pinhole_intrinsics,
-    source_to_view_maps,
     view_rotations,
 )
 from .resolution import resolve_projection_resolution
@@ -59,19 +58,6 @@ def _fingerprint_configuration(configuration):
     return hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
 
 
-def _finished_detector_download(previous, current):
-    """The only permitted identity transition while the first model loads."""
-    previous, current = json.loads(json.dumps(previous)), json.loads(json.dumps(current))
-    before = (previous.get("mask") or {}).get("backend")
-    after = (current.get("mask") or {}).get("backend")
-    if not isinstance(before, dict) or not isinstance(after, dict):
-        return False
-    if before.get("detector_sha256") is not None or not after.get("detector_sha256"):
-        return False
-    before["detector_sha256"] = after["detector_sha256"]
-    return previous == current
-
-
 def resolve_source_calibrations(pairs, calibrations=None, *, source_fov=200.0, radius_scale=25 / 24):
     """Keep supplied native models, or estimate them from the first source pair."""
     if calibrations is not None:
@@ -101,9 +87,6 @@ def prepare_dataset(
     calibrations=None,
     subsample=1,
     num_captures=-1,
-    masker=None,
-    mask_config=None,
-    source_mask_prepared_dir=None,
     *,
     source_max_side=0,
     pinhole_max_size=2048,
@@ -113,7 +96,8 @@ def prepare_dataset(
     ``size`` remains a low-level compatibility argument for experiment scripts;
     positive values specify an exact manual pinhole edge. The source budget
     affects sampling density only and never resizes source arrays or models.
-    Configuration changes cannot reuse stale images or masks.
+    Person masks are applied later on these pinhole views. Configuration
+    changes cannot reuse stale images or masks.
     """
     cv2.setNumThreads(4)
     if subsample <= 0 or num_captures == 0 or num_captures < -1:
@@ -130,73 +114,6 @@ def prepare_dataset(
         pinhole_size=0 if size is None else size, pinhole_max_size=pinhole_max_size,
     )
     size = resolution["size"]
-    cached_masks = {}
-    mask_source_identity = None
-    if source_mask_prepared_dir is not None:
-        if masker is not None:
-            raise ValueError("Choose cached source masks or a mask model, not both")
-        mask_source = Path(source_mask_prepared_dir).resolve()
-        cached_manifest = json.loads(
-            (mask_source / "prepared_manifest.json").read_text()
-        )
-        if not cached_manifest["person_masks_enabled"]:
-            raise ValueError("Cached preparation has no source person masks")
-        captures = {c["source_identity"]: c for c in cached_manifest["captures"]}
-        source_stats = {
-            p: (size, modified)
-            for p, size, modified in cached_manifest["configuration"]["source_files"]
-        }
-        mask_files = []
-        for identity, *source_paths in pairs:
-            capture = captures.get(identity)
-            if (
-                capture is None
-                or [str(p.resolve()) for p in source_paths] != capture["source_paths"]
-            ):
-                raise ValueError(f"Cached source mask identity differs: {identity}")
-            for lens, source_path in enumerate(source_paths):
-                if source_stats.get(str(source_path)) != (
-                    source_path.stat().st_size,
-                    source_path.stat().st_mtime_ns,
-                ):
-                    raise ValueError(
-                        f"Source image changed since mask extraction: {source_path}"
-                    )
-                path = (
-                    mask_source
-                    / "source_person_masks"
-                    / f"camera{lens + 1}"
-                    / f"capture_{capture['capture_index']:06d}.png"
-                )
-                if not path.is_file():
-                    raise ValueError(f"Missing cached source mask: {path}")
-                cached_masks[identity, lens] = path
-                mask_files.append(
-                    [str(path), hashlib.sha256(path.read_bytes()).hexdigest()]
-                )
-        mask_source_identity = {
-            "prepared_fingerprint": cached_manifest["fingerprint"],
-            "files": mask_files,
-        }
-    person_masks_enabled = masker is not None or source_mask_prepared_dir is not None
-    if masker is not None and hasattr(masker, "dilation"):
-        # This is a work-image radius, so preserve its reference angular width.
-        # Keep the baseline on a reused backend to avoid multiplying it twice.
-        reference_dilation = (mask_config or {}).get(
-            "dilation_work_pixels", getattr(masker, "_ffba_reference_dilation", masker.dilation)
-        )
-        masker._ffba_reference_dilation = reference_dilation
-        masker.dilation = int(round(reference_dilation * resolution["pixel_scale"]))
-        mask_config = {
-            **(mask_config or {}),
-            "dilation_reference_pixels": reference_dilation,
-            "dilation_work_pixels": masker.dilation,
-            "pixel_scale": resolution["pixel_scale"],
-            "source_dilation_native_pixels": 5,
-        }
-    backend = getattr(masker, "configuration", None)
-    if backend is not None:
-        mask_config = {**(mask_config or {}), "backend": backend}
     config = {
         "root": str(Path(root).resolve()),
         "size": size,
@@ -207,8 +124,6 @@ def prepare_dataset(
         "num_captures": num_captures,
         "calibrations": [c.to_dict() for c in calibrations],
         "projection_resolution": resolution,
-        "mask": mask_config,
-        "person_mask_enabled": person_masks_enabled,
         "source_files": [
             [str(p), p.stat().st_size, p.stat().st_mtime_ns]
             for pair in pairs
@@ -216,8 +131,6 @@ def prepare_dataset(
         ],
         "version": 2,
     }
-    if mask_source_identity is not None:
-        config["cached_source_masks"] = mask_source_identity
     fingerprint = _fingerprint_configuration(config)
     manifest_path = output / "prepared_manifest.json"
     if manifest_path.exists():
@@ -238,15 +151,9 @@ def prepare_dataset(
     if configuration_path.exists():
         previous_config = json.loads(configuration_path.read_text())
         if previous_config["fingerprint"] != fingerprint:
-            # A crash inside the first lazy model load can leave the pending
-            # config behind after YOLO has already downloaded its weights. No
-            # masks may exist yet: all completed captures must remain immutable.
-            output_exists = any((output / directory).exists() and any((output / directory).rglob("*"))
-                                for directory in ("capture_cache", "source_person_masks", "images", "masks"))
-            if output_exists or not _finished_detector_download(previous_config["configuration"], config):
-                raise ValueError(
-                    "Partial preparation configuration differs; use another output directory"
-                )
+            raise ValueError(
+                "Partial preparation configuration differs; use another output directory"
+            )
     configuration_path.write_text(
         json.dumps({"fingerprint": fingerprint, "configuration": config}, indent=2)
     )
@@ -259,12 +166,8 @@ def prepare_dataset(
         flush=True,
     )
     projection_maps = [build_projection_maps(c, size, fov) for c in calibrations]
-    # Native-resolution inverse maps are expensive. Empty person masks do not
-    # need them; build once per physical lens only when a nonzero mask appears.
-    inverse_maps = [None] * len(calibrations)
     K = pinhole_intrinsics(size, fov)
     records, capture_records = [], []
-    mask_backend_checked = False
     for capture_index, (capture_name, *paths) in enumerate(pairs):
         capture_records.append(
             {
@@ -306,51 +209,9 @@ def prepare_dataset(
                 )
                 for name in VIEW_NAMES
             ]
-            source_person = np.zeros(image.shape[:2], np.uint8)
-            if cached_masks:
-                source_person = cv2.imread(
-                    str(cached_masks[capture_name, lens_index]), cv2.IMREAD_GRAYSCALE
-                )
-                if source_person is None or source_person.shape != image.shape[:2]:
-                    raise ValueError(f"Cached source mask dimensions differ: {path}")
-            if masker is not None:
-                view_masks = masker.mask_views(views)
-                if backend is not None:
-                    actual_backend = masker.configuration
-                    if actual_backend != backend:
-                        updated_config = {**config, "mask": {**config["mask"], "backend": actual_backend}}
-                        if mask_backend_checked or not _finished_detector_download(config, updated_config):
-                            raise ValueError("Person backend identity changed during preparation")
-                        # Persist the real detector weight hash before writing
-                        # the first source mask, working image or capture cache.
-                        config, backend = updated_config, actual_backend
-                        fingerprint = _fingerprint_configuration(config)
-                        configuration_path.write_text(json.dumps(
-                            {"fingerprint": fingerprint, "configuration": config}, indent=2
-                        ))
-                    mask_backend_checked = True
-                for name, person in zip(VIEW_NAMES, view_masks, strict=True):
-                    if not np.any(person):
-                        continue
-                    if inverse_maps[lens_index] is None:
-                        inverse_maps[lens_index] = source_to_view_maps(calibration, size, fov)
-                    u, v, valid = inverse_maps[lens_index][name]
-                    remapped = cv2.remap(person, u, v, cv2.INTER_NEAREST)
-                    source_person |= np.where(valid, remapped, 0).astype(np.uint8)
-                if np.any(source_person):
-                    source_person = cv2.dilate(source_person, np.ones((5, 5), np.uint8))
-            if person_masks_enabled:
-                _write_image(
-                    output
-                    / "source_person_masks"
-                    / f"camera{lens_index + 1}"
-                    / f"capture_{capture_index:06d}.png",
-                    source_person,
-                )
             for name, view in zip(VIEW_NAMES, views, strict=True):
-                u, v, projection_valid = maps[name]
-                person = cv2.remap(source_person, u, v, cv2.INTER_NEAREST)
-                valid = projection_valid & (person == 0)
+                _u, _v, projection_valid = maps[name]
+                valid = projection_valid
                 relative = (
                     f"camera{lens_index + 1}/{name}/capture_{capture_index:06d}.jpg"
                 )
@@ -380,35 +241,13 @@ def prepare_dataset(
             if capture_index in {0, len(pairs) // 2, len(pairs) - 1}:
                 panels = []
                 for name, view in zip(VIEW_NAMES, views, strict=True):
-                    mask = (
-                        cv2.remap(
-                            source_person,
-                            maps[name][0],
-                            maps[name][1],
-                            cv2.INTER_NEAREST,
-                        )
-                        > 0
-                    )
-                    overlay = view.copy()
-                    overlay[mask] = (
-                        view[mask] * 0.4 + np.array([0, 0, 255]) * 0.6
-                    ).astype(np.uint8)
-                    overlay[~maps[name][2]] = 0
-                    panel = cv2.resize(overlay, (320, 320))
-                    cv2.putText(
-                        panel,
-                        name,
-                        (10, 28),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.8,
-                        (0, 255, 255),
-                        2,
-                    )
+                    panel = view.copy()
+                    panel[~maps[name][2]] = 0
+                    panel = cv2.resize(panel, (320, 320))
+                    cv2.putText(panel, name, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
                     panels.append(panel)
                 _write_image(
-                    output
-                    / "previews"
-                    / f"capture_{capture_index:06d}_camera{lens_index + 1}.jpg",
+                    output / "previews" / f"capture_{capture_index:06d}_camera{lens_index + 1}.jpg",
                     np.concatenate(panels, axis=1),
                 )
         capture_cache.parent.mkdir(parents=True, exist_ok=True)
@@ -429,7 +268,7 @@ def prepare_dataset(
         "working_pixel_center_offset": 0.5,
         "captures": capture_records,
         "images": records,
-        "person_masks_enabled": person_masks_enabled,
+        "person_masks_enabled": False,
         "preparation_seconds": time.time() - started,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2))

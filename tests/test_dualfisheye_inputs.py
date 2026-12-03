@@ -70,6 +70,7 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     args = arguments(original, output, input_type)
     # Input routing is independent of optional sky inference and local presets.
     args.sky_enabled = False
+    args.person_enabled = False
     args.dualfish_pinhole_size = 32
     args.dualfish_profile = profile
     args.bae_matrix_free_normal = profile == "drone"
@@ -101,17 +102,8 @@ def test_pipeline_projects_the_resolved_source_and_calibration(tmp_path, monkeyp
     monkeypatch.setitem(sys.modules, "ffba.dualfisheye.video",
                         SimpleNamespace(prepare_insv_input=video_input))
 
-    class Masker:
-        def __init__(self, **kwargs):
-            pass
-        def mask_views(self, views):
-            return [np.zeros(view.shape[:2], dtype=np.uint8) for view in views]
-        def close(self):
-            pass
-
     # The real preparation consumes the selected source/calibration. Expensive
     # neural prediction and matching are replaced so this is a routing test.
-    monkeypatch.setattr(pipeline, "PortraitMasker", Masker)
     initialization_calls = []
 
     def initialize(*args, **kwargs):

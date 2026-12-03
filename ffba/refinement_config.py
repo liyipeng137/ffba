@@ -16,7 +16,7 @@ class GluemapSpvRefineConfig:
         default_factory=lambda: default_values()["final_extract_colors"]
     )
     person_enabled: bool = field(default_factory=lambda: default_values()["person_enabled"])
-    person_detector: str = field(default_factory=lambda: default_values()["person_detector"])
+    person_model: str = field(default_factory=lambda: default_values()["person_model"])
     sky_enabled: bool = field(default_factory=lambda: default_values()["sky_enabled"])
     sky_model_dir: str = field(default_factory=lambda: default_values()["sky_model_dir"])
     sky_threshold: float = field(default_factory=lambda: default_values()["sky_threshold"])

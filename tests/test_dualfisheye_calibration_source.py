@@ -1,9 +1,8 @@
-"""Vendor crop/pixel conventions and raw-mask reuse stay geometrically aligned."""
+"""Vendor crop/pixel conventions stay geometrically aligned."""
 
 import json
 import struct
 
-import cv2
 import numpy as np
 import pytest
 from PIL import Image, PngImagePlugin
@@ -13,7 +12,6 @@ from ffba.dualfisheye.calibration_source import (
     select_source_calibration,
 )
 from ffba.dualfisheye.geometry import MeiCalibration, project_lens_rays
-from ffba.dualfisheye.preparation import prepare_dataset
 
 
 def vendor_report():
@@ -110,79 +108,6 @@ def test_explicit_calibration_keeps_model_and_auto_reports_absent_insv(tmp_path)
     assert "INSV path" in selection["fallback_reason"]
     with pytest.raises(ValueError, match="needs"):
         select_source_calibration(tmp_path, "insv")
-
-
-class FixedMasker:
-    def mask_views(self, views):
-        masks = [np.zeros(v.shape[:2], np.uint8) for v in views]
-        masks[0][20:40, 20:40] = 255
-        return masks
-
-
-def masked_source(tmp_path):
-    source = tmp_path / "source"
-    for name in ("camera1", "camera2"):
-        (source / name).mkdir(parents=True)
-        assert cv2.imwrite(
-            str(source / name / "000.png"), np.full((180, 180, 3), 120, np.uint8)
-        )
-    prepared = tmp_path / "mask_reference"
-    prepare_dataset(source, prepared, size=60, masker=FixedMasker())
-    return source, prepared
-
-
-def test_changed_projection_reuses_same_raw_person_mask_and_checks_cache(tmp_path):
-    source, original = masked_source(tmp_path)
-    cameras, _ = calibrations_from_insv(vendor_report(), [(180, 180)] * 2, mapping())
-    output = tmp_path / "factory"
-    manifest = prepare_dataset(
-        source, output, size=60, calibrations=cameras, source_mask_prepared_dir=original
-    )
-    assert manifest["person_masks_enabled"]
-    raw_mask = "source_person_masks/camera1/capture_000000.png"
-    assert (output / raw_mask).read_bytes() == (original / raw_mask).read_bytes()
-    assert (
-        prepare_dataset(
-            source,
-            output,
-            size=60,
-            calibrations=cameras,
-            source_mask_prepared_dir=original,
-        )
-        == manifest
-    )
-    mask = cv2.imread(str(original / raw_mask), cv2.IMREAD_GRAYSCALE)
-    mask[0, 0] ^= 255
-    assert cv2.imwrite(str(original / raw_mask), mask)
-    with pytest.raises(ValueError, match="configuration differs"):
-        prepare_dataset(
-            source,
-            output,
-            size=60,
-            calibrations=cameras,
-            source_mask_prepared_dir=original,
-        )
-
-
-def test_cached_masks_reject_changed_source_or_wrong_dimensions(tmp_path):
-    source, original = masked_source(tmp_path)
-    raw_mask = original / "source_person_masks/camera1/capture_000000.png"
-    assert cv2.imwrite(str(raw_mask), np.zeros((3, 3), np.uint8))
-    with pytest.raises(ValueError, match="dimensions"):
-        prepare_dataset(
-            source, tmp_path / "bad_mask", size=60, source_mask_prepared_dir=original
-        )
-    image_path = source / "camera1/000.png"
-    image = cv2.imread(str(image_path))
-    image[0, 0] = 0
-    assert cv2.imwrite(str(image_path), image)
-    with pytest.raises(ValueError, match="changed"):
-        prepare_dataset(
-            source,
-            tmp_path / "changed_source",
-            size=60,
-            source_mask_prepared_dir=original,
-        )
 
 
 def image_sequence(tmp_path, sizes=((180, 180), (180, 180)), count=2):

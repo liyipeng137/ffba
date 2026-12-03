@@ -60,7 +60,7 @@ def _prepare_matching_masks(config, images_dir, image_names, output_dir):
     if config.person_enabled:
         person_report = generate_person_masks(
             images_dir, image_names, output_dir / "person_masks",
-            device=config.device, detector=config.person_detector,
+            model=config.person_model, device=config.device,
         )
     if config.sky_enabled:
         from ffba.sky import generate_image_sky_masks

@@ -32,7 +32,7 @@ COLMAP 操作使用 `pycolmap-cuda12==4.1.0`（wheel 自带 Ceres）。独立 Gl
 
 | 文件 | 用途 |
 | --- | --- |
-| [requirements-dualfisheye.txt](requirements-dualfisheye.txt) | 人物分割（YOLO、BiRefNet） |
+| [requirements-dualfisheye.txt](requirements-dualfisheye.txt) | 人物分割用的 Ultralytics YOLO26 |
 | [requirements-sky.txt](requirements-sky.txt) | skyseg 的 onnxruntime-gpu，默认 CUDA |
 | [requirements-depth.txt](requirements-depth.txt) | Open3D，供 TSDF 融合 |
 | `third_party/ml-depth-pro-2` | Depth Pro 2 子模块 |
@@ -307,14 +307,16 @@ python scripts/convert_dualfisheye_for_fastgs.py \
 ```yaml
 person:
   enabled: true
-  detector: yolov8n.pt
+  model: /path/to/yolo26n-seg.pt
 sky:
   enabled: true
   model_dir: /path/to/skyseg.onnx
   threshold: 0.12549019607843137
 ```
 
-人物检测使用 YOLO 和 `ZhengPeng7/BiRefNet-portrait`。关闭时不导入对应库。天空分割在 `ffba/sky.py`，普通图片和双鱼眼十视图共用这一套。模型是 [skyseg.onnx](https://huggingface.co/JianyuanWang/skyseg)，本地文件，不会自动下载。输入缩到 320×320，取第一个输出做逐图 min-max，分数不低于 `threshold` 的像素为天空。默认阈值等于公开实现的 32/255。
+人物分割在 `ffba/masks.py`，普通图片和双鱼眼十视图共用。模型是本地 `yolo26n-seg.pt`，只保留 COCO person，不会自动下载。关闭时不导入 Ultralytics。小于 32 像素的框直接涂满，其余使用实例 mask，再做 10 像素膨胀。白色 255 表示人物。
+
+天空分割在 `ffba/sky.py`，同样直接处理这些 pinhole 图。模型是 [skyseg.onnx](https://huggingface.co/JianyuanWang/skyseg)，本地文件，不会自动下载。输入缩到 320×320，取第一个输出做逐图 min-max，分数不低于 `threshold` 的像素为天空。默认阈值等于公开实现的 32/255。
 
 ```bash
 python -m pip install -r requirements-sky.txt

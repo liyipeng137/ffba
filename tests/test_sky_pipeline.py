@@ -115,7 +115,6 @@ def test_dualfisheye_sky_precedes_matching_and_keeps_ten_slots(tmp_path, monkeyp
     output = Path(args.output_dir)
     events = []
     monkeypatch.setattr(pipeline, 'resolve_input', lambda *a: (tmp_path, None, {}, {}))
-    monkeypatch.setattr(pipeline, 'PortraitMasker', lambda **k: pytest.fail('Person disabled'))
     records = [{'capture_index': 0, 'image_name': f'camera{lens}/{view}/capture_000000.jpg',
                 'mask_path': f'masks/camera{lens}/{view}/capture_000000.jpg.png'}
                for lens in (1, 2) for view in ('center', 'left', 'right', 'up', 'down')]

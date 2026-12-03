@@ -305,16 +305,16 @@ def test_sky_is_optional_and_shared_by_both_input_formats(tmp_path):
 
 def test_person_switch_is_shared_and_dual_presets_preserve_exclusion(tmp_path):
     defaults = flatten(load_config())
-    assert not defaults["person_enabled"] and defaults["person_detector"] == "yolov8n.pt"
+    assert not defaults["person_enabled"] and defaults["person_model"] == "yolo26n-seg.pt"
     for path in rig.DEFAULT_CONFIG.parent.glob("dualfisheye*.yaml"):
         assert rig.flatten(rig.load_config(path))["person_enabled"]
     for enabled in (False, True):
         path = tmp_path / "person.yaml"
-        path.write_text(yaml.safe_dump({"person": {"enabled": enabled, "detector": "custom.pt"}}))
+        path.write_text(yaml.safe_dump({"person": {"enabled": enabled, "model": "custom.pt"}}))
         args = parse_args(["--dataset", "images", "--output_dir", "out", "--config", str(path)])
-        assert args.person_enabled == enabled and args.person_detector == "custom.pt"
-    path.write_text("person:\n  enabled: true\n  detector: ''\n")
-    with pytest.raises(ValueError, match="person.detector"):
+        assert args.person_enabled == enabled and args.person_model == "custom.pt"
+    path.write_text("person:\n  enabled: true\n  model: ''\n")
+    with pytest.raises(ValueError, match="person.model"):
         load_config(path)
     path.write_text("dualfisheye:\n  detector: old.pt\n")
     with pytest.raises(ValueError, match="Unknown configuration field"):

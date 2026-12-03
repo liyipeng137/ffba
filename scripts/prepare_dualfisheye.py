@@ -26,28 +26,9 @@ def main():
     )
     parser.add_argument("--insv_path", default="")
     parser.add_argument("--insv_mapping_json", default="")
-    parser.add_argument("--source_mask_prepared_dir", default=None)
     parser.add_argument("--subsample", type=int, default=1)
     parser.add_argument("--num_captures", type=int, default=-1)
-    parser.add_argument(
-        "--without_people_mask", action="store_true", help="Projection diagnostic only"
-    )
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--detector", default="yolov8n.pt")
     args = parser.parse_args()
-    masker, mask_config = None, None
-    if not args.without_people_mask and args.source_mask_prepared_dir is None:
-        from ffba.dualfisheye.masks import PORTRAIT_REVISION, PortraitMasker
-
-        mask_config = {
-            "detector": args.detector,
-            "detector_confidence": 0.25,
-            "model": "ZhengPeng7/BiRefNet-portrait",
-            "revision": PORTRAIT_REVISION,
-            "dilation_work_pixels": 10,
-            "threshold": 0.5,
-        }
-        masker = PortraitMasker(device=args.device, detector=args.detector)
     calibrations, selection = select_source_calibration(
         args.dataset,
         mode=args.calibration_source,
@@ -66,10 +47,7 @@ def main():
         radius_scale=args.radius_scale,
         subsample=args.subsample,
         num_captures=args.num_captures,
-        masker=masker,
-        mask_config=mask_config,
         calibrations=calibrations,
-        source_mask_prepared_dir=args.source_mask_prepared_dir,
     )
     (Path(args.output_dir) / "calibration_source.json").write_text(
         json.dumps(selection, indent=2)

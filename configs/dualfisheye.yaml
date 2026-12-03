@@ -34,7 +34,7 @@ dualfisheye:
   max_point_distance_ratio: 10.0 # Final output only: nearest physical center distance <= ratio * 2*P90(trajectory radius); 0 disables cropping.
 person:
   enabled: true
-  detector: yolov8n.pt
+  model: yolo26n-seg.pt # Local YOLO26 segmentation weight. Required when enabled; not downloaded.
 sky:
   enabled: false # Exclude sky from matching and export semantic masks for downstream depth.
   model_dir: skyseg.onnx # Local skyseg ONNX file. Required when enabled; not downloaded.
