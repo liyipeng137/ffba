@@ -7,10 +7,15 @@ Expected input:
 - `source_path/transforms.json`
 - images referenced by each frame's `file_path`
 
-Run:
+Run this standalone tool with an external HLoc installation that provides the
+`loma_aachen` extractor and `loma` matcher configurations. See the
+[LoMa HLoc integration](../LoMa/README.md) for the compatible fork. If you use an
+external source checkout, add its root to `PYTHONPATH` so Python can import `hloc`.
+
+From the FFBA repository root, run the following command.
 
 ```bash
-python -m poseinit_hloc \
+python -m third_party.poseinit_hloc \
   --source_path /path/to/input \
   --output_dir /path/to/output \
   --resolution 1.0 \

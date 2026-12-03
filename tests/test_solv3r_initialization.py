@@ -176,10 +176,11 @@ def _mock_inference(monkeypatch, events, *, fail_cameras=False):
         poses[:, 0, 3] = torch.arange(n)
         K = torch.tensor([[100., 0., w / 2], [0., 100., h / 2], [0., 0., 1.]]).repeat(n, 1, 1)
         return poses, K, {"shared_intrinsics": True, "focal_pixels": 100.}
-    def dino(images, *, alpha, device):
+    def dino(images, *, alpha, device, dinov3_model_dir=None):
         events["retrieval_storage"] = images.data_ptr()
         events["retrieval_shape"] = tuple(images.shape)
         events["retrieval_colors"] = images[:, 0, 0, 0].tolist()
+        events["dinov3_model_dir"] = dinov3_model_dir
         return torch.eye(len(images))
     monkeypatch.setattr(adapter, "_load_solv3r_api", lambda: (Model, recover))
     monkeypatch.setattr(adapter, "_checkpoint_identity", lambda p: {"path": str(p), "sha256": "mock"})
@@ -188,6 +189,9 @@ def _mock_inference(monkeypatch, events, *, fail_cameras=False):
 
 def test_stage_reuses_low_tensor_without_reopening_images(tmp_path, monkeypatch):
     args = _stage_args(tmp_path)
+    model_dir = tmp_path / "local-dino"
+    model_dir.mkdir()
+    args.dinov3_model_dir = str(model_dir)
     events = {}
     _mock_inference(monkeypatch, events)
     opened = []
@@ -199,6 +203,7 @@ def test_stage_reuses_low_tensor_without_reopening_images(tmp_path, monkeypatch)
     state, _ = adapter.run_solv3r_initial_stage(args, tmp_path / "output")
     assert events["inference_shape"] == events["retrieval_shape"]
     assert events["inference_storage"] == events["retrieval_storage"]
+    assert events["dinov3_model_dir"] == args.dinov3_model_dir
     assert opened == state.low_image_names
 
 

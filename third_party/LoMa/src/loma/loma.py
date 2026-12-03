@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from loma.checkpoints import load_checkpoint
 from loma.types import Model, Batch
 from loma.device import device, amp_dtype
 from loma.descriptor.dedode import DeDoDeDescriptor
@@ -295,7 +296,7 @@ class LoMa(Model):
         self.to(device)
 
         if cfg.weights_url is not None:
-            weights = torch.hub.load_state_dict_from_url(
+            weights = load_checkpoint(
                 cfg.weights_url,
                 map_location=device,
             )

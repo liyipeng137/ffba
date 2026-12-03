@@ -1,7 +1,9 @@
-import os
-import torch.nn.functional as F
 import gc
+import os
+from pathlib import Path
+
 import torch
+import torch.nn.functional as F
 
 
 def mnn_one_to_many(A, B, tau=0.6):
@@ -111,11 +113,14 @@ def get_sim_matrix(
     feature_size=768,
     alpha=0.3,
     return_feats=False,
+    *,
+    dinov3_model_dir=None,
 ):
     """Extract normalized feature embeddings for all images.
 
     Loads a DINOv2/DINOv3 model, normalizes images using
     ImageNet statistics, and obtains per-frame patch embeddings.
+    A local DINOv3 model directory is loaded without network access.
     Similarity is computed as a blend of:
     - Global mean-patch cosine similarity (diagonal zeroed).
     - MNN (mutual nearest-neighbor) patch consistency.
@@ -127,14 +132,22 @@ def get_sim_matrix(
     try:
         from transformers import AutoModel
 
-        model_id = os.environ.get(
-            "MERG3R_DINOV3_MODEL_ID",
-            "facebook/dinov3-vitb16-pretrain-lvd1689m",
-        )
-        model = AutoModel.from_pretrained(model_id)
+        if dinov3_model_dir is not None:
+            model_dir = Path(dinov3_model_dir).expanduser().resolve()
+            if not model_dir.is_dir():
+                raise FileNotFoundError(
+                    f"retrieval.dinov3_model_dir must name an existing local directory: {model_dir}"
+                )
+            model = AutoModel.from_pretrained(str(model_dir), local_files_only=True)
+        else:
+            model_id = os.environ.get(
+                "MERG3R_DINOV3_MODEL_ID",
+                "facebook/dinov3-vitb16-pretrain-lvd1689m",
+            )
+            model = AutoModel.from_pretrained(model_id)
     except Exception as e:
         print(f"[UTILS] Error loading DINOv3 model: {e}")
-        raise e
+        raise
 
     model.eval()
     model = model.to(device)

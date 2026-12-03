@@ -17,6 +17,7 @@ from ffba.reconstruction_config import save_resolved_config as save_resolved_con
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"
 FEEDFORWARD_PROVIDERS = ("pi3x", "solv3r", "vggt_omega")
 PRIOR_PROVIDERS = ("vggsfm", "loma")
+PINHOLE_NULLABLE = (*NULLABLE, "retrieval.dinov3_model_dir")
 
 
 def flatten(config):
@@ -30,7 +31,7 @@ def flatten(config):
 
 
 def validate(config):
-    validate_fields(config, FIELD_TYPES, nullable=NULLABLE)
+    validate_fields(config, FIELD_TYPES, nullable=PINHOLE_NULLABLE)
     if config["input"]["format"] != "pinhole":
         raise ValueError("run.py requires input.format=pinhole. Use run_dualfisheye.py for a rig.")
     validate_choices(config, {
@@ -44,6 +45,9 @@ def validate(config):
     })
     values = flatten(config)
     validate_shared(config, values)
+    model_dir = values["dinov3_model_dir"]
+    if model_dir is not None and not model_dir.strip():
+        raise ValueError("retrieval.dinov3_model_dir must be a non-empty directory path or null")
     for name in (
         "stage1_downscale_n", "stage1_multiple", "prior_dino_long_side", "prior_dino_batch_size",
         "pair_k_pose", "neighbors_per_center", "vggsfm_group_batch_size", "vggsfm_max_center_gap",
@@ -77,7 +81,9 @@ def validate(config):
 
 
 def load_config(path=None, *, ff_provider=None, prior_provider=None, input_order=None):
-    config = read_reconstruction_config(DEFAULT_CONFIG, path, FIELD_TYPES, {"input.format": "pinhole"})
+    config = read_reconstruction_config(
+        DEFAULT_CONFIG, path, FIELD_TYPES, {"input.format": "pinhole"}, nullable=PINHOLE_NULLABLE,
+    )
     if ff_provider is not None:
         config["initialization"]["feedforward"]["model"] = ff_provider
     if prior_provider is not None:
@@ -133,6 +139,7 @@ FIELDS = {
     "input.stage1_downscale_n": ("stage1_downscale_n", "int"),
     "input.stage1_multiple": ("stage1_multiple", "int"),
     "input.stage2_scale_factor": ("stage2_scale_factor", "int"),
+    "retrieval.dinov3_model_dir": ("dinov3_model_dir", "str"),
     "retrieval.long_side": ("prior_dino_long_side", "int"),
     "retrieval.batch_size": ("prior_dino_batch_size", "int"),
     "retrieval.alpha": ("alpha", "float"),

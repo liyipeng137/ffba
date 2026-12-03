@@ -16,7 +16,6 @@ dependencies = [
     #"torch==2.4.1",
     #"torchvision==0.19.1",
     "pycolmap-cuda12==4.1.0",
-    "pyceres==2.6",
     "h5py==3.16.0",
     "networkx==3.6.1",
     "Pillow==12.2.0",
@@ -44,6 +43,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["ruff", "pytest"]
+legacy-ceres = ["pyceres==2.6"]
 
 [project.scripts]
 gluemap-demo = "gluemap.cli:demo_main"

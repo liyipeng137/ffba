@@ -17,6 +17,7 @@ sky:
   process_res: 960
   threshold: 0.5
 retrieval:
+  dinov3_model_dir: /data/models/dinov3-vitb16 # Optional offline DINOv3 model directory. Null uses Hugging Face.
   long_side: 512
   batch_size: 16
   alpha: 0.7
@@ -58,7 +59,7 @@ prior:
     snap_threshold: 1.0
     keypoint_merge_threshold: 0.001
   loma:
-    max_keypoints: 2048 # Maximum LoMa detector keypoints per pinhole image.
+    max_keypoints: 4096 # Maximum LoMa detector keypoints per pinhole image.
     dino_candidates: 30
     sufficient_neighbors: 3
     insufficient_neighbors: 5

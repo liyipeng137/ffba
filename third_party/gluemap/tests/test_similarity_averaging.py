@@ -3,17 +3,22 @@
 import logging
 
 import numpy as np
+import pygluemap
+import pytest
 
-from gluemap.estimators.similarity_averaging import similarity_averaging
-from tests.helpers import (
-    build_predictions_dict,
-    build_star_topology_full,
-    build_star_topology_sparse,
-    create_synthetic_reconstruction,
-    evaluate_centers,
-    extract_gt,
-    max_center_error,
-)
+if hasattr(pygluemap, "PairwiseDirectionError"):
+    from gluemap.estimators.similarity_averaging import similarity_averaging
+    from tests.helpers import (
+        build_predictions_dict,
+        build_star_topology_full,
+        build_star_topology_sparse,
+        create_synthetic_reconstruction,
+        evaluate_centers,
+        extract_gt,
+        max_center_error,
+    )
+else:
+    pytest.skip("Requires the optional Ceres bindings", allow_module_level=True)
 
 logger = logging.getLogger(__name__)
 

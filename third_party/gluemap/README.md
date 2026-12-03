@@ -35,17 +35,17 @@ If you use this project for your research, please cite
 
 ## Getting Started
 
-GLUEMAP is a Python package with a C++/pybind11 extension (`pygluemap`)
-that links against Ceres, Eigen, Boost, and OpenMP, plus several
-feed-forward models vendored as git submodules.
+This copy is vendored in FFBA. The default `pygluemap` build provides
+the C++ track-selection functions used by FFBA. To install it from the
+FFBA root, run `python -m pip install -e ./third_party/gluemap`.
+
+The standalone demo and benchmark use the optional Ceres bindings.
+With their build and model dependencies available, install from this
+directory using Python 3.11 or later.
 
 ```bash
-git clone https://github.com/colmap/gluemap.git
-cd gluemap
-git submodule update --init --recursive
-
-# In a Python ≥ 3.10 environment with Ceres / Eigen / METIS / Boost / OpenMP available:
-CMAKE_PREFIX_PATH=$CONDA_PREFIX pip install -e .
+CMAKE_PREFIX_PATH="$CONDA_PREFIX" python -m pip install \
+  --config-settings=cmake.define.GLUEMAP_WITH_CERES=ON -e ".[legacy-ceres]"
 ```
 
 For the reproducible conda/micromamba recipe (pinned versions, CUDA

@@ -1,25 +1,41 @@
 # Installation
 
-GLUEMAP is a Python package with a C++/pybind11 extension (`pygluemap`)
-that links against Ceres, Eigen, Boost, and OpenMP. It also depends on
-several feed-forward models that are vendored as git submodules.
+## FFBA
 
-## 1. Clone with submodules
+The default build of the vendored `pygluemap` extension provides
+SelectTrack. It requires Python ≥ 3.11, CMake ≥ 3.18 and a C++17
+compiler. The Python build installs pybind11 automatically.
+From the FFBA root, run the following in your GPU environment.
 
+```bash
+python -m pip install -e ./third_party/gluemap
 ```
-git clone https://github.com/colmap/gluemap.git
-cd gluemap
-git submodule update --init --recursive
+
+To rebuild the extension in an existing GPU environment with its
+dependencies already installed, use `--force-reinstall --no-deps`.
+
+```bash
+python -m pip install --force-reinstall --no-deps -e ./third_party/gluemap
 ```
 
-The submodules under `thirdparty/` (pi3, vggt, mapanything,
-doppelgangers-plusplus, salad) are required at runtime — they are added
-to `sys.path` by `thirdparty/path_to_thirdparty.py`. Skipping this step
-will cause `ImportError` on first run.
+Use the pinned `pycolmap-cuda12` wheel for COLMAP operations. It
+includes its own Ceres implementation.
 
-## 2. Install C/C++ build dependencies
+## Standalone GLUEMAP demo and benchmark
 
-You need development headers + CMake configs for:
+The full pipeline uses Ceres for similarity averaging and its legacy augmented BA backend.
+Enable the native Ceres bindings and install the `legacy-ceres` extra
+when using these entry points.
+
+### 1. Prepare model sources
+
+Make the model packages used by the selected configuration importable in
+the demo environment. SALAD loading uses the checkout at `thirdparty/salad`.
+The original model submodules are listed in the [upstream GLUEMAP repository](https://github.com/colmap/gluemap).
+
+### 2. Install C/C++ build dependencies
+
+The legacy build uses these tools and development packages.
 
 - CMake ≥ 3.18
 - A C++17 compiler
@@ -31,12 +47,11 @@ You need development headers + CMake configs for:
 - pybind11 ≥ 3.0 (also fetched automatically as a build dep, but it's
   fine to have it in the env)
 
-### Option A — conda / micromamba (recommended)
+#### Option A — conda / micromamba (recommended)
 
 Versions below are pinned to the known-good `gluemap` env so installs
 stay reproducible alongside the pinned Python deps in
-`pyproject.toml`. GLUEMAP requires CUDA at runtime — the GPU PyTorch
-build is the only supported configuration:
+`pyproject.toml`. The full GLUEMAP pipeline requires a CUDA-enabled PyTorch build.
 
 ```
 micromamba install -n <env> -c conda-forge \
@@ -65,7 +80,7 @@ activate scripts export `CMAKE_PREFIX_PATH=$CONDA_PREFIX`):
 micromamba install -n <env> -c conda-forge compilers
 ```
 
-### Option B — system packages (Ubuntu/Debian)
+#### Option B — system packages (Ubuntu/Debian)
 
 ```
 sudo apt install \
@@ -78,7 +93,7 @@ sudo apt install \
     pybind11-dev
 ```
 
-### Note on Ceres + CUDA
+#### Note on Ceres + CUDA
 
 CUDA support is auto-detected at configure time (CMake prints
 `-- Ceres CUDA support: TRUE/FALSE`). With CUDA, `pygluemap` uses
@@ -87,12 +102,15 @@ default conda-forge `ceres-solver` is CPU-only — for the CUDA path,
 build Ceres from source against your CUDA toolkit and point
 `CMAKE_PREFIX_PATH` at it.
 
-## 3. Install GLUEMAP
+### 3. Install GLUEMAP
 
-From the repo root, in your active Python ≥ 3.10 environment:
+From `third_party/gluemap` in your active Python ≥ 3.11 environment,
+run the following. The build setting enables the Ceres bindings and the
+extra installs the Python bindings for Ceres.
 
-```
-CMAKE_PREFIX_PATH=$CONDA_PREFIX pip install -e .
+```bash
+CMAKE_PREFIX_PATH="$CONDA_PREFIX" python -m pip install \
+  --config-settings=cmake.define.GLUEMAP_WITH_CERES=ON -e ".[legacy-ceres]"
 ```
 
 The `CMAKE_PREFIX_PATH=$CONDA_PREFIX` prefix is needed when the conda
@@ -102,13 +120,14 @@ locate METIS even when it's installed in the env.
 
 For a non-editable install drop the `-e`.
 
-### Optional extras
+#### Optional developer dependencies
 
-```
-pip install -e ".[dev]"   # ruff + pytest
+```bash
+CMAKE_PREFIX_PATH="$CONDA_PREFIX" python -m pip install \
+  --config-settings=cmake.define.GLUEMAP_WITH_CERES=ON -e ".[legacy-ceres,dev]"
 ```
 
-## 4. Download model checkpoints
+### 4. Download model checkpoints
 
 The demo configs (`configs/base.yaml`) expect four checkpoints under
 `checkpoints/`. They are not bundled — download them from each model's
@@ -150,7 +169,7 @@ matching backbone instead of `pi3.safetensors`:
 - MapAnything: set `path_feedforward: facebook/map-anything` (it's a HF
   repo ID, not a file path — `MapAnything.from_pretrained` resolves it).
 
-## 5. Verify
+### 5. Verify the standalone installation
 
 ```
 python -c "import gluemap; import pygluemap; print(pygluemap.__file__)"
@@ -165,14 +184,14 @@ pytest tests/
   and make sure CMake can see them: `CMAKE_PREFIX_PATH=$CONDA_PREFIX`
   or the equivalent install prefix.
 - **`Could NOT find METIS (missing: METIS_INCLUDE_DIR METIS_LIBRARY)`** —
-  METIS is installed but `CMAKE_PREFIX_PATH` is not set. Re-run with
-  `CMAKE_PREFIX_PATH=$CONDA_PREFIX pip install -e .`, or pass hints:
-  `CMAKE_ARGS="-DMETIS_INCLUDE_DIR=$CONDA_PREFIX/include -DMETIS_LIBRARY=$CONDA_PREFIX/lib/libmetis.so" pip install -e .`.
+  Check that CMake can find METIS before repeating the Ceres build in step 3.
+  Set `CMAKE_PREFIX_PATH=$CONDA_PREFIX` or pass explicit paths with
+  `CMAKE_ARGS="-DMETIS_INCLUDE_DIR=$CONDA_PREFIX/include -DMETIS_LIBRARY=$CONDA_PREFIX/lib/libmetis.so"`.
 - **`No matching distribution found for lightglue`** — `lightglue` is
   installed from `git+https://github.com/cvg/LightGlue.git` (declared
   in `pyproject.toml`). Make sure pip can reach GitHub.
-- **`ImportError: pi3 / vggt / mapanything is not initialized`** — you
-  forgot `git submodule update --init --recursive`.
+- **Model import fails in the standalone demo** — make the model source
+  packages used by the selected config importable as described in step 1.
 - **`ImportError: /lib64/libstdc++.so.6: version 'CXXABI_1.3.15' not
   found (required by .../libceres.so.4)`** — you have PyTorch installed
   from pip, which pulls in the system `libstdc++` at import time, and

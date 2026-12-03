@@ -41,6 +41,25 @@ SOLV3R 与 VGGT-Omega 不注入 Pi3X 的 allocator 设置。
 已在 RTX 4090 上用181张普通图片验证：`n=4`、120+66帧分批，自动设置1024后 Pi3X 前馈通过；
 公开 allocator 统计确认设置生效，峰值 allocated 22.23 GiB、reserved 22.98 GiB。
 
+### DINOv3 检索权重
+
+将模型下载到本地目录后，可让 `run.py` 离线加载 DINOv3。
+
+```bash
+hf download facebook/dinov3-vitb16-pretrain-lvd1689m \
+  --local-dir /data/models/dinov3-vitb16
+```
+
+在 `config.yaml` 或 `--config` 指定的覆盖文件中设置目录。
+
+```yaml
+retrieval:
+  dinov3_model_dir: /data/models/dinov3-vitb16
+```
+
+配置目录时，Transformers 只从本地加载。目录不存在或模型文件不完整时直接报错。
+默认值 `null` 沿用 Hugging Face 缓存和下载机制，模型 ID 仍可用 `MERG3R_DINOV3_MODEL_ID` 覆盖。
+
 ### SOLV3R 前馈初始化（普通图片）
 
 `initialization.feedforward.model` 支持 `pi3x`、`vggt_omega` 和 `solv3r`，默认仍为 `pi3x`。
@@ -704,9 +723,39 @@ Pi3X、匹配和 BAE 统一使用当前源标定生成的透视图。
 
 ## 环境与验证
 
-复用已有 `gluemap-merg3r` GPU 环境。新配置加载需要 `PyYAML`；LoMa 的依赖见
-[third_party/LoMa/pyproject.toml](third_party/LoMa/pyproject.toml)，首次加载按上游机制下载权重。
-VGGSfM 权重位置在 `prior.vggsfm.weights` 配置；GlueMap、BAE、Pi3X 的安装需求与整理前相同。
+复用已有 `gluemap-merg3r` GPU 环境。新配置加载需要 `PyYAML`。LoMa 的依赖见
+[third_party/LoMa/pyproject.toml](third_party/LoMa/pyproject.toml)。
+VGGSfM 权重位置在 `prior.vggsfm.weights` 配置。
+
+普通图片和双鱼眼的 LoMa-B 使用以下三份权重。
+
+| 文件 | 用途 |
+| --- | --- |
+| `dad.pth` | DaD 关键点检测器 |
+| `dinov2_vitl14_pretrain.pth` | DeDoDe-G 描述子的冻结 DINOv2 ViT-L/14 骨干 |
+| `loma_B.pt` | LoMa-B 模型 checkpoint |
+
+缓存路径为 `torch.hub.get_dir()/checkpoints`，默认是 `~/.cache/torch/hub/checkpoints`。
+如需换目录，可设置 `TORCH_HOME`，权重存放在 `$TORCH_HOME/hub/checkpoints`。
+LoMa 对已存在的文件走本地加载并打印路径，只有缺失的文件才会下载。
+DINOv3 图像检索使用独立的模型和缓存，普通图片的本地配置见 [DINOv3 检索权重](#dinov3-检索权重)。
+
+FFBA 默认构建的 `pygluemap` 只包含 C++ SelectTrack，使用 CMake、C++17 和 pybind11。
+新建 FFBA 环境可直接安装 vendored GlueMap，无需单独安装 `ceres-solver` 或 `pyceres`。
+在仓库根目录运行下面的安装命令。
+
+```bash
+python -m pip install -e ./third_party/gluemap
+```
+
+已有 GPU 环境可用下面的命令重新构建扩展，同时保留已装依赖的版本。
+
+```bash
+python -m pip install --force-reinstall --no-deps -e ./third_party/gluemap
+```
+
+PyCOLMAP 使用 `pycolmap-cuda12==4.1.0`，该 wheel 自带 Ceres，可用于双鱼眼位姿跳变修复中的 PnP 精修。
+独立 GlueMap demo 和 benchmark 的 Ceres 构建见 [GlueMap 安装说明](third_party/gluemap/INSTALL.md)。
 
 ```bash
 python run.py --help
