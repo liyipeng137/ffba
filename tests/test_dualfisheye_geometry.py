@@ -120,15 +120,7 @@ def test_preparation_identity_masks_and_config_cache(tmp_path):
         image = np.full((240, 240, 3), 180, np.uint8)
         cv2.imwrite(str(source / lens / "001.png"), image)
 
-    class Masker:
-        def mask_views(self, images):
-            masks = [np.zeros(image.shape[:2], np.uint8) for image in images]
-            masks[0][30:50, 30:50] = 255
-            return masks
-
-    manifest = prepare_dataset(
-        source, output, size=80, masker=Masker(), mask_config={"mock": True}
-    )
+    manifest = prepare_dataset(source, output, size=80)
     assert len(manifest["captures"]) == 1
     assert len(manifest["images"]) == 10
     assert [r["image_id"] for r in manifest["images"]] == list(range(1, 11))
@@ -136,15 +128,8 @@ def test_preparation_identity_masks_and_config_cache(tmp_path):
     assert {r["view_name"] for r in manifest["images"]} == set(VIEW_NAMES)
     first = manifest["images"][0]
     mask = cv2.imread(str(output / first["mask_path"]), cv2.IMREAD_GRAYSCALE)
-    assert mask[40, 40] == 0
-    assert mask[20, 20] == 255
-    assert (
-        prepare_dataset(
-            source, output, size=80, masker=Masker(), mask_config={"mock": True}
-        )
-        == manifest
-    )
+    assert set(np.unique(mask)).issubset({0, 255})
+    assert mask[40, 40] == 255
+    assert prepare_dataset(source, output, size=80) == manifest
     with pytest.raises(ValueError, match="differs"):
-        prepare_dataset(
-            source, output, size=90, masker=Masker(), mask_config={"mock": True}
-        )
+        prepare_dataset(source, output, size=90)

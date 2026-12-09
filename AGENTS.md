@@ -68,7 +68,7 @@ python -u run.py \
 
 - 普通图片和双鱼眼重建默认值分别来自 `config.yaml` 和 `configs/dualfisheye.yaml`。两个重建入口的 `--config` 接受对应的局部覆盖。普通图片 CLI 的 `ff_provider/prior_provider/input_order` 优先。
 - SOLV3R 参数位于 `initialization.feedforward.solv3r`，权重只读取明确本地文件或已有离线缓存；不要改回机器相关的源码路径。原始解码结果与共享 K 反投影点图不是同一几何，不得混称。SOLV3R模型内部编码器不能替代现有DINO检索。
-- 默认 YAML 里的 `retrieval.dinov3_model_dir`、`prior.vggsfm.weights` 和 `sky.model_dir` 是本地路径。换机器时改成实际文件或目录；`dinov3_model_dir: null` 才使用 Hugging Face。不要把这些路径当成可移植默认值。
+- 默认 YAML 里的 `retrieval.dinov3_model_dir` 和 `prior.vggsfm.weights` 是本地路径。换机器时改成实际文件或目录；`dinov3_model_dir: null` 才使用 Hugging Face。`sky.model_dir` 是本地 `skyseg.onnx`，不会自动下载。不要把这些路径当成可移植默认值。
 - `run.py` CLI 包含 `--config`、`--dataset`、`--output_dir`、`--prior_transforms_json`、`--input_order`、`--ff_provider` 和 `--prior_provider`。双鱼眼 CLI 只接受 `--dataset`、`--output_dir` 和 `--config`。深度入口接受最终模型和工作 RGB、输出路径及 Depth Pro 2 运行参数。
 - 新增重建配置时同步所属默认 YAML、配置模块的 `FIELDS` 和必要校验，两个入口共用的字段在 `SHARED_FIELDS` 定义，再接入相关配置适配（普通 refinement 为 `ffba/refinement_config.py`）及运行模块。补配置传递测试；避免新增独立硬编码默认值。
 - 未知字段、重复键、类型和范围错误应在模型加载前明确报错。`resolved_config.yaml` 是带运行元数据的审计输出，不作为输入覆盖文件。

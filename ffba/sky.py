@@ -1,27 +1,23 @@
-"""Optional native DA3 sky segmentation and semantic image masks.
+"""Shared skyseg masks for pinhole work images.
 
-DA3 and torch are imported only when explicitly validating or using the backend.
-Semantic masks use 255 for sky; they never replace white-is-valid feature masks.
+onnxruntime is imported only when sky segmentation is actually used.
+Semantic masks use 255 for sky and stay separate from white-is-valid feature masks.
 """
 
-import gc
 import hashlib
-import importlib
-import importlib.metadata
-import importlib.util
 import json
 import re
-import struct
-import sys
 import time
-from contextlib import nullcontext
-from copy import deepcopy
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-DEFAULT_SKY_MODEL = Path("/data/models/depth-anything/DA3NESTED-GIANT-LARGE-1.1")
+INPUT_SIZE = 320
+# Published skyseg cutoff: after per-image min-max, values below 32/255 are non-sky.
+DEFAULT_THRESHOLD = 32 / 255
+_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
+_STD = np.array([0.229, 0.224, 0.225], np.float32)
 
 
 def _sha256(path):
@@ -38,184 +34,104 @@ def _write_json(path, report):
     temporary.replace(path)
 
 
-def _sdk_root(source_dir):
-    if source_dir:
-        source = Path(source_dir).expanduser().resolve()
-        if not (source / "depth_anything_3").is_dir() and (source / "src" / "depth_anything_3").is_dir():
-            source /= "src"
-        package = source / "depth_anything_3"
-    else:
-        spec = importlib.util.find_spec("depth_anything_3")
-        if spec is None:
-            raise ModuleNotFoundError(
-                "Optional DA3 sky segmentation requires depth-anything-3. "
-                "Install requirements-sky.txt with pip --no-deps in the configured runtime, "
-                "or provide sky.source_dir pointing to its SDK source."
+def _model_path(model_dir):
+    path = Path(model_dir).expanduser()
+    if not str(path).strip() or not path.is_file():
+        raise ValueError(f"sky.model_dir must name an existing skyseg ONNX file: {path}")
+    return path.resolve()
+
+
+def _providers(device):
+    import onnxruntime
+
+    if device.startswith("cuda"):
+        if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+            raise RuntimeError(
+                "Sky segmentation requires CUDAExecutionProvider. "
+                "Install onnxruntime-gpu from requirements-sky.txt."
             )
-        if spec.origin is not None:
-            package = Path(spec.origin).resolve().parent
-        else:
-            # The upstream SDK is a namespace package (no __init__.py).
-            roots = [Path(value).resolve() for value in spec.submodule_search_locations or ()]
-            package = next((value for value in roots if (value / "api.py").is_file()), None)
-            if package is None:
-                raise ValueError("Installed DA3 namespace package has no api.py")
-    if not (package / "api.py").is_file():
-        raise ValueError(f"DA3 SDK source does not contain depth_anything_3/api.py: {package}")
-    return package
+        device_id = int(device.split(":", 1)[1]) if ":" in device else 0
+        return [("CUDAExecutionProvider", {"device_id": device_id})]
+    return ["CPUExecutionProvider"]
 
 
-def _validate_model_files(model_dir):
-    configuration, weights = model_dir / "config.json", model_dir / "model.safetensors"
-    if not configuration.is_file() or not weights.is_file():
-        raise ValueError(f"DA3 sky model needs local config.json and model.safetensors: {model_dir}")
-    config = json.loads(configuration.read_text())
-    if not isinstance(config, dict) or not config.get("model_name"):
-        raise ValueError(f"DA3 model config must contain model_name: {configuration}")
-    with weights.open("rb") as handle:
-        length_bytes = handle.read(8)
-        if len(length_bytes) != 8:
-            raise ValueError(f"Invalid DA3 safetensors header: {weights}")
-        length = struct.unpack("<Q", length_bytes)[0]
-        if not 2 <= length <= min(64 * 1024 * 1024, weights.stat().st_size - 8):
-            raise ValueError(f"Invalid DA3 safetensors header length: {weights}")
-        try:
-            header = json.loads(handle.read(length))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(f"Invalid DA3 safetensors header JSON: {weights}") from error
-    if not isinstance(header, dict):
-        raise TypeError(f"Invalid DA3 safetensors header mapping: {weights}")
-    return config
+def _inference_session(model_path, device):
+    import onnxruntime
+
+    providers = _providers(device)
+    session = onnxruntime.InferenceSession(str(model_path), providers=providers)
+    return session, session.get_providers()[0]
 
 
-class DA3SkySegmenter:
-    """Lazily load one local DA3 model, then return original-size binary masks.
+class SkySegmenter:
+    """Load one local skyseg ONNX file and return original-size binary masks."""
 
-    The nested checkpoint's metric branch exposes ``sky`` directly. Scores use
-    the checkpoint's native head activation (currently ReLU), not a probability
-    conversion. Keep FP32 weights and use CUDA autocast as in the DA3 API.
-    """
-
-    def __init__(self, model_dir, source_dir="", device="cuda", process_res=960, threshold=.5):
-        if type(process_res) is not int or process_res <= 0:
-            raise ValueError("Sky process_res must be a positive integer")
+    def __init__(self, model_dir, device="cuda", threshold=DEFAULT_THRESHOLD):
         if isinstance(threshold, bool) or not np.isfinite(threshold) or not 0 <= threshold <= 1:
             raise ValueError("Sky threshold must be finite and between 0 and 1")
         if not isinstance(device, str) or re.fullmatch(r"cpu|cuda(?::\d+)?", device) is None:
-            raise ValueError("DA3 sky device must be cpu, cuda, or cuda:<index>")
-        self.model_dir = Path(model_dir).expanduser().resolve()
-        self.source_dir = str(Path(source_dir).expanduser().resolve()) if source_dir else ""
-        self.device, self.process_res, self.threshold = device, process_res, float(threshold)
-        self._model_config = _validate_model_files(self.model_dir)
-        self._model, self._torch, self._identity, self._closed = None, None, None, False
-
-    def model_identity(self):
-        """Return a JSON identity without importing DA3 or allocating a model."""
-        if self._identity is None:
-            package = _sdk_root(self.source_dir)
-            try:
-                version = importlib.metadata.version("depth-anything-3")
-            except importlib.metadata.PackageNotFoundError:
-                version = None
-            source_files = ("api.py", "model/da3.py", "model/dpt.py", "utils/io/input_processor.py")
-            self._identity = {
-                "model_dir": str(self.model_dir), "model_name": self._model_config["model_name"],
-                "config_sha256": _sha256(self.model_dir / "config.json"),
-                "weights_sha256": _sha256(self.model_dir / "model.safetensors"),
-                "sdk_package": str(package), "sdk_version": version,
-                "sdk_sources_sha256": {name: _sha256(package / name) for name in source_files if (package / name).is_file()},
-            }
-        return deepcopy(self._identity)
+            raise ValueError("Sky device must be cpu, cuda, or cuda:<index>")
+        self.model_path = _model_path(model_dir)
+        self.device = device
+        self.threshold = float(threshold)
+        self._session = None
+        self._provider = None
+        self._closed = False
 
     @property
     def configuration(self):
         return {
-            "backend": "native_da3_metric_sky_v1", "model_identity": self.model_identity(),
+            "backend": "skyseg_onnx_v1",
+            "model_path": str(self.model_path),
+            "model_sha256": _sha256(self.model_path),
             "implementation_sha256": _sha256(Path(__file__)),
-            "device": self.device, "process_res": self.process_res, "threshold": self.threshold,
-            "processing": "DA3 upper_bound_resize; native sky scores >= threshold; nearest binary resize",
+            "device": self.device,
+            "input_size": INPUT_SIZE,
+            "threshold": self.threshold,
+            "processing": "320 square resize; ImageNet norm; first ONNX output min-max; "
+                          "sky where normalized score >= threshold; linear resize",
         }
 
     def validate_runtime(self):
-        """Check optional runtime/model files/device without loading network weights."""
-        _validate_model_files(self.model_dir)
-        package = _sdk_root(self.source_dir)
-        if self.device.startswith("cuda"):
-            import torch
+        _model_path(self.model_path)
+        return {"model": str(self.model_path), "device": self.device, "providers": _providers(self.device)}
 
-            if not torch.cuda.is_available():
-                raise RuntimeError("DA3 sky segmentation requested CUDA but no CUDA device is available")
-            if ":" in self.device and int(self.device.split(":", 1)[1]) >= torch.cuda.device_count():
-                raise ValueError(f"DA3 sky CUDA device is unavailable: {self.device}")
-        return {"model_dir": str(self.model_dir), "sdk_package": str(package), "device": self.device}
-
-    def _import_da3(self):
-        package = _sdk_root(self.source_dir)
-        if self.source_dir and str(package.parent) not in sys.path:
-            sys.path.insert(0, str(package.parent))
-        try:
-            api = importlib.import_module("depth_anything_3.api")
-        except (ImportError, ModuleNotFoundError) as error:
-            raise ImportError(f"Cannot import the optional DA3 runtime: {error}") from error
-        if Path(api.__file__).resolve() != (package / "api.py").resolve():
-            raise RuntimeError("A different DA3 SDK is already imported; use one SDK source per process")
-        return api.DepthAnything3
-
-    def _load(self):
+    def _session_or_load(self):
         if self._closed:
-            raise RuntimeError("DA3 sky segmenter is closed")
-        if self._model is not None:
-            return
-        self.validate_runtime()
-        import torch
-
-        self._torch = torch
-        da3 = self._import_da3()
-        model = da3.from_pretrained(str(self.model_dir), local_files_only=True)
-        self._model = model.to(self.device).eval()
+            raise RuntimeError("Sky segmenter is closed")
+        if self._session is None:
+            self._session, self._provider = _inference_session(self.model_path, self.device)
+        return self._session
 
     def __call__(self, image_rgb):
         image_rgb = np.asarray(image_rgb)
         if image_rgb.ndim != 3 or image_rgb.shape[2] != 3 or image_rgb.dtype != np.uint8 or min(image_rgb.shape[:2]) < 1:
-            raise ValueError("DA3 sky input must be a nonempty uint8 RGB HxWx3 image")
-        self._load()
-        torch, model = self._torch, self._model
-        images_cpu, _, _ = model._preprocess_inputs(
-            [image_rgb], process_res=self.process_res, process_res_method="upper_bound_resize",
-        )
-        images, _, _ = model._prepare_model_inputs(images_cpu, None, None)
-        metric = getattr(model.model, "da3_metric", model.model)
-        cuda = self.device.startswith("cuda")
-        device_context = torch.cuda.device(self.device) if cuda else nullcontext()
-        with device_context, torch.inference_mode():
-            autocast = (torch.autocast("cuda", dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
-                        if cuda else nullcontext())
-            with autocast:
-                output = metric(images)
-        if "sky" not in output:
-            raise ValueError("Selected DA3 model does not expose a sky head; choose a metric/mono sky model")
-        scores = output["sky"].detach().float().cpu().numpy()
-        if scores.ndim < 2 or any(size != 1 for size in scores.shape[:-2]):
-            raise ValueError(f"DA3 sky head must return one score map, got shape {scores.shape}")
-        scores = scores.reshape(scores.shape[-2:])
-        if not np.isfinite(scores).all():
-            raise ValueError("DA3 sky head returned non-finite scores")
-        binary = (scores >= self.threshold).astype(np.uint8) * 255
-        return cv2.resize(binary, (image_rgb.shape[1], image_rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
+            raise ValueError("Sky input must be a nonempty uint8 RGB HxWx3 image")
+        session = self._session_or_load()
+        resized = cv2.resize(image_rgb, (INPUT_SIZE, INPUT_SIZE), interpolation=cv2.INTER_LINEAR)
+        blob = ((resized.astype(np.float32) / 255 - _MEAN) / _STD).transpose(2, 0, 1)
+        blob = np.ascontiguousarray(blob[None])
+        output = session.run([session.get_outputs()[0].name], {session.get_inputs()[0].name: blob})
+        score = np.asarray(output[0], np.float32).squeeze()
+        if score.ndim != 2 or not np.isfinite(score).all():
+            raise ValueError(f"skyseg must return one finite score map, got shape {np.shape(output[0])}")
+        span = float(score.max() - score.min())
+        if span <= 1e-8:
+            normalized = np.clip(score, 0, 1)
+        else:
+            normalized = (score - float(score.min())) / span
+        resized_score = cv2.resize(normalized, (image_rgb.shape[1], image_rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
+        return np.where(resized_score >= self.threshold, 255, 0).astype(np.uint8)
 
     def close(self):
-        """Release all backend model references, including on a failed inference."""
-        torch = self._torch
-        self._model, self._torch, self._closed = None, None, True
-        gc.collect()
-        if torch is not None and self.device.startswith("cuda") and torch.cuda.is_available():
-            with torch.cuda.device(self.device):
-                torch.cuda.empty_cache()
+        self._session = None
+        self._provider = None
+        self._closed = True
 
 
-def validate_sky_runtime(model_dir, source_dir="", device="cuda"):
-    """Fail early for explicitly enabled sky processing; never instantiate DA3."""
-    return DA3SkySegmenter(model_dir, source_dir=source_dir, device=device).validate_runtime()
+def validate_sky_runtime(model_dir, device="cuda"):
+    """Fail early for an enabled sky model without running inference."""
+    return SkySegmenter(model_dir, device=device).validate_runtime()
 
 
 def _relative_name(value):
@@ -225,12 +141,13 @@ def _relative_name(value):
     return name
 
 
-def generate_image_sky_masks(images_dir, image_names, output_dir, *, model_dir, source_dir="",
-                             device="cuda", process_res=960, threshold=.5):
+def generate_image_sky_masks(images_dir, image_names, output_dir, *, model_dir,
+                             device="cuda", threshold=DEFAULT_THRESHOLD):
     """Write sky PNGs under output_dir, preserving relative stems and subfolders.
 
-    This ordinary-image path does not rotate images or alter their pixel domain.
-    Cache reuse verifies actual source bytes, binary mask bytes and model identity.
+    Ordinary images and dual-fisheye pinhole views use this same path. It does
+    not rotate images or change their pixel grid. Cache reuse checks source
+    bytes, mask bytes and model identity.
     """
     images_root, output = Path(images_dir).resolve(), Path(output_dir).resolve()
     if output == images_root or output in images_root.parents:
@@ -239,7 +156,7 @@ def generate_image_sky_masks(images_dir, image_names, output_dir, *, model_dir, 
     mask_names = [name.with_suffix(".png") for name in names]
     if not names or len(set(names)) != len(names) or len(set(mask_names)) != len(mask_names):
         raise ValueError("Sky images must be nonempty with unique image names and PNG mask names")
-    segmenter = DA3SkySegmenter(model_dir, source_dir, device, process_res, threshold)
+    segmenter = SkySegmenter(model_dir, device, threshold)
     try:
         configuration = segmenter.configuration
         fingerprint = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()

@@ -21,11 +21,9 @@ SHARED_FIELDS = {
     "input.num_images": ("num_images", "int"),
     "input.subsample": ("subsample", "int"),
     "person.enabled": ("person_enabled", "bool"),
-    "person.detector": ("person_detector", "str"),
+    "person.model": ("person_model", "str"),
     "sky.enabled": ("sky_enabled", "bool"),
     "sky.model_dir": ("sky_model_dir", "str"),
-    "sky.source_dir": ("sky_source_dir", "str"),
-    "sky.process_res": ("sky_process_res", "int"),
     "sky.threshold": ("sky_threshold", "float"),
     "initialization.feedforward.model": ("feedforward_model", "str"),
     "initialization.feedforward.subset_size": ("subset_size", "int"),
@@ -112,15 +110,11 @@ def validate_shared(config, values):
         raise ValueError("final_huber_delta must be positive or null")
     if values["prior_provider"] == "loma" and values["bae_max_observations"] > 0:
         raise ValueError("LoMa has no observation cap; set bae.max_observations to 0")
-    if values["person_enabled"] and not values["person_detector"].strip():
-        raise ValueError("person.detector must name a YOLO detector")
+    if values["person_enabled"] and not values["person_model"].strip():
+        raise ValueError("person.model must name a YOLO26 segmentation weight")
     if values["sky_enabled"]:
-        if not values["device"].startswith("cuda"):
-            raise ValueError("sky.enabled requires a CUDA runtime.device")
         if not values["sky_model_dir"].strip():
-            raise ValueError("sky.model_dir must name a local DA3 model directory")
-        if values["sky_process_res"] <= 0:
-            raise ValueError("sky.process_res must be positive")
+            raise ValueError("sky.model_dir must name a local skyseg ONNX file")
         if not 0 <= values["sky_threshold"] <= 1:
             raise ValueError("sky.threshold must be between 0 and 1")
 

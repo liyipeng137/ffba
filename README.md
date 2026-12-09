@@ -32,8 +32,8 @@ COLMAP 操作使用 `pycolmap-cuda12==4.1.0`（wheel 自带 Ceres）。独立 Gl
 
 | 文件 | 用途 |
 | --- | --- |
-| [requirements-dualfisheye.txt](requirements-dualfisheye.txt) | 人物分割（YOLO、BiRefNet） |
-| [requirements-sky.txt](requirements-sky.txt) | DA3 天空分割；用 `--no-deps` 安装，避免替换已有 torch / pycolmap |
+| [requirements-dualfisheye.txt](requirements-dualfisheye.txt) | 人物分割用的 Ultralytics YOLO26 |
+| [requirements-sky.txt](requirements-sky.txt) | skyseg 的 onnxruntime-gpu，默认 CUDA |
 | [requirements-depth.txt](requirements-depth.txt) | Open3D，供 TSDF 融合 |
 | `third_party/ml-depth-pro-2` | Depth Pro 2 子模块 |
 
@@ -307,26 +307,26 @@ python scripts/convert_dualfisheye_for_fastgs.py \
 ```yaml
 person:
   enabled: true
-  detector: yolov8n.pt
+  model: /path/to/yolo26n-seg.pt
 sky:
   enabled: true
-  model_dir: /path/to/DA3NESTED-GIANT-LARGE-1.1
-  source_dir: ""       # 空则使用已安装的 depth-anything-3
-  process_res: 960
-  threshold: 0.5
+  model_dir: /path/to/skyseg.onnx
+  threshold: 0.12549019607843137
 ```
 
-人物检测使用 YOLO 和 `ZhengPeng7/BiRefNet-portrait`。关闭时不导入对应库。天空推理在 `ffba/sky.py`，使用 DA3 Nested 的 metric sky head。`model_dir` 需包含 `config.json` 和 `model.safetensors`。开启前会检查 SDK、权重和 CUDA。
+人物分割在 `ffba/masks.py`，普通图片和双鱼眼十视图共用。模型是本地 `yolo26n-seg.pt`，只保留 COCO person，不会自动下载。关闭时不导入 Ultralytics。小于 32 像素的框直接涂满，其余使用实例 mask，再做 10 像素膨胀。白色 255 表示人物。
+
+天空分割在 `ffba/sky.py`，同样直接处理这些 pinhole 图。模型是 [skyseg.onnx](https://huggingface.co/JianyuanWang/skyseg)，本地文件，不会自动下载。输入缩到 320×320，取第一个输出做逐图 min-max，分数不低于 `threshold` 的像素为天空。默认阈值等于公开实现的 32/255。
 
 ```bash
-python -m pip install --no-deps -r requirements-sky.txt
+python -m pip install -r requirements-sky.txt
 ```
 
-双鱼眼在初始化之后、匹配之前，用源标定和初始共享旋转拼一张临时 ERP 做天空检测，再映射回源鱼眼和十张透视图。每个时刻只检测一次。输出为 `sky/source_skymasks/`、`sky/skymasks/`，并复制到 `reconstruction/downstream/skymasks/`。普通图片在工作图 resize / crop 之后、匹配之前检测，输出 `skymasks/` 和 `person_masks/`。筛掉低观测图片后沿用已有 mask，不重复分割。
+两条流程都在匹配前、对当前工作透视图各跑一次，输出 `skymasks/`，白色 255 表示天空。双鱼眼结果随最终模型复制到 `reconstruction/downstream/skymasks/`。筛掉低观测图片后沿用已有 mask，不重复分割。
 
 `feature_masks/` 中白色为允许匹配，黑色为排除。它合并投影有效区、可选人物和可选天空。SIFT 按 COLMAP mask 选点；LoMa 在 top-K 前限制有效区；VGGSfM 在有效区采样 ALIKED query。有效区为空则跳过该图的特征提取。天空 mask 本身白色表示天空，不替代下游 RGB 训练 mask。
 
-缓存绑定输入、投影、模型和 mask 内容。配置或图片变化后需要新的输出目录。已有转换结果可用 `scripts/generate_dualfisheye_sky_masks.py` 补天空 mask；`--max_captures` 可先抽样。
+缓存绑定输入、模型和 mask 内容。配置或图片变化后需要新的输出目录。已转换的双鱼眼数据集可用 `scripts/generate_dualfisheye_sky_masks.py` 对准备好的透视图补天空 mask；`--max_captures` 可先抽样。
 
 ## Depth Pro 2
 

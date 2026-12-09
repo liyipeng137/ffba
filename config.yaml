@@ -9,13 +9,11 @@ input:
   stage2_scale_factor: 0
 person:
   enabled: false # Exclude people from feature extraction/matching.
-  detector: yolov8n.pt
+  model: yolo26n-seg.pt # Local YOLO26 segmentation weight. Required when enabled; not downloaded.
 sky:
   enabled: false # Exclude sky from matching and export semantic masks for downstream depth.
-  model_dir: /data/models/depth-anything/DA3NESTED-GIANT-LARGE-1.1
-  source_dir: "" # Optional DA3 src directory; empty uses the installed depth-anything-3 package.
-  process_res: 960
-  threshold: 0.5
+  model_dir: skyseg.onnx # Local skyseg ONNX file. Required when enabled; not downloaded.
+  threshold: 0.12549019607843137 # Stretched score cutoff, equal to the published 32/255.
 retrieval:
   dinov3_model_dir: /data/models/dinov3-vitb16 # Optional offline DINOv3 model directory. Null uses Hugging Face.
   long_side: 512

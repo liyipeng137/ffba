@@ -154,7 +154,8 @@ def test_reconstruction_entrypoints_load_only_their_own_settings(monkeypatch):
     dual = rig.parse_args(argv)
     assert files_read == [rig.DEFAULT_CONFIG]
     assert pinhole.input_format == "pinhole" and "dualfisheye" not in pinhole.resolved_config
-    assert not hasattr(pinhole, "sky_erp_width")
+    assert not hasattr(pinhole, "sky_erp_width") and not hasattr(dual, "sky_erp_width")
+    assert not hasattr(pinhole, "sky_source_dir") and not hasattr(dual, "sky_process_res")
     assert dual.input_format == "dualfisheye" and dual.person_enabled
     assert not hasattr(dual, "loma_max_keypoints")
     assert (dual.dualfish_loma_center_budget, dual.dualfish_loma_side_budget) == (1024, 512)
@@ -295,25 +296,25 @@ def test_matrix_free_preset_and_legacy_config_migration(tmp_path):
 def test_sky_is_optional_and_shared_by_both_input_formats(tmp_path):
     assert not flatten(load_config())["sky_enabled"]
     path = tmp_path / "sky.yaml"
-    path.write_text(yaml.safe_dump({"sky": {"enabled": True, "model_dir": "/models/da3", "source_dir": ""}}))
+    path.write_text(yaml.safe_dump({"sky": {"enabled": True, "model_dir": "/models/skyseg.onnx"}}))
     for parse in (parse_args, rig.parse_args):
         args = parse(["--dataset", "images", "--output_dir", "out", "--config", str(path)])
-        assert args.sky_enabled and args.sky_model_dir == "/models/da3"
-        assert args.sky_threshold == 0.5 and args.sky_process_res == 960
+        assert args.sky_enabled and args.sky_model_dir == "/models/skyseg.onnx"
+        assert args.sky_threshold == pytest.approx(32 / 255)
 
 
 def test_person_switch_is_shared_and_dual_presets_preserve_exclusion(tmp_path):
     defaults = flatten(load_config())
-    assert not defaults["person_enabled"] and defaults["person_detector"] == "yolov8n.pt"
+    assert not defaults["person_enabled"] and defaults["person_model"] == "yolo26n-seg.pt"
     for path in rig.DEFAULT_CONFIG.parent.glob("dualfisheye*.yaml"):
         assert rig.flatten(rig.load_config(path))["person_enabled"]
     for enabled in (False, True):
         path = tmp_path / "person.yaml"
-        path.write_text(yaml.safe_dump({"person": {"enabled": enabled, "detector": "custom.pt"}}))
+        path.write_text(yaml.safe_dump({"person": {"enabled": enabled, "model": "custom.pt"}}))
         args = parse_args(["--dataset", "images", "--output_dir", "out", "--config", str(path)])
-        assert args.person_enabled == enabled and args.person_detector == "custom.pt"
-    path.write_text("person:\n  enabled: true\n  detector: ''\n")
-    with pytest.raises(ValueError, match="person.detector"):
+        assert args.person_enabled == enabled and args.person_model == "custom.pt"
+    path.write_text("person:\n  enabled: true\n  model: ''\n")
+    with pytest.raises(ValueError, match="person.model"):
         load_config(path)
     path.write_text("dualfisheye:\n  detector: old.pt\n")
     with pytest.raises(ValueError, match="Unknown configuration field"):
@@ -321,18 +322,17 @@ def test_person_switch_is_shared_and_dual_presets_preserve_exclusion(tmp_path):
 
 
 @pytest.mark.parametrize("field,value,message", [
-    ("process_res", 0, "process_res must be positive"),
     ("threshold", 1.1, "threshold must be between"),
     ("threshold", True, "Invalid type"),
-    ("erp_width", 1023, "erp_width must be even"),
     ("model_dir", "", "model_dir must name"),
 ])
 def test_sky_configuration_fails_before_gpu_or_optional_imports(tmp_path, field, value, message):
     path = tmp_path / "sky.yaml"
     path.write_text(yaml.safe_dump({"sky": {"enabled": True, field: value}}))
-    load = rig.load_config if field == "erp_width" else load_config
     with pytest.raises(ValueError, match=message):
-        load(path)
+        load_config(path)
+    with pytest.raises(ValueError, match=message):
+        rig.load_config(path)
 
 
 def test_insv_config_accepts_uncapped_timestamp_sampling(tmp_path):

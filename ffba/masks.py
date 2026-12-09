@@ -2,7 +2,6 @@
 
 import gc
 import hashlib
-import importlib.metadata
 import json
 import time
 from pathlib import Path
@@ -11,8 +10,9 @@ import cv2
 import numpy as np
 from PIL import Image
 
-PORTRAIT_REVISION = "b6561965a70070d9143fd9e558f6ca3c481510db"
-DEFAULT_PORTRAIT_MODEL = "ZhengPeng7/BiRefNet-portrait"
+DEFAULT_PERSON_MODEL = "yolo26n-seg.pt"
+PERSON_CLASS = 0
+SMALL_PERSON_BOX = 32
 
 
 def _sha256(path):
@@ -80,145 +80,102 @@ def points_valid(points, mask):
     return accepted
 
 
-class PortraitMasker:
-    def __init__(
-        self,
-        device="cuda",
-        detector="yolov8n.pt",
-        threshold=0.25,
-        dilation=10,
-        model=DEFAULT_PORTRAIT_MODEL,
-    ):
+def _person_model_path(model):
+    path = Path(str(model)).expanduser()
+    if not path.is_file():
+        cached = Path.home() / ".cache" / "ffba" / path.name
+        if cached.is_file():
+            path = cached
+    if not path.is_file():
+        raise ValueError(f"person.model must name an existing YOLO26 segmentation weight: {path}")
+    return path.resolve()
+
+
+class PersonSegmenter:
+    """Segment every COCO person on one pinhole image.
+
+    Ultralytics is imported only when a mask is actually requested. Masks are
+    255 on people. Boxes smaller than 32 pixels are filled directly.
+    """
+
+    def __init__(self, model=DEFAULT_PERSON_MODEL, device="cuda", threshold=0.25, dilation=10):
         if isinstance(threshold, bool) or not np.isfinite(threshold) or not 0 <= threshold <= 1:
-            raise ValueError("Person detector threshold must be between 0 and 1")
+            raise ValueError("Person confidence must be between 0 and 1")
         if type(dilation) is not int or dilation < 0:
             raise ValueError("Person dilation must be a nonnegative integer")
+        if not isinstance(device, str) or not device.startswith(("cpu", "cuda")):
+            raise ValueError("Person device must be cpu or cuda")
+        self.model_arg = str(model)
         self.device = str(device)
         self.threshold = float(threshold)
         self.dilation = dilation
-        self.detector_name, self.model_name = str(detector), str(model)
-        detector_path = Path(detector).expanduser()
-        if detector_path.parent == Path(".") and not detector_path.is_file():
-            detector_path = Path.home() / ".cache" / "ffba" / detector_path.name
-        self.detector_path = detector_path.resolve()
-        self.detector, self.model, self.dtype, self._torch, self._closed = None, None, None, None, False
+        self._model = None
+        self._resolved = None
+        self._closed = False
+
+    def _path(self):
+        if self._resolved is None:
+            self._resolved = _person_model_path(self.model_arg)
+        return self._resolved
 
     @property
     def configuration(self):
-        versions = {}
-        for name in ("ultralytics", "transformers"):
-            try:
-                versions[name] = importlib.metadata.version(name)
-            except importlib.metadata.PackageNotFoundError:
-                versions[name] = None
+        path = self._path()
         return {
-            "backend": "all_person_yolo_birefnet_v1", "implementation_sha256": _sha256(Path(__file__)),
-            "device": self.device, "detector": self.detector_name,
-            "detector_path": str(self.detector_path),
-            "detector_sha256": _sha256(self.detector_path) if self.detector_path.is_file() else None,
-            "detector_confidence": self.threshold, "dilation_work_pixels": self.dilation,
-            "model": self.model_name,
-            "revision": PORTRAIT_REVISION if self.model_name == DEFAULT_PORTRAIT_MODEL else None,
-            "runtime_versions": versions, "mask_convention": "255 person; 0 non-person",
+            "backend": "yolo26_person_seg_v1", "implementation_sha256": _sha256(Path(__file__)),
+            "model_path": str(path), "model_sha256": _sha256(path),
+            "device": self.device, "confidence": self.threshold, "dilation": self.dilation,
+            "class_id": PERSON_CLASS, "mask_convention": "255 person; 0 non-person",
         }
+
+    def validate_runtime(self):
+        return {"model": str(self._path()), "device": self.device}
 
     def _load(self):
         if self._closed:
-            raise RuntimeError("Person masker is closed")
-        if self.model is not None:
-            return
-        import torch
-        from transformers import AutoModelForImageSegmentation
-        from transformers.utils import logging
-        from ultralytics import YOLO
+            raise RuntimeError("Person segmenter is closed")
+        if self._model is None:
+            from ultralytics import YOLO
 
-        self._torch = torch
-        self.detector_path.parent.mkdir(parents=True, exist_ok=True)
-        self.detector = YOLO(str(self.detector_path))
-        kwargs = {"trust_remote_code": True}
-        if self.model_name == DEFAULT_PORTRAIT_MODEL:
-            kwargs["revision"] = PORTRAIT_REVISION
-        logging.disable_progress_bar()
-        self.model = (
-            AutoModelForImageSegmentation.from_pretrained(self.model_name, **kwargs)
-            .eval()
-            .to(self.device)
-        )
-        self.dtype = torch.float16 if self.device.startswith("cuda") else torch.float32
-        self.model.to(dtype=self.dtype)
+            self._model = YOLO(str(self._path()))
 
-    def _refine(self, image, box):
-        import torch
-
-        h, w = image.shape[:2]
-        x1, y1, x2, y2 = np.asarray(box, dtype=float)
-        dx, dy = (x2 - x1) * 0.08, (y2 - y1) * 0.08
-        x1, y1 = np.floor([x1 - dx, y1 - dy]).astype(int)
-        x2, y2 = np.ceil([x2 + dx, y2 + dy]).astype(int)
-        x1, x2 = np.clip([x1, x2], 0, w)
-        y1, y2 = np.clip([y1, y2], 0, h)
-        mask = np.zeros((h, w), np.uint8)
-        if x2 <= x1 or y2 <= y1:
-            return mask
-        # A conservative bbox is adequate for distant people with very few pixels.
-        if min(x2 - x1, y2 - y1) < 32:
-            mask[y1:y2, x1:x2] = 255
-            return mask
-        rgb = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2RGB)
-        rgb = cv2.resize(rgb, (1024, 1024), interpolation=cv2.INTER_LINEAR)
-        tensor = torch.from_numpy(rgb.copy()).permute(2, 0, 1).float() / 255
-        tensor = (
-            tensor - torch.tensor([0.485, 0.456, 0.406])[:, None, None]
-        ) / torch.tensor([0.229, 0.224, 0.225])[:, None, None]
-        with torch.inference_mode():
-            probability = (
-                self.model(tensor[None].to(self.device, dtype=self.dtype))[-1]
-                .sigmoid()[0, 0]
-                .float()
-                .cpu()
-                .numpy()
-            )
-        probability = cv2.resize(
-            probability, (x2 - x1, y2 - y1), interpolation=cv2.INTER_LINEAR
-        )
-        mask[y1:y2, x1:x2] = (probability >= 0.5).astype(np.uint8) * 255
+    def segment(self, image):
+        image = np.asarray(image)
+        if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8 or min(image.shape[:2]) < 1:
+            raise ValueError("Person input must be a nonempty uint8 BGR HxWx3 image")
+        self._load()
+        result = self._model.predict(
+            image, classes=[PERSON_CLASS], conf=self.threshold, imgsz=640,
+            device=self.device, verbose=False,
+        )[0]
+        height, width = image.shape[:2]
+        mask = np.zeros((height, width), np.uint8)
+        if result.masks is not None:
+            for polygon in result.masks.xy:
+                if len(polygon) >= 3:
+                    cv2.fillPoly(mask, [np.rint(polygon).astype(np.int32)], 255)
+        boxes = None if result.boxes is None else result.boxes.xyxy
+        if boxes is not None:
+            if hasattr(boxes, "detach"):
+                boxes = boxes.detach().cpu().numpy()
+            boxes = np.asarray(boxes, dtype=float)
+        if boxes is not None and len(boxes):
+            for x1, y1, x2, y2 in boxes:
+                if min(x2 - x1, y2 - y1) >= SMALL_PERSON_BOX:
+                    continue
+                xa, xb = np.clip(np.floor([x1, x2]).astype(int), 0, width)
+                ya, yb = np.clip(np.floor([y1, y2]).astype(int), 0, height)
+                if xb > xa and yb > ya:
+                    mask[ya:yb, xa:xb] = 255
+        if self.dilation > 0 and np.any(mask):
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * self.dilation + 1,) * 2)
+            mask = cv2.dilate(mask, kernel)
         return mask
 
-    def mask_views(self, images):
-        images = list(images)
-        if not images:
-            return []
-        if any(image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8 for image in images):
-            raise ValueError("Person masker inputs must be uint8 BGR HxWx3 images")
-        self._load()
-        results = self.detector.predict(
-            images,
-            classes=[0],
-            conf=self.threshold,
-            imgsz=640,
-            device=self.device,
-            verbose=False,
-        )
-        output = []
-        for image, result in zip(images, results, strict=True):
-            mask = np.zeros(image.shape[:2], np.uint8)
-            for box in result.boxes.xyxy.cpu().numpy():
-                mask |= self._refine(image, box)
-            if self.dilation > 0:
-                kernel = cv2.getStructuringElement(
-                    cv2.MORPH_ELLIPSE, (2 * self.dilation + 1, 2 * self.dilation + 1)
-                )
-                mask = cv2.dilate(mask, kernel)
-            output.append(mask)
-        return output
-
     def close(self):
-        torch = self._torch
-        self.detector, self.model, self.dtype, self._torch, self._closed = None, None, None, None, True
+        self._model = None
+        self._closed = True
         gc.collect()
-        if torch is not None and self.device.startswith("cuda") and torch.cuda.is_available():
-            with torch.cuda.device(self.device):
-                torch.cuda.empty_cache()
 
 
 def _fingerprint(configuration, inputs):
@@ -297,11 +254,10 @@ def generate_person_masks(
     image_names,
     output_dir,
     *,
+    model=DEFAULT_PERSON_MODEL,
     device="cuda",
-    detector="yolov8n.pt",
     threshold=0.25,
     dilation=10,
-    model=DEFAULT_PORTRAIT_MODEL,
 ):
     """Generate white-person masks without changing images or training masks.
 
@@ -319,9 +275,9 @@ def generate_person_masks(
     _separate_outputs([*destinations, *_manifest_files(manifest_path)], sources)
     inputs = [{"image_name": name.as_posix(), "image_sha256": _sha256(source)}
               for name, source in zip(names, sources, strict=True)]
-    masker = PortraitMasker(device=device, detector=detector, threshold=threshold, dilation=dilation, model=model)
+    segmenter = PersonSegmenter(model, device, threshold, dilation)
     try:
-        configuration = masker.configuration
+        configuration = segmenter.configuration
         fingerprint = _fingerprint(configuration, inputs)
         previous = _previous_report(manifest_path, fingerprint)
         previous_records = {record["image_name"]: record for record in (previous or {}).get("images", [])}
@@ -337,17 +293,9 @@ def generate_person_masks(
                 cached += 1
             else:
                 image = _read_image(source)
-                mask = masker.mask_views([image])[0]
+                mask = segmenter.segment(image)
                 if mask.dtype != np.uint8 or mask.ndim != 2 or mask.shape != shape or not np.isin(mask, (0, 255)).all():
                     raise ValueError("Person backend must return a binary uint8 mask at the input image size")
-                # YOLO can download its weights on the first inference. Bind the
-                # actual downloaded file before persisting the first cache record.
-                actual_configuration = masker.configuration
-                if actual_configuration != configuration:
-                    if previous is not None or records:
-                        raise ValueError("Person backend identity changed during mask generation")
-                    configuration = actual_configuration
-                    fingerprint = _fingerprint(configuration, inputs)
                 if not progress_started:
                     _start_progress(manifest_path, {"status": "running", "fingerprint": fingerprint,
                                     "configuration": configuration, "inputs": inputs,
@@ -370,7 +318,7 @@ def generate_person_masks(
         manifest_path.with_suffix(".jsonl").unlink(missing_ok=True)
         return report
     finally:
-        masker.close()
+        segmenter.close()
 
 
 def _mask_paths(values, length, label):
