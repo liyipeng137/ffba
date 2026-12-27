@@ -1,5 +1,6 @@
 """Spherical bundle adjustment for a central panorama rig with fixed face rotations."""
 
+import gc
 import math
 import time
 
@@ -115,6 +116,7 @@ def bundle_adjust_rig(
     nominal_focal,
     device="cuda",
     sift_counts=None,
+    matrix_free_normal=True,
 ):
     """Refine registered rig poses and points in place, returning JSON-ready statistics.
 
@@ -129,12 +131,19 @@ def bundle_adjust_rig(
     from pypose.autograd.function import psjac
 
     started = time.perf_counter()
+    if torch.device(device).type == "cuda":
+        # Release matching and previous solver buffers, including cyclic references.
+        gc.collect()
+        with torch.cuda.device(device):
+            torch.cuda.empty_cache()
     iterations = 20
     huber_px = 2.0
     focal_prior_sigma = 0.01
     frame_ids, point_ids, poses, xyz, frames, points, rotations, xy, learned = _observations(
         reconstruction, sift_counts
     )
+    mode = "matrix-free" if matrix_free_normal else "explicit"
+    print(f"BAE {mode}: {len(point_ids)} points, {len(frames)} observations", flush=True)
     fixed, anchors = _gauge(frame_ids, poses, frames, points)
     start_focal = next(iter(reconstruction.cameras.values())).focal_length
     # Distribute one global log-focal prior over all observation blocks.
@@ -192,10 +201,16 @@ def bundle_adjust_rig(
         "xy": tensor(xy),
     }
     model = SphericalRig()
+    solver = PCG(tol=1e-4, maxiter=250)
+    if matrix_free_normal:
+        from ffba.erp.bae_normal import _MatrixFreePCG
+
+        solver = _MatrixFreePCG(solver)
     optimizer = LM(
         model,
+        matrix_free_normal=matrix_free_normal,
         strategy=pp.optim.strategy.TrustRegion(up=2.0, down=0.5**4),
-        solver=PCG(tol=1e-4, maxiter=250),
+        solver=solver,
         reject=30,
     )
 
@@ -239,6 +254,7 @@ def bundle_adjust_rig(
     reconstruction.update_point_3d_errors()
     return {
         "backend": "bae",
+        "matrix_free_normal": matrix_free_normal,
         "residual": "spherical_chord",
         "iterations": int(iterations),
         "loma_observations": int(learned.sum()),

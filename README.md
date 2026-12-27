@@ -36,6 +36,7 @@ python -u run_refine.py \
 | `--depths` | 默认 `<scene>/sparse/0/depths.pth`，以图片主干为键，每项的 `depth` 为同尺寸二维相机 Z 张量 |
 | `--pinhole-fov` 或 `--fov` | 必填，切图时的水平与垂直 FOV，单位为度，范围 [90, 180) |
 | `--feature-masks` 或 `--person-model` | 二选一。掩码为每张面图对应的 `<图片名含扩展名>.png`，原尺寸单通道，255 有效，0 排除 |
+| `--matrix-free-normal` / `--no-matrix-free-normal` | 默认启用矩阵自由求解。显存充足时可用后者切回显式法矩阵。 |
 | `--output` | 新目录。可用 `--sparse-only` 只输出稀疏模型和报告 |
 
 每组使用同一前缀，例如 `room_01_0007_front.jpg`。最后一个下划线之后是方向，各组按前缀字典序排列，建议序号补零。六个方向都必须有 RGB，只有前四面需要 LoopMap 预测。按图名关联，不依赖预测记录的顺序。
@@ -59,9 +60,19 @@ python -u run_refine.py \
 
 三轮球面 Huber BA，每轮最多两次求解，每次 20 步。第一轮从初始匹配建点，第二轮清空后重建，第三轮保留已清理的点。每轮求解前补全、合并并对弱图对重三角化，忽略独立两视图轨迹。每次求解后再补全、合并、按 ERP 去重及过滤，变化率低于 0.1% 时结束本轮。深度尺度用三个以上时刻支持的稀疏点拟合。
 
+### BA 显存
+
+正式 BA 和 LoMa 补配前的预 BA 默认都用 `matrix_free_normal=True`。PCG 通过 `Jᵀ(Jv)` 计算矩阵向量积，保留对角限幅、FP64、全部观测和原有迭代预算。每次求解前释放闲置 CUDA 缓存。日志打印求解模式、点数和观测数，`report.json` 的 `ba.rounds` 和可选的 `matching.preliminary_ba` 中也记录 `matrix_free_normal` 与 `num_observations`。
+
+已有环境的 BAE 若支持 `matrix_free_normal` 和 `fixed_dof_mask`，更新 FFBA 后即可使用默认模式。显式模式下的 CUDA 和 cuSPARSE 错误处理位于原生扩展。要应用此修复，请在当前环境中重新安装本分支随附的 BAE。
+
+```bash
+USE_CUDSS=0 python -m pip install --force-reinstall --no-build-isolation --no-deps ./third_party/bae
+```
+
 ## 安装
 
-验证环境为 Linux、Python 3.12、RTX 4090、CUDA 12.8。需要 CUDA 版 PyCOLMAP 和带 `fixed_dof_mask` 的 BAE。已具备相同运行环境时可直接调用。新环境需要 Git、C++ 编译器和带 nvcc 的 CUDA Toolkit。
+验证环境为 Linux、Python 3.12、RTX 4090、CUDA 12.8。需要 CUDA 版 PyCOLMAP 和支持 `fixed_dof_mask` 和 `matrix_free_normal` 的 BAE。已具备相同运行环境时可直接调用。新环境需要 Git、C++ 编译器和带 nvcc 的 CUDA Toolkit。
 
 ```bash
 conda create -n erp-refine python=3.12 -y

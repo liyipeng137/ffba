@@ -7,7 +7,9 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 
-def refine(model, images, work, nominal_focal, device, database, sift_counts):
+def refine(
+    model, images, work, nominal_focal, device, database, sift_counts, *, matrix_free_normal=True
+):
     """Three rounds of spherical Huber BA, with a fresh point set only in rounds 1 and 2."""
     import numpy as np
     import pycolmap as pc
@@ -30,7 +32,11 @@ def refine(model, images, work, nominal_focal, device, database, sift_counts):
 
         for inner in (1, 2):
             step = bundle_adjust_rig(
-                model, nominal_focal=nominal_focal, device=device, sift_counts=sift_counts
+                model,
+                nominal_focal=nominal_focal,
+                device=device,
+                sift_counts=sift_counts,
+                matrix_free_normal=matrix_free_normal,
             )
             update = update_tracks(model, graph)
             step.update(round=outer, inner=inner, update=update)
@@ -83,6 +89,12 @@ def main():
     )
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
+        "--matrix-free-normal",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use matrix-free BA (default). Disable to form the explicit normal matrix.",
+    )
+    parser.add_argument(
         "--max-loma-pairs", type=int, help="Automatic on weak rigs by default, 0 for SIFT only"
     )
     parser.add_argument(
@@ -131,9 +143,17 @@ def main():
             person_model=args.person_model,
             device=args.device,
             max_loma_pairs=args.max_loma_pairs,
+            matrix_free_normal=args.matrix_free_normal,
         )
         model, report["ba"] = refine(
-            model, args.images, work, seed.cameras[1].focal_length, args.device, db, counts
+            model,
+            args.images,
+            work,
+            seed.cameras[1].focal_length,
+            args.device,
+            db,
+            counts,
+            matrix_free_normal=args.matrix_free_normal,
         )
     (out / "refined").mkdir()
     model.write_binary(out / "refined")

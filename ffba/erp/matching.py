@@ -166,7 +166,18 @@ def triangulate(seed, points, db_path, images_dir, dest):
     return model
 
 
-def build_tracks(seed, images, depths, out, *, feature_masks, person_model, device, max_loma_pairs):
+def build_tracks(
+    seed,
+    images,
+    depths,
+    out,
+    *,
+    feature_masks,
+    person_model,
+    device,
+    max_loma_pairs,
+    matrix_free_normal=True,
+):
     started = perf_counter()
     paths = [images / seed.images[i].name for i in range(1, seed.num_images() + 1)]
     masks = feature_masks or out / "feature_masks"
@@ -213,6 +224,7 @@ def build_tracks(seed, images, depths, out, *, feature_masks, person_model, devi
         preliminary = bundle_adjust_rig(
             model,
             nominal_focal=seed.cameras[1].focal_length,
+            matrix_free_normal=matrix_free_normal,
             device=device,
         )
         # Keep the original verified SIFT edges. Re-evaluate LoMa proposals

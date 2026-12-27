@@ -10,21 +10,15 @@
 #define CHECK_CUDA(func)                                                       \
 {                                                                              \
     cudaError_t status = (func);                                               \
-    if (status != cudaSuccess) {                                               \
-        printf("CUDA API failed at line %d with error: %s (%d)\n",             \
-               __LINE__, cudaGetErrorString(status), status);                  \
-                                                                               \
-    }                                                                          \
+    TORCH_CHECK(status == cudaSuccess, #func, " failed: ",                     \
+                cudaGetErrorString(status), " (", static_cast<int>(status), ")"); \
 }
 
 #define CHECK_CUSPARSE(func)                                                   \
 {                                                                              \
     cusparseStatus_t status = (func);                                          \
-    if (status != CUSPARSE_STATUS_SUCCESS) {                                   \
-        printf("CUSPARSE API failed at line %d with error: %s (%d)\n",         \
-               __LINE__, cusparseGetErrorString(status), status);              \
-                                                                               \
-    }                                                                          \
+    TORCH_CHECK(status == CUSPARSE_STATUS_SUCCESS, #func, " failed: ",         \
+                cusparseGetErrorString(status), " (", static_cast<int>(status), ")"); \
 }
 
 class CuSparse
@@ -49,7 +43,9 @@ private:
     void *dBuffer4 = NULL;
     void *dBuffer5 = NULL;
 
-    void reset_cached_state()
+    // Also runs during exception unwinding after a partially built product.
+    // Cleanup must never throw or mask the original CUDA/cuSPARSE failure.
+    void reset_cached_state() noexcept
     {
         initialized_ = false;
         a_num_rows_ = 0;
@@ -62,32 +58,32 @@ private:
 
         if (matA != NULL)
         {
-            CHECK_CUSPARSE(cusparseDestroySpMat(matA))
+            cusparseDestroySpMat(matA);
             matA = NULL;
         }
         if (matB != NULL)
         {
-            CHECK_CUSPARSE(cusparseDestroySpMat(matB))
+            cusparseDestroySpMat(matB);
             matB = NULL;
         }
         if (matC != NULL)
         {
-            CHECK_CUSPARSE(cusparseDestroySpMat(matC))
+            cusparseDestroySpMat(matC);
             matC = NULL;
         }
         if (spgemmDesc != NULL)
         {
-            CHECK_CUSPARSE(cusparseSpGEMM_destroyDescr(spgemmDesc))
+            cusparseSpGEMM_destroyDescr(spgemmDesc);
             spgemmDesc = NULL;
         }
         if (dBuffer4 != NULL)
         {
-            CHECK_CUDA(cudaFree(dBuffer4))
+            cudaFree(dBuffer4);
             dBuffer4 = NULL;
         }
         if (dBuffer5 != NULL)
         {
-            CHECK_CUDA(cudaFree(dBuffer5))
+            cudaFree(dBuffer5);
             dBuffer5 = NULL;
         }
 
