@@ -44,3 +44,35 @@ def test_named_horizontal_predictions_build_six_face_rig(tmp_path):
             assert np.all(z[i] == 10 * t + k + 1)
         else:
             assert i not in z
+
+
+def test_hybrid_completes_tracks_without_seeding_isolated_pairs(tmp_path):
+    pc = pytest.importorskip("pycolmap")
+    from ffba.erp.scene import FACES, build_rig
+    from ffba.erp.track_update import prepare_tracks
+
+    groups = [[tmp_path / f"{i}_{face}.png" for face in FACES] for i in range(3)]
+    poses = np.tile(np.eye(4), (3, 1, 1))
+    poses[:, 0, 3] = [0, -1, -2]
+    model = build_rig(groups, poses, 128, 110)
+    graph = pc.CorrespondenceGraph()
+    xyz = np.array([[0.0, 0.0, 5.0], [1.0, 1.0, 6.0]])
+    for i, image in model.images.items():
+        if i in (1, 7, 13):
+            uv = np.stack([image.project_point(pt) for pt in xyz])
+            image.points2D = pc.Image(keypoints=uv).points2D
+        graph.add_image(i, image.num_points2D())
+
+    # Point 0 continues into image 13. Point 1 is only matched between 1 and 13.
+    for a, b, index in [(1, 7, 0), (7, 13, 0), (1, 13, 1)]:
+        matches = np.array([[index, index]], dtype=np.uint32)
+        graph.add_two_view_geometry(a, b, pc.TwoViewGeometry(inlier_matches=matches))
+    graph.finalize()
+    track = pc.Track()
+    for i in (1, 7):
+        track.add_element(i, 0)
+    original = model.add_point3D(xyz[0], track)
+    prepare_tracks(model, graph)
+    assert model.images[13].point2D(0).point3D_id == original
+    assert model.num_points3D() == 1
+    assert model.compute_num_observations() == 3

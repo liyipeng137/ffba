@@ -1,4 +1,0 @@
-# Synchronized image pairs in original stream order and full-frame orientation.
-dualfisheye:
-  insv_calibration_path: /path/to/original.insv
-  # Set insv_mapping_json for a different lens binding, crop or rotation.

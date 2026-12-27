@@ -9,11 +9,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from loma.checkpoints import load_checkpoint
-from loma.types import Model, Batch
-from loma.device import device, amp_dtype
-from loma.descriptor.dedode import DeDoDeDescriptor
-from loma.detector.dad import DaD
+from .checkpoints import load_checkpoint
+from .types import Model, Batch
+from .device import device, amp_dtype
+from .descriptor.dedode import DeDoDeDescriptor
+from .detector.dad import DaD
 
 
 # Reference code from LightGlue: https://github.com/cvg/LightGlue/blob/main/lightglue/lightglue.py
@@ -440,18 +440,6 @@ class LoMa(Model):
 
 
 @dataclass(frozen=True, kw_only=True)
-class LoMaB128(LoMa.Cfg):
-    name: Literal["loma_B128"] = "loma_B128"
-    input_dim: Literal[128] = 128
-    embed_dim: Literal[256] = 256
-    num_heads: Literal[4] = 4
-    descriptor: Literal["dedode_b"] = "dedode_b"
-    weights_url: str = (
-        "https://github.com/davnords/storage/releases/download/loma/loma_B128.pth"
-    )
-
-
-@dataclass(frozen=True, kw_only=True)
 class LoMaB(LoMa.Cfg):
     name: Literal["loma_B"] = "loma_B"
     input_dim: Literal[256] = 256
@@ -461,40 +449,3 @@ class LoMaB(LoMa.Cfg):
     weights_url: str = (
         "https://github.com/davnords/storage/releases/download/loma/loma_B.pt"
     )
-
-
-@dataclass(frozen=True, kw_only=True)
-class LoMaL(LoMa.Cfg):
-    name: Literal["loma_L"] = "loma_L"
-    input_dim: Literal[256] = 256
-    embed_dim: Literal[512] = 512
-    num_heads: Literal[8] = 8
-    descriptor: Literal["dedode_g"] = "dedode_g"
-    weights_url: str = (
-        "https://github.com/davnords/storage/releases/download/loma/loma_L.pth"
-    )
-
-
-@dataclass(frozen=True, kw_only=True)
-class LoMaG(LoMa.Cfg):
-    name: Literal["loma_G"] = "loma_G"
-    input_dim: Literal[256] = 256
-    embed_dim: Literal[1024] = 1024
-    num_heads: Literal[16] = 16
-    descriptor: Literal["dedode_g"] = "dedode_g"
-    weights_url: str = (
-        "https://github.com/davnords/storage/releases/download/loma/loma_G.pth"
-    )
-
-@dataclass(frozen=True, kw_only=True)
-class LoMaR(LoMa.Cfg):
-    name: Literal["loma_R"] = "loma_R"
-    input_dim: Literal[256] = 256
-    embed_dim: Literal[256] = 256
-    num_heads: Literal[4] = 4
-    descriptor: Literal["dedode_g"] = "dedode_g"
-    weights_url: str = (
-        "https://github.com/davnords/storage/releases/download/loma/loma_R.pth"
-    )
-
-LoMaName = Literal["loma_B128", "loma_B", "loma_L", "loma_G", "loma_R"]

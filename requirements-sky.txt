@@ -1,3 +1,0 @@
-# Optional skyseg runtime. The reconstruction entries stay usable without it.
-# Use the GPU build. Do not install the CPU onnxruntime package alongside it.
-onnxruntime-gpu

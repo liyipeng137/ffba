@@ -1,4 +1,4 @@
-"""Depth-guided matching of four or six views per panorama."""
+"""Depth-guided matching for six-face panorama rigs."""
 
 import cv2
 import numpy as np

@@ -113,12 +113,8 @@ def bundle_adjust_rig(
     reconstruction,
     *,
     nominal_focal,
-    iterations=None,
     device="cuda",
-    huber_px=2.0,
-    focal_prior_sigma=0.01,
     sift_counts=None,
-    loma_weight=1.0,
 ):
     """Refine registered rig poses and points in place, returning JSON-ready statistics.
 
@@ -132,22 +128,17 @@ def bundle_adjust_rig(
     from bae.utils.pysolvers import PCG
     from pypose.autograd.function import psjac
 
-    if iterations is None:
-        from ffba.config import default_values
-
-        iterations = default_values()["bae_max_num_iterations"]
     started = time.perf_counter()
-    if nominal_focal <= 0 or focal_prior_sigma < 0 or iterations < 1 or huber_px <= 0:
-        raise ValueError(
-            "Expected positive focal, iterations and Huber threshold, nonnegative prior sigma"
-        )
+    iterations = 20
+    huber_px = 2.0
+    focal_prior_sigma = 0.01
     frame_ids, point_ids, poses, xyz, frames, points, rotations, xy, learned = _observations(
         reconstruction, sift_counts
     )
     fixed, anchors = _gauge(frame_ids, poses, frames, points)
     start_focal = next(iter(reconstruction.cameras.values())).focal_length
     # Distribute one global log-focal prior over all observation blocks.
-    prior = 1 / (math.sqrt(len(frames)) * focal_prior_sigma) if focal_prior_sigma else 0.0
+    prior = 1 / (math.sqrt(len(frames)) * focal_prior_sigma)
 
     @psjac
     def residual_fn(point, pose, log_scale, face_from_rig, centered):
@@ -159,14 +150,12 @@ def bundle_adjust_rig(
             torch.nn.functional.normalize(predicted, dim=-1)
             - torch.nn.functional.normalize(measured, dim=-1)
         )
-        if prior:
-            return torch.cat((chord, log_scale * prior), dim=-1)
-        return chord
+        return torch.cat((chord, log_scale * prior), dim=-1)
 
     def tensor(array):
         return torch.as_tensor(array, dtype=torch.float64, device=device)
 
-    source_weight = tensor(np.where(learned, loma_weight, 1.0))
+    source_weight = tensor(np.where(learned, 0.2, 1.0))
 
     class SphericalRig(torch.nn.Module):
         def __init__(self):
@@ -192,8 +181,7 @@ def bundle_adjust_rig(
             values = residual.tensor().detach()
             norm = torch.linalg.vector_norm(values[..., :3], dim=-1, keepdim=True)
             weight = (source_weight[:, None] * huber_px / norm.clamp_min(huber_px)).sqrt()
-            if prior:
-                weight = torch.cat((weight.expand(-1, 3), torch.ones_like(weight)), dim=-1)
+            weight = torch.cat((weight.expand(-1, 3), torch.ones_like(weight)), dim=-1)
             return residual * weight
 
     data = {
@@ -253,7 +241,6 @@ def bundle_adjust_rig(
         "backend": "bae",
         "residual": "spherical_chord",
         "iterations": int(iterations),
-        "loma_weight": loma_weight,
         "loma_observations": int(learned.sum()),
         "num_observations": len(frames),
         "num_points": len(point_ids),

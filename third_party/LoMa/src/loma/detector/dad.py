@@ -9,11 +9,11 @@ import torch.nn.functional as F
 import torchvision.models as tvm
 import torchvision.transforms as transforms
 from PIL import Image
-from loma.checkpoints import load_checkpoint
-from loma.io import check_not_i16
-from loma.types import Batch, Model
-from loma.device import device, amp_dtype
-from loma.detector.utils import sample_keypoints
+from ..checkpoints import load_checkpoint
+from ..io import check_not_i16
+from ..types import Batch, Model
+from ..device import device, amp_dtype
+from ..detector.utils import sample_keypoints
 import logging
 
 logger = logging.getLogger(__name__)

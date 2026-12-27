@@ -5,7 +5,7 @@ import pycolmap as pc
 from PIL import Image
 from scipy.spatial.transform import Rotation
 
-from ffba.dualfisheye.geometry import pinhole_intrinsics
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
 
 HORIZONTAL = ("front", "left", "right", "back")
 FACES = HORIZONTAL + ("up", "down")
@@ -20,11 +20,11 @@ FACE_FROM_RIG = np.concatenate(
 
 def group_views(images):
     """Split only at the final underscore. Keep the actual filenames for COLMAP."""
-    from ffba.initialization.images import iter_image_files
-
     groups = {}
     side = None
-    for path in iter_image_files(images):
+    for path in images.iterdir():
+        if path.suffix.lower() not in IMAGE_EXTS or not path.is_file():
+            continue
         prefix, _, face = path.stem.rpartition("_")
         face = face.lower()
         if not prefix or face not in FACES:
@@ -74,7 +74,7 @@ def fit_poses(camera_to_world):
 
 
 def build_rig(groups, rig_poses, side, pinhole_fov):
-    focal = pinhole_intrinsics(side, pinhole_fov)[0, 0]
+    focal = side / (2 * np.tan(np.deg2rad(pinhole_fov / 2)))
     model = pc.Reconstruction()
     rig = pc.Rig(rig_id=1)
     for k, rotation in enumerate(FACE_FROM_RIG, 1):
@@ -152,3 +152,14 @@ def load_scene(images, poses, depths, pinhole_fov):
         z_maps[image_id] = z
     poses = fit_poses(np.stack([by_name[name] for name in horizontal.values()]))
     return build_rig(groups, poses, side, pinhole_fov), z_maps
+
+
+def write_database_identities(database, reconstruction):
+    for camera in reconstruction.cameras.values():
+        database.write_camera(camera, use_camera_id=True)
+    for rig in reconstruction.rigs.values():
+        database.write_rig(rig, use_rig_id=True)
+    for frame in reconstruction.frames.values():
+        database.write_frame(frame, use_frame_id=True)
+    for image in reconstruction.images.values():
+        database.write_image(image, use_image_id=True)

@@ -4,8 +4,6 @@ from time import perf_counter
 
 import pycolmap as pc
 
-from ffba.runtime import suppress_native_stdio
-
 
 def load_graph(database):
     """Reuse the same verified correspondences across BA and triangulation rounds."""
@@ -14,8 +12,7 @@ def load_graph(database):
         options = pc.DatabaseCacheOptions(
             min_num_matches=pc.IncrementalPipelineOptions().min_num_matches, load_all_images=True
         )
-        with suppress_native_stdio():
-            return pc.DatabaseCache.create(db, options).correspondence_graph
+        return pc.DatabaseCache.create(db, options).correspondence_graph
     finally:
         db.close()
 
@@ -45,6 +42,35 @@ def deduplicate(model, point_ids=None):
         for image_id, idx in sorted(observations - keep):
             model.delete_observation(image_id, idx)
     return before - model.compute_num_observations()
+
+
+def prepare_tracks(model, graph):
+    """Extend existing landmarks before BA. Only weak pairs can seed new points."""
+    start = perf_counter()
+    points_before = model.num_points3D()
+    obs_before = model.compute_num_observations()
+    options = pc.IncrementalTriangulatorOptions(
+        min_angle=1.0, create_max_angle_error=3.0, ignore_two_view_tracks=True
+    )
+    manager = pc.ObservationManager(model, graph)
+    tri = pc.IncrementalTriangulator(graph, model, manager)
+    completed = tri.complete_all_tracks(options)
+    merged = tri.merge_all_tracks(options)
+    retriangulated = tri.retriangulate(options)
+    modified = tri.get_modified_points3D()
+    del tri, manager
+    duplicates = deduplicate(model, modified)
+    return dict(
+        points_before=points_before,
+        points_after=model.num_points3D(),
+        observations_before=obs_before,
+        observations_after=model.compute_num_observations(),
+        completed=completed,
+        merged=merged,
+        retriangulated=retriangulated,
+        duplicates=duplicates,
+        seconds=perf_counter() - start,
+    )
 
 
 def update_tracks(model, graph):

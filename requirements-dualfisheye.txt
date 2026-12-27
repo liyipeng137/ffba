@@ -1,2 +1,0 @@
-# YOLO26 person segmentation. The GPU torch stack is configured separately.
-ultralytics>=8.4.225

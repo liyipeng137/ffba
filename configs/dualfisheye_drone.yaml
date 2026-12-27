@@ -1,6 +1,0 @@
-dualfisheye:
-  input_type: insv
-  profile: drone
-  ground_camera: camera1 # Select the actual ground-facing lens for this capture.
-bae:
-  matrix_free_normal: true

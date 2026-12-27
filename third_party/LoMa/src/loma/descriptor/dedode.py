@@ -9,9 +9,9 @@ import torch.nn.functional as F
 import torchvision.models as tvm
 from PIL import Image
 
-from loma.checkpoints import load_checkpoint
-from loma.device import device, amp_dtype
-from loma.types import Model
+from ..checkpoints import load_checkpoint
+from ..device import device, amp_dtype
+from ..types import Model
 
 logger = logging.getLogger(__name__)
 

@@ -9,9 +9,32 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pycolmap as pc
+from scipy.spatial import cKDTree
 
-from ffba.depth.colmap import depth_key
-from ffba.depth.correction import _relative_residual_stats
+
+def filter_final_points(model):
+    """Recheck the 1° angle after BA and remove points farther than 10D from every camera."""
+    pc.ObservationManager(model).filter_points3D_with_small_triangulation_angle(
+        1.0, set(model.points3D)
+    )
+    if not model.num_points3D():
+        return
+    # Include all registered views, even those with no surviving observations.
+    centers = np.array([im.projection_center() for im in model.images.values() if im.has_pose])
+    if not len(centers):
+        return
+    if not np.isfinite(centers).all():
+        raise ValueError("Expected finite registered camera centers")
+    radii = np.linalg.norm(centers - np.median(centers, axis=0), axis=1)
+    diameter = 2 * np.quantile(radii, 0.9)
+    if diameter <= np.finfo(float).eps * radii.max():
+        return
+    ids = list(model.points3D)
+    xyz = np.array([model.points3D[i].xyz for i in ids])
+    nearest = cKDTree(centers).query(xyz)[0]
+    for index in np.flatnonzero(nearest > 10 * diameter):
+        model.delete_point3D(ids[index])
 
 
 def _depth_scale(model, depths):
@@ -86,7 +109,12 @@ def _depth_scale(model, depths):
         raise ValueError("No face has eight valid depth anchors supported by three rig frames")
     log_scale = float(np.median(fit))
     for report, values in zip(reports, ratios, strict=True):
-        signed, median, p90 = _relative_residual_stats(values, log_scale)
+        signed = median = p90 = None
+        if values.size:
+            # Per-face residuals relative to the final sparse camera-Z.
+            residual = np.expm1(log_scale - values)
+            signed = float(np.median(residual))
+            median, p90 = np.percentile(np.abs(residual), [50, 90]).tolist()
         report.update(signed_median_rel=signed, median_rel=median, p90_rel=p90)
     return {
         "global_scale": float(np.exp(log_scale)),
@@ -118,7 +146,7 @@ def _fuse(model, images_dir, depths, scale, output, voxel_size, tsdf_points):
         raw = depths[image.image_id]
         z = np.where(np.isfinite(raw) & (raw > 0), raw * scale, 0).astype(np.float32)
         full = cv2.resize(z, size, interpolation=cv2.INTER_NEAREST_EXACT)
-        np.save(output / "depth" / (depth_key(image.name) + ".npy"), full)
+        np.save(output / "depth" / (Path(image.name).stem + ".npy"), full)
         h, w = z.shape
         rgb = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_AREA)
         k = camera.calibration_matrix()
@@ -192,15 +220,13 @@ def export_scene(
     reconstruction, images_dir, depths, output, *, voxel_size=0.02, tsdf_points=200000
 ):
     """Export a copy containing the colored BA tracks and largest TSDF surface."""
-    import pycolmap
-
     if voxel_size <= 0 or tsdf_points < 1:
         raise ValueError("TSDF voxel size and point budget must be positive")
     output, images_dir = Path(output), Path(images_dir)
     start = time.perf_counter()
     report = _depth_scale(reconstruction, depths)
     aligned = time.perf_counter()
-    model = pycolmap.Reconstruction(reconstruction)
+    model = pc.Reconstruction(reconstruction)
     sparse = output / "sparse" / "0"
     for directory in (output / "images", output / "depth", sparse):
         directory.mkdir(parents=True, exist_ok=True)
@@ -214,7 +240,7 @@ def export_scene(
         tsdf_points,
     )
     fused = time.perf_counter()
-    empty = pycolmap.Track()
+    empty = pc.Track()
     for point, color in zip(xyz, rgb, strict=True):
         model.add_point3D(point, empty, color)
     model.write_binary(str(sparse))
