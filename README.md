@@ -6,6 +6,7 @@ FeedForwardWithBA（FFBA）把前馈几何或已有相机初值，与 SIFT、VGG
 | --- | --- | --- |
 | [`run.py`](run.py) | [`config.yaml`](config.yaml) | 普通针孔图片 |
 | [`run_dualfisheye.py`](run_dualfisheye.py) | [`configs/dualfisheye.yaml`](configs/dualfisheye.yaml) | 同步双鱼眼图片或 INSV 视频 |
+| [`run_refine.py`](run_refine.py) | [ERP 精修说明](docs/erp_refine.md) | LoopMap 四面初值、六面球面 Rig BA、深度对齐与点云融合 |
 | [`run_depth.py`](run_depth.py) | — | 普通图片的 Depth Pro 2 推理与尺度对齐 |
 
 `run.sh` 把参数转发给 `run.py`。
