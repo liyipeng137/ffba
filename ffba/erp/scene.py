@@ -19,9 +19,9 @@ FACE_FROM_RIG = np.concatenate(
 
 
 def group_views(images):
-    """Split only at the final underscore. Keep the actual filenames for COLMAP."""
+    """Group by the last underscore. Return a square side or (width, height)."""
     groups = {}
-    side = None
+    size = None
     for path in images.iterdir():
         if path.suffix.lower() not in IMAGE_EXTS or not path.is_file():
             continue
@@ -33,12 +33,10 @@ def group_views(images):
         if face in group:
             raise ValueError(f"Duplicate {face} for {prefix}: {group[face].name}, {path.name}")
         with Image.open(path) as img:
-            if side is None:
-                side = img.width
-            if img.size != (side, side):
-                raise ValueError(
-                    f"Expected {side}x{side} square face, got {img.size} for {path.name}"
-                )
+            if size is None:
+                size = img.size
+            if img.size != size:
+                raise ValueError(f"Expected face size {size}, got {img.size} for {path.name}")
         group[face] = path
     ordered = []
     for prefix, group in sorted(groups.items()):
@@ -48,7 +46,7 @@ def group_views(images):
         ordered.append([group[f] for f in FACES])
     if len(ordered) < 3:
         raise ValueError("Expected at least three complete six-face ERP groups")
-    return ordered, side
+    return ordered, size[0] if size[0] == size[1] else size
 
 
 def fit_poses(camera_to_world):
@@ -74,16 +72,17 @@ def fit_poses(camera_to_world):
 
 
 def build_rig(groups, rig_poses, side, pinhole_fov):
-    focal = side / (2 * np.tan(np.deg2rad(pinhole_fov / 2)))
+    width, height = (side, side) if np.isscalar(side) else side
+    focal = width / (2 * np.tan(np.deg2rad(pinhole_fov / 2)))
     model = pc.Reconstruction()
     rig = pc.Rig(rig_id=1)
     for k, rotation in enumerate(FACE_FROM_RIG, 1):
         camera = pc.Camera(
             camera_id=k,
             model="SIMPLE_PINHOLE",
-            width=side,
-            height=side,
-            params=[focal, side / 2, side / 2],
+            width=width,
+            height=height,
+            params=[focal, width / 2, height / 2],
         )
         camera.has_prior_focal_length = True
         model.add_camera(camera)
@@ -147,8 +146,8 @@ def load_scene(images, poses, depths, pinhole_fov):
         z = source[stem]["depth"].numpy()
         if shape is None:
             shape = z.shape
-        if z.shape != shape or z.ndim != 2 or z.shape[0] != z.shape[1] or not z.size:
-            raise ValueError(f"Expected uniform square camera-Z maps, got {z.shape} for {stem}")
+        if z.shape != shape or z.ndim != 2 or not z.size:
+            raise ValueError(f"Expected uniform camera-Z maps, got {z.shape} for {stem}")
         z_maps[image_id] = z
     poses = fit_poses(np.stack([by_name[name] for name in horizontal.values()]))
     return build_rig(groups, poses, side, pinhole_fov), z_maps

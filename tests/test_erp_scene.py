@@ -6,7 +6,8 @@ from PIL import Image
 from scipy.spatial.transform import Rotation
 
 
-def test_named_horizontal_predictions_build_six_face_rig(tmp_path):
+@pytest.mark.parametrize("size,depth_hw,hfov", [((64, 64), (8, 8), 104), ((96, 80), (27, 32), 110)])
+def test_named_horizontal_predictions_build_six_face_rig(tmp_path, size, depth_hw, hfov):
     """Unsorted input must not move the next capture's first Z map into a polar slot."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("pycolmap")
@@ -19,7 +20,7 @@ def test_named_horizontal_predictions_build_six_face_rig(tmp_path):
     for t in (2, 0, 1):
         for k, name in enumerate(faces):
             stem = f"floor.1_room_{t:03d}_{name}"
-            Image.new("RGB", (64, 64)).save(tmp_path / (stem + ".png"))
+            Image.new("RGB", size).save(tmp_path / (stem + ".png"))
             if k < 4:
                 pose = np.eye(4)
                 pose[:3, :3] = (
@@ -27,23 +28,43 @@ def test_named_horizontal_predictions_build_six_face_rig(tmp_path):
                 )
                 pose[:3, 3] = [t, 1, 2]
                 poses[stem] = pose
-                depths[stem] = {"depth": torch.full((8, 8), float(10 * t + k + 1))}
+                depths[stem] = {"depth": torch.full(depth_hw, float(10 * t + k + 1))}
     names = sorted(poses, reverse=True)
     np.savez(tmp_path / "poses.npz", names=names, camera_to_world=[poses[n] for n in names])
     torch.save(depths, tmp_path / "depths.pth")
-    model, z = load_scene(tmp_path, tmp_path / "poses.npz", tmp_path / "depths.pth", 104)
+    model, z = load_scene(tmp_path, tmp_path / "poses.npz", tmp_path / "depths.pth", hfov)
     assert model.num_reg_images() == 18 and len(z) == 12
     for i, im in model.images.items():
         t, k = divmod(i - 1, 6)
         assert im.name == f"floor.1_room_{t:03d}_{faces[k]}.png"
         assert im.frame_id == t + 1 and im.camera_id == k + 1
-        assert im.camera.focal_length == pytest.approx(32 / np.tan(np.deg2rad(52)))
+        assert (im.camera.width, im.camera.height) == size
+        assert im.camera.focal_length == pytest.approx(size[0] / (2 * np.tan(np.deg2rad(hfov / 2))))
+        np.testing.assert_allclose(im.camera.params[1:], np.array(size) / 2)
         np.testing.assert_allclose(im.projection_center(), [t, 1, 2], atol=1e-10)
         np.testing.assert_allclose(im.cam_from_world().matrix()[2, :3], world @ axes[k], atol=1e-10)
         if k < 4:
+            assert z[i].shape == depth_hw
             assert np.all(z[i] == 10 * t + k + 1)
         else:
             assert i not in z
+
+
+def test_rectangular_coverage_uses_face_height_for_bottom_row():
+    """A co-visible cell in the last row must not be counted against the width."""
+    from ffba.erp.pairs import _coverage, select_sift_pairs
+    from ffba.erp.scene import FACE_FROM_RIG
+
+    poses = np.tile(np.eye(4), (2, 1, 1))
+    K = np.array([[34.0, 0, 48], [0, 34.0, 40], [0, 0, 1]])
+    depths = np.ones((8, 27, 32), dtype=np.float32)
+    masks = np.zeros((12, 27, 32), dtype=bool)
+    masks[[0, 6], -2:, -3:] = True
+    _, ctx = select_sift_pairs(poses, FACE_FROM_RIG, K, depths, masks)
+    left, _ = ctx["grids"][0, 6]
+    assert np.flatnonzero(left).tolist() == [63]
+    pts = np.array([[93.5, 78.5], [94.5, 77.5]])
+    assert _coverage(pts, [0, 1], left, ctx["size"]) == 1
 
 
 def test_hybrid_completes_tracks_without_seeding_isolated_pairs(tmp_path):

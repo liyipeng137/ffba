@@ -216,6 +216,26 @@ def _write_ply(model, path):
         vertices.tofile(file)
 
 
+def _training_model(reconstruction):
+    """Keep six camera IDs for MRNF vignetting, with the actual pose of every face."""
+    if reconstruction.num_rigs() == 1:
+        return pc.Reconstruction(reconstruction)
+
+    # The independent rig sensors in refined/ carry per-capture extrinsics.
+    # For training, bake those into the image poses and share K per direction.
+    model = pc.Reconstruction()
+    for camera_id in range(1, 7):
+        model.add_camera_with_trivial_rig(pc.Camera(reconstruction.cameras[camera_id].todict()))
+    for idx, src in reconstruction.images.items():
+        image = pc.Image(
+            image_id=idx, name=src.name, points2D=src.points2D, camera_id=(idx - 1) % 6 + 1
+        )
+        model.add_image_with_trivial_frame(image, src.cam_from_world())
+    for pid, point in reconstruction.points3D.items():
+        model.add_point3D_with_id(pid, point)
+    return model
+
+
 def export_scene(
     reconstruction, images_dir, depths, output, *, voxel_size=0.02, tsdf_points=200000
 ):
@@ -226,7 +246,7 @@ def export_scene(
     start = time.perf_counter()
     report = _depth_scale(reconstruction, depths)
     aligned = time.perf_counter()
-    model = pc.Reconstruction(reconstruction)
+    model = _training_model(reconstruction)
     sparse = output / "sparse" / "0"
     for directory in (output / "images", output / "depth", sparse):
         directory.mkdir(parents=True, exist_ok=True)

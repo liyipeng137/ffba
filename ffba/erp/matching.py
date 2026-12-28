@@ -21,7 +21,7 @@ def sift(model, paths, out, masks, pairs, device):
     use_gpu = device.startswith("cuda")
     gpu = device.partition(":")[2] or "0"
     options = pc.FeatureExtractionOptions(num_threads=8, use_gpu=use_gpu, gpu_index=gpu)
-    options.max_image_size = model.cameras[1].width
+    options.max_image_size = max(model.cameras[1].width, model.cameras[1].height)
     options.sift.max_num_features = 4096
     reader = pc.ImageReaderOptions(camera_model="SIMPLE_PINHOLE", mask_path=str(masks))
     with TemporaryDirectory(dir=out) as tmp:
@@ -94,7 +94,7 @@ def _add_loma(seed, paths, K, masks, selected, keypoints, pairs, out, device):
     index = {i: k for k, i in enumerate(ids)}
     points, geometries = run_loma_prior(
         [paths[i] for i in ids],
-        seed.cameras[1].width,
+        (seed.cameras[1].width, seed.cameras[1].height),
         K,
         [(index[i], index[j]) for i, j in selected],
         device=device,

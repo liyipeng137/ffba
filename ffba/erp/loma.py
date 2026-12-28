@@ -21,15 +21,24 @@ def _batches(items, key, size):
             yield items[start : start + size]
 
 
-def _prepare(path, mask_path, side, detector_size):
+def _prepare(path, mask_path, size, offset, detector_size):
     with Image.open(path) as source:
-        if source.size != (side, side) or source.mode == "I;16":
-            raise ValueError(f"Expected a square 8-bit LoMa image of side {side}: {path}")
+        if source.size != size or source.mode == "I;16":
+            raise ValueError(f"Expected 8-bit LoMa image of size {size}: {path}")
         rgb = source.convert("RGB")
+    valid = load_feature_mask(mask_path, size[::-1])
+    mask = Image.fromarray(valid)
+    if size[0] != size[1]:
+        # Preserve rays when LoMa's square detector and descriptor resize the image.
+        canvas = Image.new("RGB", (max(size), max(size)))
+        canvas.paste(rgb, offset)
+        rgb = canvas
+        padded_mask = Image.new("1", rgb.size)
+        padded_mask.paste(mask, offset)
+        mask = padded_mask
     detector = np.asarray(rgb.resize(detector_size), dtype=np.float32) / 255
     descriptor = np.asarray(rgb.resize((784, 784)), dtype=np.float32) / 255
-    valid = load_feature_mask(mask_path, (side, side))
-    resized = Image.fromarray(valid).resize(detector_size, Image.Resampling.NEAREST)
+    resized = mask.resize(detector_size, Image.Resampling.NEAREST)
     return detector, descriptor, np.asarray(resized, dtype=bool), valid
 
 
@@ -41,9 +50,11 @@ def _images(batch, device):
     return tensor.to(device, non_blocking=True)
 
 
-def _extract(model, paths, masks, side, limits, device):
+def _extract(model, paths, masks, image_size, limits, device):
     detector = model._detector
     size = (detector.resize, detector.resize)
+    side = max(image_size)
+    offset = tuple((side - dim) // 2 for dim in image_size)
     features = {}
     points = [np.empty((0, 2), np.float32) for _ in paths]
     batches = _batches(range(len(paths)), limits.__getitem__, 4)
@@ -56,7 +67,10 @@ def _extract(model, paths, masks, side, limits, device):
                 if batch is None:
                     break
                 pending.append(
-                    [(i, pool.submit(_prepare, paths[i], masks[i], side, size)) for i in batch]
+                    [
+                        (i, pool.submit(_prepare, paths[i], masks[i], image_size, offset, size))
+                        for i in batch
+                    ]
                 )
             if not pending:
                 break
@@ -76,6 +90,7 @@ def _extract(model, paths, masks, side, limits, device):
                 "descriptions"
             ]
             pixels = (xy.cpu().numpy().astype(np.float32) + 1) * side / 2
+            pixels -= offset
             for k, i in enumerate(ids):
                 good = np.flatnonzero(points_valid(pixels[k], valid[k]))
                 if len(good):
@@ -85,18 +100,18 @@ def _extract(model, paths, masks, side, limits, device):
     return points, features
 
 
-def _verify(pair, points, matches, side, K):
+def _verify(pair, points, matches, image_size, K):
     i, j = pair
     camera = pc.Camera(
         camera_id=1,
         model="SIMPLE_PINHOLE",
-        width=side,
-        height=side,
+        width=image_size[0],
+        height=image_size[1],
         params=[(K[0, 0] + K[1, 1]) / 2, K[0, 2], K[1, 2]],
     )
     options = pc.TwoViewGeometryOptions()
     options.ransac.num_threads = 1
-    max_error = 4 * side / 1024
+    max_error = 4 * max(image_size) / 1024
     scale = max_error / options.ransac.max_error
     options.ransac.max_error = max_error
     options.watermark_detection_max_error *= scale
@@ -104,7 +119,7 @@ def _verify(pair, points, matches, side, K):
     return pc.estimate_two_view_geometry(camera, points[i], camera, points[j], matches, options)
 
 
-def _match(model, pairs, points, features, side, K):
+def _match(model, pairs, points, features, image_size, K):
     from third_party.LoMa.src.loma.loma import filter_matches
 
     geometries = {}
@@ -134,7 +149,7 @@ def _match(model, pairs, points, features, side, K):
                 matches = np.column_stack((np.flatnonzero(keep), ids[keep])).astype(np.uint32)
                 if len(pending) == 4:
                     collect()
-                pending.append((pair, pool.submit(_verify, pair, points, matches, side, K)))
+                pending.append((pair, pool.submit(_verify, pair, points, matches, image_size, K)))
         while pending:
             collect()
     return geometries
@@ -142,6 +157,7 @@ def _match(model, pairs, points, features, side, K):
 
 def run_loma_prior(image_paths, side, K, pairs, *, device, feature_masks, keypoint_limits):
     """Return work-pixel keypoints and verified matches indexed in the supplied path list."""
+    image_size = (side, side) if np.isscalar(side) else side
     device = torch.device(device)
     if device.type == "cuda" and device.index is not None:
         torch.cuda.set_device(device)
@@ -156,8 +172,8 @@ def run_loma_prior(image_paths, side, K, pairs, *, device, feature_masks, keypoi
         model = LoMa(LoMaB()).eval().to(device)
         with torch.inference_mode():
             points, features = _extract(
-                model, image_paths, feature_masks, side, keypoint_limits, device
+                model, image_paths, feature_masks, image_size, keypoint_limits, device
             )
-            return points, _match(model, pairs, points, features, side, K)
+            return points, _match(model, pairs, points, features, image_size, K)
     finally:
         torch.set_num_threads(previous)

@@ -43,10 +43,11 @@ def _project_samples(centers, views, K, depths, masks, edges, faces):
             ratio = np.where(visible & (np.abs(ratio - 1) < 0.15), ratio, 0)
             back = (a + (ratio - 1)[..., None] * b) @ views[src].transpose(0, 2, 1)
             pixel = back[..., :2] / np.maximum(back[..., 2:], 1e-7) * f + c
+            error = pixel - uv
+            # Compare both axes in horizontal depth-pixel units after rounding the Z size.
+            error[..., 1] *= scale[0] / scale[1]
             overlap = (
-                (ratio > 0)
-                & (back[..., 2] > 0)
-                & (np.linalg.norm(pixel - uv, axis=-1) < 0.02 * width)
+                (ratio > 0) & (back[..., 2] > 0) & (np.linalg.norm(error, axis=-1) < 0.02 * width)
             )
         else:
             overlap = visible
@@ -188,7 +189,7 @@ def select_sift_pairs(
     return sorted(pairs), dict(
         n=n,
         faces=faces,
-        size=2 * float(K[0, 2]),
+        size=2 * K[:2, 2],
         scores={e: scores[e] for e in sorted(pool)},
         grids={e: grids[e] for e in pool},
         summary=summary,
