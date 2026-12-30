@@ -1,6 +1,6 @@
 # FFBA · ERP 后处理
 
-输入一组全景切图和 LoopMap 的水平四面位姿、Z 深度。输出六面 COLMAP Rig、真实稀疏轨迹和适合 GS 初始化的混合点云。运行时无需 LoopMap 源码、前馈模型或外部 SfM 工程。
+输入一组全景切图和 LoopMap 的水平四面位姿、Z 深度。输出六面 COLMAP Rig、真实稀疏轨迹和适合 GS 初始化的混合点云。默认 TSDF 路径无需 LoopMap 源码、前馈模型或外部 SfM 工程。
 
 ## 调用
 
@@ -26,21 +26,36 @@ python -u run_refine.py \
   --output /data/refined
 ```
 
+也可以读取 sfm-tools 对水平四面做 LoopMap 预测的结果。传入未归一化的 COLMAP 模型目录和同一模型的深度，并继续用原始六面 RGB 与掩码匹配。可选的 `--backproject` 需要能导入 `sfm_tools.pointcloud.backproject`。
+
+```bash
+PYTHONPATH=/path/to/sfm-tools/src python -u run_refine.py \
+  --images /data/faces \
+  --poses /data/sfm_output/sparse/0 \
+  --depths /data/sfm_output/sparse/0/depths.pth \
+  --pinhole-fov 110 --soft-rig --backproject \
+  --feature-masks /data/feature_masks \
+  --output /data/refined_backproject
+```
+
 ### 输入约定
 
 | 参数 | 约定 |
 |---|---|
 | `--scene` | 给下面三项设置默认路径，可单独覆盖 |
 | `--images` | 默认 `<scene>/images`，平铺的同尺寸正方形或矩形切图，至少 3 组 |
-| `--poses` | 默认 `<scene>/loopmap.npz`，包含不带扩展名的 `names` 和对应的 OpenCV `camera_to_world`，形状为 (4N, 4, 4) |
-| `--depths` | 默认 `<scene>/sparse/0/depths.pth`，以图片主干为键，每项的 `depth` 为统一尺寸的二维相机 Z 张量，视野与 RGB 一致 |
+| `--poses` | 水平四面的 COLMAP 模型目录，或默认的 `<scene>/loopmap.npz`，其中包含不带扩展名的 `names` 和对应的 OpenCV `camera_to_world`，形状为 (4N, 4, 4) |
+| `--depths` | 默认 `<scene>/sparse/0/depths.pth`，以相对图名去掉末尾扩展名为键，每项的 `depth` 为统一尺寸的二维相机 Z 张量，视野与 RGB 一致 |
 | `--pinhole-fov` 或 `--fov` | 必填，切图时的水平 FOV，单位为度，范围 [90, 180)。垂直 FOV 由宽高及共享焦距确定 |
 | `--feature-masks` 或 `--person-model` | 二选一。掩码为每张面图对应的 `<图片名含扩展名>.png`，原尺寸单通道，255 有效，0 排除 |
 | `--soft-rig` | 启用逐面位姿优化。省略时沿用原来的共光心 Rig。 |
+| `--backproject` | 按 BA 优化后的位姿和对齐的水平四面深度生成反投影点，合并 BA 稀疏点后归一化训练场景。与 `--sparse-only` 互斥 |
 | `--matrix-free-normal` / `--no-matrix-free-normal` | 默认启用矩阵自由求解。显存充足时可用后者切回显式法矩阵。 |
 | `--output` | 新目录。可用 `--sparse-only` 只输出稀疏模型和报告 |
 
 每组使用同一前缀，例如 `room_01_0007_front.jpg`。最后一个下划线之后是方向，各组按前缀字典序排列，建议序号补零。六个方向都必须有 RGB，只有前四面需要 LoopMap 预测。按图名关联，不依赖预测记录的顺序。
+
+COLMAP 中的图名可以带排序子目录。例如 `000000_0/000000_front.png` 对应深度键 `000000_0/000000_front` 和平铺切图 `000000_front.jpg`。不同子目录下的图像主文件名必须唯一。
 
 | 后缀 | 光轴 | 输入位姿和 Z |
 |---|---|---|
@@ -51,10 +66,12 @@ python -u run_refine.py \
 
 ## 输出
 
-- `scene/` 为训练输入。包含 `images/` 下的全部六面、`depth/` 下的水平四面校正后 float32 Z、`sparse/0/` 下的原生 COLMAP Rig 和 `points3D.ply`。启用逐面修正时，训练模型按方向共享六个 camera ID，逐图保存真实优化位姿，供 Kiri-GS 按方向共享暗角参数。默认硬约束模型仍为一个 ERP 一个 frame。点云合并 BA 稀疏点和最大 TSDF 连通块的 20 万个采样点，TSDF 点无伪造轨迹。
+- `scene/` 为训练输入。包含 `images/` 下的全部六面、`depth/` 下的水平四面校正后 float32 Z、`sparse/0/` 下的原生 COLMAP Rig 和 `points3D.ply`。启用逐面修正时，训练模型按方向共享六个 camera ID，逐图保存真实优化位姿，供 Kiri-GS 按方向共享暗角参数。默认硬约束模型仍为一个 ERP 一个 frame。默认合并 BA 稀疏点和最大 TSDF 连通块的 20 万个采样点。使用 `--backproject` 时合并 BA 稀疏点和最多 20 万个反投影点。仅 BA 点具有观测轨迹。
 - `refined/` 为纯稀疏 COLMAP 模型，只包含真实轨迹，每个 ERP 对应一个 frame。逐面优化时每个时刻单独使用一套六面 Rig，所有相机共用同一焦距值。
 - `rig.npz` 仅在逐面优化时输出，含六面图名 `names`、每组父位姿 `rig_from_world` 和各面修正 `offsets`。COLMAP 位姿已包含修正，不要重复应用。
 - `report.json` 记录共视与补配决策、每轮轨迹变化、BA 结果、深度尺度与耗时。中间匹配库、三角化目录和自动生成的掩码随运行结束清理。
+
+`--backproject` 先按 `export.depth_alignment.global_scale` 将相机 Z 对齐到 BA 空间，在该空间内反投影。随后按 sfm-tools 的 COLMAP 相机中心归一化规则（10%–90% 分位，extent=10）统一变换 `scene/` 的相机和点云，Z 同步乘以归一化尺度。`refined/` 和 `rig.npz` 保留原始 BA 坐标。两者到训练空间的缩放和平移记录在 `report.json` 的 `export.normalization` 中。
 
 ## 固定策略
 

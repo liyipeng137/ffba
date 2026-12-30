@@ -124,6 +124,18 @@ def _depth_scale(model, depths):
     }
 
 
+def _aligned_depth(raw, scale):
+    return np.where(np.isfinite(raw) & (raw > 0), raw * scale, 0).astype(np.float32)
+
+
+def _write_view(image, images_dir, output, z):
+    shutil.copyfile(images_dir / image.name, output / "images" / image.name)
+    if z is not None:
+        size = (image.camera.width, image.camera.height)
+        full = cv2.resize(z, size, interpolation=cv2.INTER_NEAREST_EXACT)
+        np.save(output / "depth" / (Path(image.name).stem + ".npy"), full)
+
+
 def _fuse(model, images_dir, depths, scale, output, voxel_size, tsdf_points):
     import open3d as o3d
 
@@ -140,13 +152,11 @@ def _fuse(model, images_dir, depths, scale, output, voxel_size, tsdf_points):
         size = (camera.width, camera.height)
         if bgr is None or bgr.shape[1::-1] != size:
             raise ValueError(f"Missing or incorrectly sized work RGB: {path}")
-        shutil.copyfile(path, output / "images" / image.name)
-        if image.image_id not in depths:
+        raw = depths.get(image.image_id)
+        z = _aligned_depth(raw, scale) if raw is not None else None
+        _write_view(image, images_dir, output, z)
+        if z is None:
             return None
-        raw = depths[image.image_id]
-        z = np.where(np.isfinite(raw) & (raw > 0), raw * scale, 0).astype(np.float32)
-        full = cv2.resize(z, size, interpolation=cv2.INTER_NEAREST_EXACT)
-        np.save(output / "depth" / (Path(image.name).stem + ".npy"), full)
         h, w = z.shape
         rgb = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_AREA)
         k = camera.calibration_matrix()
@@ -237,9 +247,10 @@ def _training_model(reconstruction):
 
 
 def export_scene(
-    reconstruction, images_dir, depths, output, *, voxel_size=0.02, tsdf_points=200000
+    reconstruction, images_dir, depths, output, *, voxel_size=0.02, tsdf_points=200000,
+    backproject=False,
 ):
-    """Export a copy containing the colored BA tracks and largest TSDF surface."""
+    """Keep colored BA tracks and add either TSDF or backprojected surface points."""
     if voxel_size <= 0 or tsdf_points < 1:
         raise ValueError("TSDF voxel size and point budget must be positive")
     output, images_dir = Path(output), Path(images_dir)
@@ -250,30 +261,54 @@ def export_scene(
     sparse = output / "sparse" / "0"
     for directory in (output / "images", output / "depth", sparse):
         directory.mkdir(parents=True, exist_ok=True)
-    xyz, rgb = _fuse(
-        model,
-        images_dir,
-        depths,
-        report["global_scale"],
-        output,
-        voxel_size,
-        tsdf_points,
-    )
+    if backproject:
+        from sfm_tools.pointcloud.backproject import backproject_point_cloud
+
+        # Only horizontal faces have depth. Keep the real BA tracks on the model.
+        maps = {
+            Path(model.images[i].name).stem: {"depth": _aligned_depth(raw, report["global_scale"])}
+            for i, raw in depths.items()
+        }
+        xyz, rgb = backproject_point_cloud(model, images_dir, maps)
+        method = "backproject"
+    else:
+        xyz, rgb = _fuse(
+            model, images_dir, depths, report["global_scale"], output, voxel_size, tsdf_points
+        )
+        method = "tsdf"
     fused = time.perf_counter()
     empty = pc.Track()
     for point, color in zip(xyz, rgb, strict=True):
         model.add_point3D(point, empty, color)
+    if backproject:
+        # Match sfm-tools' ColmapScaleNormalizer after fusion. FFBA writes .npy
+        # directly, so apply the same scale to Z before saving the training views.
+        transform = model.normalize(
+            fixed_scale=False, extent=10.0, min_percentile=0.1, max_percentile=0.9, use_images=True
+        )
+        scale = float(transform.scale)
+
+        def write_normalized(image):
+            entry = maps.get(Path(image.name).stem)
+            z = entry["depth"] * scale if entry is not None else None
+            _write_view(image, images_dir, output, z)
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            list(workers.map(write_normalized, model.images.values()))
+        details = {"normalization": {"scale": scale, "translation": transform.translation.tolist()}}
+    else:
+        details = {"voxel_size": voxel_size}
     model.write_binary(str(sparse))
     _write_ply(model, sparse / "points3D.ply")
     return {
         "depth_alignment": report,
         "sparse_points": reconstruction.num_points3D(),
-        "tsdf_points": len(xyz),
-        "voxel_size": voxel_size,
+        f"{method}_points": len(xyz),
+        **details,
         "total_points": model.num_points3D(),
         "timing": {
             "alignment": aligned - start,
-            "rgb_depth_and_tsdf": fused - aligned,
+            f"rgb_depth_and_{method}": fused - aligned,
             "merge_and_write": time.perf_counter() - fused,
         },
     }

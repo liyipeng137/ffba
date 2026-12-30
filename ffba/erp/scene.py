@@ -1,5 +1,7 @@
 """Build a co-located six-face rig from named LoopMap horizontal predictions."""
 
+from pathlib import Path
+
 import numpy as np
 import pycolmap as pc
 from PIL import Image
@@ -114,6 +116,31 @@ def build_rig(groups, rig_poses, side, pinhole_fov):
     return model
 
 
+def _horizontal_predictions(path):
+    """Map flat face stems to OpenCV camera-to-world poses and depth archive keys."""
+    if not path.is_dir():
+        with np.load(path) as raw:
+            names = raw["names"].tolist()
+            c2w = raw["camera_to_world"]
+            if len(set(names)) != len(names) or c2w.shape != (len(names), 4, 4):
+                raise ValueError("LoopMap expects unique names and one 4x4 camera_to_world per name")
+            return {name: (pose, name) for name, pose in zip(names, c2w, strict=True)}
+
+    model = pc.Reconstruction(path)
+    predictions = {}
+    for image in model.images.values():
+        if not image.has_pose:
+            continue
+        name = Path(image.name)
+        if name.stem in predictions:
+            raise ValueError(f"Ambiguous COLMAP face stem: {name.stem}")
+        pose = np.eye(4)
+        pose[:3] = image.cam_from_world().inverse().matrix()
+        # sfm-tools preserves the ordered input subdirectory in depths.pth.
+        predictions[name.stem] = pose, name.with_suffix("").as_posix()
+    return predictions
+
+
 def load_scene(images, poses, depths, pinhole_fov):
     """Match the four predictions by stem and assign new frame-major image IDs."""
     import torch
@@ -126,31 +153,28 @@ def load_scene(images, poses, depths, pinhole_fov):
         for t, group in enumerate(groups)
         for k, path in enumerate(group[: len(HORIZONTAL)], 1)
     }
-    with np.load(poses) as raw:
-        names = raw["names"].tolist()
-        c2w = raw["camera_to_world"]
-        if len(set(names)) != len(names) or c2w.shape != (len(names), 4, 4):
-            raise ValueError("LoopMap expects unique names and one 4x4 camera_to_world per name")
-        by_name = dict(zip(names, c2w, strict=True))
+    by_name = _horizontal_predictions(Path(poses))
     source = torch.load(depths, map_location="cpu", weights_only=True, mmap=True)
+    horizontal_poses = []
     z_maps = {}
     shape = None
     for image_id, stem in horizontal.items():
         if stem not in by_name:
             raise ValueError(f"Missing LoopMap pose for {stem}")
-        pose = by_name[stem]
+        pose, key = by_name[stem]
         if not np.isfinite(pose).all() or not np.allclose(pose[3], [0, 0, 0, 1]):
             raise ValueError(f"Invalid LoopMap camera_to_world for {stem}")
-        if stem not in source or "depth" not in source[stem]:
-            raise ValueError(f"Missing LoopMap depth for {stem}")
-        z = source[stem]["depth"].numpy()
+        horizontal_poses.append(pose)
+        if key not in source or "depth" not in source[key]:
+            raise ValueError(f"Missing LoopMap depth for {key}")
+        z = source[key]["depth"].numpy()
         if shape is None:
             shape = z.shape
         if z.shape != shape or z.ndim != 2 or not z.size:
             raise ValueError(f"Expected uniform camera-Z maps, got {z.shape} for {stem}")
         z_maps[image_id] = z
-    poses = fit_poses(np.stack([by_name[name] for name in horizontal.values()]))
-    return build_rig(groups, poses, side, pinhole_fov), z_maps
+    rig_poses = fit_poses(np.stack(horizontal_poses))
+    return build_rig(groups, rig_poses, side, pinhole_fov), z_maps
 
 
 def write_database_identities(database, reconstruction):

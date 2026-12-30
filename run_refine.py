@@ -95,7 +95,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scene", type=Path, help="Directory from loopmap.cli.infer_erp")
     parser.add_argument("--images", type=Path, help="All six faces per ERP (default: SCENE/images)")
-    parser.add_argument("--poses", type=Path, help="Horizontal poses (default: SCENE/loopmap.npz)")
+    parser.add_argument(
+        "--poses", type=Path, help="Horizontal poses as a COLMAP model directory or NPZ (default: SCENE/loopmap.npz)"
+    )
     parser.add_argument(
         "--depths", type=Path, help="Horizontal Z maps (default: SCENE/sparse/0/depths.pth)"
     )
@@ -123,8 +125,13 @@ def main():
     parser.add_argument(
         "--max-loma-pairs", type=int, help="Automatic on weak rigs by default, 0 for SIFT only"
     )
-    parser.add_argument(
-        "--sparse-only", action="store_true", help="Skip depth alignment and TSDF export"
+    export = parser.add_mutually_exclusive_group()
+    export.add_argument(
+        "--sparse-only", action="store_true", help="Skip depth alignment and training scene export"
+    )
+    export.add_argument(
+        "--backproject", action="store_true",
+        help="Use sfm-tools depth backprojection instead of TSDF and normalize the training scene",
     )
     args = parser.parse_args()
     if args.scene:
@@ -192,7 +199,9 @@ def main():
     model.write_binary(out / "refined")
     report["sparse_s"] = perf_counter() - started
     if not args.sparse_only:
-        report["export"] = export_scene(model, args.images, depths, out / "scene")
+        report["export"] = export_scene(
+            model, args.images, depths, out / "scene", backproject=args.backproject
+        )
     report["total_s"] = perf_counter() - started
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"Completed {out} in {report['total_s']:.2f}s", flush=True)

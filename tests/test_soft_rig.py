@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from PIL import Image
 from scipy.spatial.transform import Rotation
 
 
@@ -44,3 +45,64 @@ def test_per_capture_sensor_poses_survive_roundtrip(tmp_path):
         np.testing.assert_allclose(
             im.cam_from_world().matrix(), loaded.images[idx].cam_from_world().matrix(), atol=1e-12
         )
+
+
+def test_backproject_export_normalizes_training_views_depths_and_tracks_together(tmp_path):
+    pc = pytest.importorskip("pycolmap")
+    pytest.importorskip("sfm_tools.pointcloud.backproject")
+    from ffba.erp.export import export_scene
+    from ffba.erp.scene import FACES, build_rig
+    from ffba.erp.soft import split_rigs
+
+    groups = [[tmp_path / f"{i}_{face}.png" for face in FACES] for i in range(3)]
+    rig = np.tile(np.eye(4), (3, 1, 1))
+    rig[:, 0, 3] = [0, -0.5, -1]
+    model = build_rig(groups, rig, (64, 54), 110)
+    depths = {}
+    for i, image in model.images.items():
+        Image.new("RGB", (64, 54), (12, 24, 36)).save(tmp_path / image.name)
+        if (i - 1) % 6 < 4:
+            depths[i] = np.full((13, 16), 2.0, dtype=np.float32)
+
+    # Three independent captures of a plane at Z=4 give a depth scale of two.
+    points = np.array([[x, y, 4.0] for x in (-1, 0, 1) for y in (-1, 0, 1)])
+    for i in (1, 7, 13):
+        im = model.images[i]
+        im.points2D = pc.Image(keypoints=np.stack([im.project_point(p) for p in points])).points2D
+    for j, point in enumerate(points):
+        track = pc.Track()
+        for i in (1, 7, 13):
+            track.add_element(i, j)
+        model.add_point3D(point, track)
+    refined = split_rigs(model)
+    out = tmp_path / "scene"
+    report = export_scene(refined, tmp_path, depths, out, backproject=True)
+    assert refined.num_points3D() == len(points)
+    assert report["depth_alignment"]["global_scale"] == pytest.approx(2.0)
+    assert report["backproject_points"] > 0 and "tsdf_points" not in report
+    scale = report["normalization"]["scale"]
+    assert scale == pytest.approx(10)
+
+    trained = pc.Reconstruction(out / "sparse/0")
+    assert trained.is_valid() and trained.num_cameras() == 6
+    assert trained.num_points3D() == len(points) + report["backproject_points"]
+    assert trained.compute_num_observations() == 3 * len(points)
+    for i, image in trained.images.items():
+        assert (out / "images" / image.name).is_file()
+        original = refined.images[i].projection_center()
+        expected = original * scale + report["normalization"]["translation"]
+        np.testing.assert_allclose(image.projection_center(), expected, atol=1e-10)
+        path = out / "depth" / image.name.replace(".png", ".npy")
+        if i in depths:
+            np.testing.assert_allclose(np.load(path), np.full((54, 64), 4 * scale))
+        else:
+            assert not path.exists()
+
+    cloud = pc.Reconstruction()
+    cloud.import_PLY(str(out / "sparse/0/points3D.ply"))
+    assert cloud.num_points3D() == trained.num_points3D()
+    np.testing.assert_allclose(
+        sorted(tuple(p.xyz) for p in cloud.points3D.values()),
+        sorted(tuple(p.xyz) for p in trained.points3D.values()),
+        atol=1e-5,
+    )

@@ -1,5 +1,8 @@
 """Six-face ERP names, camera orientation and four-view depth association."""
 
+import sys
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -48,6 +51,47 @@ def test_named_horizontal_predictions_build_six_face_rig(tmp_path, size, depth_h
             assert np.all(z[i] == 10 * t + k + 1)
         else:
             assert i not in z
+
+
+def test_colmap_input_preserves_nested_depth_keys_and_opencv_pose(tmp_path, monkeypatch):
+    pc = pytest.importorskip("pycolmap")
+    from ffba.erp.scene import FACES, build_rig, load_scene
+
+    images = tmp_path / "faces"
+    images.mkdir()
+    groups = [[images / f"room.1_{i}_{face}.jpg" for face in FACES] for i in range(3)]
+    poses = np.tile(np.eye(4), (3, 1, 1))
+    poses[:, :3, :3] = Rotation.from_euler("y", [[8], [25], [31]], degrees=True).as_matrix()
+    poses[:, 0, 3] = [0, -1, -2]
+    expected = build_rig(groups, poses, (64, 54), 110)
+    four = pc.Reconstruction()
+    four.add_camera_with_trivial_rig(pc.Camera(expected.cameras[1].todict()))
+    entries = {}
+    for i, image in expected.images.items():
+        Image.new("RGB", (64, 54)).save(images / image.name)
+        frame, face = divmod(i - 1, 6)
+        if face >= 4:
+            continue
+        name = f"{frame:06d}_{face}/{image.name}"
+        four.add_image_with_trivial_frame(
+            pc.Image(image_id=100 - i, camera_id=1, name=name), image.cam_from_world()
+        )
+        z = np.full((13, 16), i, dtype=np.float32)
+        entries[name.removesuffix(".jpg")] = {"depth": SimpleNamespace(numpy=z.copy)}
+    sparse = tmp_path / "sparse"
+    sparse.mkdir()
+    four.write_binary(sparse)
+    # Only the archive loader needs torch. Keep the actual COLMAP read and rig fit.
+    torch = SimpleNamespace(Tensor=SimpleNamespace, load=lambda *args, **kwargs: entries)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    model, depths = load_scene(images, sparse, tmp_path / "depths.pth", 110)
+    assert len(depths) == 12
+    for i, image in model.images.items():
+        np.testing.assert_allclose(
+            image.cam_from_world().matrix(), expected.images[i].cam_from_world().matrix(), atol=1e-12
+        )
+        if (i - 1) % 6 < 4:
+            np.testing.assert_array_equal(depths[i], i)
 
 
 def test_rectangular_coverage_uses_face_height_for_bottom_row():
